@@ -19,9 +19,9 @@ import { displayLabel } from './display.js';
  *   hold        C or E is more than one record (duplicate contacts)
  *   link        only C exists: C. Only E exists: E.
  *   C and E     quote dated on or after the cutover date: C.
- *               Dated before it: the tie policy decides (hold, prefer_ship_to
- *               or prefer_customer_level). No usable quote date: always held,
- *               because it cannot be told which side of the cutover it is on.
+ *               Dated before it, or without a usable quote date (blank or
+ *               not a date): the tie policy decides. hold holds the quote for
+ *               review, prefer_ship_to links E, prefer_customer_level links C.
  *   unmatched   neither exists, with the reason: the contact number is on
  *               another ship-to of that customer, is not on that customer at
  *               all, or the customer has no Epicor Contact in HubSpot.
@@ -139,11 +139,12 @@ export function resolveQuoteContact(quote, index, { cutoverDate, tiePolicy, norm
   if (customerLevel.length === 1 && exact.length === 0) return link('customer_level_only', customerLevel[0]);
   if (exact.length === 1 && customerLevel.length === 0) return link('ship_to_only', exact[0]);
   if (customerLevel.length === 1 && exact.length === 1) {
-    if (day === null) return { outcome: 'hold', reason: 'both_no_quote_date', targetId: null, candidates, day };
-    if (day >= cutoverDate) return link('both_on_or_after_cutover', customerLevel[0]);
-    if (tiePolicy === 'prefer_ship_to') return link('both_before_cutover_ship_to', exact[0]);
-    if (tiePolicy === 'prefer_customer_level') return link('both_before_cutover_customer_level', customerLevel[0]);
-    return { outcome: 'hold', reason: 'both_before_cutover', targetId: null, candidates, day };
+    if (day !== null && day >= cutoverDate) return link('both_on_or_after_cutover', customerLevel[0]);
+    // A quote without a usable date cannot be placed on either side of the cutover, so it goes the way of the earlier quotes.
+    const tie = day === null ? 'both_no_quote_date' : 'both_before_cutover';
+    if (tiePolicy === 'prefer_ship_to') return link(`${tie}_ship_to`, exact[0]);
+    if (tiePolicy === 'prefer_customer_level') return link(`${tie}_customer_level`, customerLevel[0]);
+    return { outcome: 'hold', reason: tie, targetId: null, candidates, day };
   }
 
   const elsewhere = index.withNumber(customer, number);
@@ -155,7 +156,11 @@ export function resolveQuoteContact(quote, index, { cutoverDate, tiePolicy, norm
 
 export const REASONS = {
   skip: ['blank_contact_number', 'blank_customer'],
-  link: ['customer_level_only', 'ship_to_only', 'both_on_or_after_cutover', 'both_before_cutover_ship_to', 'both_before_cutover_customer_level'],
+  link: [
+    'customer_level_only', 'ship_to_only', 'both_on_or_after_cutover',
+    'both_before_cutover_ship_to', 'both_before_cutover_customer_level',
+    'both_no_quote_date_ship_to', 'both_no_quote_date_customer_level',
+  ],
   hold: ['duplicate_contacts', 'both_before_cutover', 'both_no_quote_date'],
   unmatched: ['on_other_ship_to', 'contact_number_not_found', 'customer_has_no_contacts'],
 };

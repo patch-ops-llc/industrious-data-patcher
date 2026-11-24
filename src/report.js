@@ -160,6 +160,8 @@ const QUOTE_CONTACT_REASONS = {
   both_on_or_after_cutover: 'Both exist, quote dated on or after the cutover date: customer-level contact',
   both_before_cutover_ship_to: 'Both exist, quote dated before the cutover date: ship-to contact (tie policy prefer_ship_to)',
   both_before_cutover_customer_level: 'Both exist, quote dated before the cutover date: customer-level contact (tie policy prefer_customer_level)',
+  both_no_quote_date_ship_to: 'Both exist, quote has no usable quote date: ship-to contact (tie policy prefer_ship_to)',
+  both_no_quote_date_customer_level: 'Both exist, quote has no usable quote date: customer-level contact (tie policy prefer_customer_level)',
   duplicate_contacts: 'Held: more than one Epicor Contact carries the same customer, ship-to and contact number',
   both_before_cutover: 'Held: both exist and the quote is dated before the cutover date',
   both_no_quote_date: 'Held: both exist and the quote has no usable quote date',
@@ -184,8 +186,8 @@ function quoteContactSection(rule, dry) {
   lines.push('Add-only: the Epicor Contact a quote names is added next to the contacts the quote already has; no contact association is removed. A quote names its contact by customer number, ship-to number and contact number (Epicor QuoteHed.PrcConNum, the primary / sold-to customer contact).');
   lines.push('');
   lines.push(`When the contact number exists both at customer level and on the quote's ship-to: quotes dated on or after ${q.cutoverDate} get the customer-level contact; ${q.tiePolicy === 'hold'
-    ? 'quotes dated before it are held for review'
-    : `quotes dated before it get the ${q.tiePolicy === 'prefer_ship_to' ? 'ship-to' : 'customer-level'} contact (tie policy ${q.tiePolicy})`}; quotes without a usable quote date are held.`);
+    ? 'quotes dated before it, and quotes without a usable quote date, are held for review (tie policy hold)'
+    : `quotes dated before it, and quotes without a usable quote date, get the ${q.tiePolicy === 'prefer_ship_to' ? 'ship-to' : 'customer-level'} contact (tie policy ${q.tiePolicy})`}.`);
   lines.push('');
   lines.push(table(
     ['Quotes checked', 'Skipped (contact number blank or 0, or no customer number)', 'Evaluated', 'Already linked', dry ? 'Would be linked' : 'Linked', 'Held for review', 'Unmatched', 'Failed'],

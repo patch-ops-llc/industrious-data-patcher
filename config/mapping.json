@@ -1,7 +1,7 @@
 {
   "version": 3,
   "portalId": "44686929",
-  "about": "Object types, property names and association type IDs below were read from HubSpot portal 44686929 on 2026-11-12 (read-only review). The match keys for Item B1 are the ones the portal's existing association workflows use. Run `npm run preflight` to re-check them against the portal. The deal quote_num match and the staging database were added on Zach's decisions of 2026-11-12. The Epicor Quote to Epicor Contact rule was added on 2026-11-24 with the property names and the association type confirmed for this portal. Keys named 'notes' are documentation only.",
+  "about": "Object types, property names and association type IDs below were read from HubSpot portal 44686929 on 2026-11-12 (read-only review). The match keys for Item B1 are the ones the portal's existing association workflows use. Run `npm run preflight` to re-check them against the portal. The deal quote_num match and the staging database were added on Zach's decisions of 2026-11-12. The Epicor Quote to Epicor Contact rule was added on 2026-11-24; its property names, the Epicor Contact display properties and association type 148 were re-read from the portal that day (read-only, `npm run preflight` passes). Keys named 'notes' are documentation only.",
   "keyNormalization": {
     "caseInsensitive": true,
     "treatAsBlank": ["0", "null"]
@@ -22,7 +22,7 @@
         "quoteContactNumber": "person_contact_number",
         "dateQuoted": "date_quoted"
       },
-      "notes": "shipping_customer_id is the Epicor customer number. ship_to is the ship-to number (text: '1', '2', 'Pershing', or blank). person_contact_number is the quote's contact number, fed by Epicor QuoteHed.PrcConNum (the primary / sold-to customer contact); '0' or blank means the quote names no contact. date_quoted is the quote date. The last three are used by the rule quote_to_epicor_contact."
+      "notes": "shipping_customer_id is the Epicor customer number. ship_to is the ship-to number (text: '1', '2', 'Pershing', or blank). person_contact_number is the quote's contact number, fed by Epicor QuoteHed.PrcConNum (the primary / sold-to customer contact); '0' or blank means the quote names no contact. date_quoted is the quote date, a text property written like '2025-01-15T00:00:00' and blank on some older quotes. The last three are used by the rule quote_to_epicor_contact."
     },
     "quoteLine": {
       "label": "Epicor Quote Line Item",
@@ -64,13 +64,13 @@
       },
       "display": {
         "fromSchema": true,
-        "name": ["name", "contact_name", "full_name"],
-        "firstName": ["first_name", "firstname"],
-        "lastName": ["last_name", "lastname"],
-        "email": ["email", "email_address"],
-        "notes": "Only used to show a name next to an Epicor Contact record ID on the Review page and in its CSV; never used for matching. fromSchema true: the object's own display properties (primary and secondary, as set on the custom object in HubSpot) are read from its schema at every run. name, firstName, lastName and email each list property names to try; the first one that exists on the object in HubSpot is used and the others are ignored, so a name the portal does not have is harmless. To use a specific property, put its internal name first in the list."
+        "name": ["name"],
+        "firstName": ["firstname"],
+        "lastName": ["lastname"],
+        "email": ["email"],
+        "notes": "Only used to show a name next to an Epicor Contact record ID on the Review page and in its CSV; never used for matching. The four names were read from the Epicor Contact schema of portal 44686929 on 2026-11-24: name ('Name') is the object's primary display property and is required, so every contact has one; firstname ('First Name'), lastname ('Last Name') and email ('Email') are filled in on most contacts. The object has no secondary display properties. A contact is shown as its name, followed by its email address in brackets when it has one; first and last name are used when name is empty. fromSchema true: the object's own display properties (primary and secondary, as set on the custom object in HubSpot) are also read from its schema at every run, so a display property changed in HubSpot is followed without a change here. name, firstName, lastName and email each list property names to try; the first one that exists on the object in HubSpot is used. `npm run preflight` lists the ones in use."
       },
-      "notes": "custnum is the Epicor customer number. ship_to_number is blank on a customer-level contact and carries the ship-to number ('1', '2', 'Pershing') on a ship-to contact. contact_number is the Epicor contact number ('1' to '56'); it repeats across customers and across the ship-tos of one customer."
+      "notes": "custnum is the Epicor customer number. ship_to_number is blank on a customer-level contact and carries the ship-to number ('1', '2', 'Pershing') on a ship-to contact. contact_number is the Epicor contact number ('1' to '56'); it repeats across customers and across the ship-tos of one customer. The object's other properties (custid, customername, epicor_id, phone) are not read."
     },
     "company": {
       "label": "Company",
@@ -202,7 +202,7 @@
       "association": { "category": "USER_DEFINED", "typeId": 148 },
       "onMultipleTargets": "skip",
       "ifAssociatedElsewhere": "add",
-      "notes": "Add-only, going forward: links each quote to the one Epicor Contact it names and never removes a contact association a quote already has. Type 148 is Epicor Quote to Epicor Contact (147 is the reverse direction). A quote names its contact by customer number, ship-to number and contact number. Quotes whose contact number is blank or '0', or whose customer number is blank, are skipped. C is the Epicor Contact with that customer and contact number and no ship-to number (customer level); E is the one with that customer, the quote's ship-to number and that contact number. Ship-to numbers are compared without regard to case; '0' counts as blank for the contact number only. Only C exists: C is linked. Only E exists: E is linked. Both exist: a quote dated on or after cutoverDate gets C; a quote dated before it follows tiePolicy ('hold' holds it for review, 'prefer_ship_to' links E, 'prefer_customer_level' links C); a quote without a usable quote date is always held. More than one record for C or for E: held for review. Neither exists: left unmatched, with the reason. The environment variables CONTACT_QUOTE_CUTOVER_DATE and CONTACT_QUOTE_TIE_POLICY, when set, take the place of cutoverDate and tiePolicy."
+      "notes": "Add-only, going forward: links each quote to the one Epicor Contact it names and never removes a contact association a quote already has. Type 148 is Epicor Quote to Epicor Contact (147 is the reverse direction). A quote names its contact by customer number, ship-to number and contact number. Quotes whose contact number is blank or '0', or whose customer number is blank, are skipped. C is the Epicor Contact with that customer and contact number and no ship-to number (customer level); E is the one with that customer, the quote's ship-to number and that contact number. Ship-to numbers are compared without regard to case; '0' counts as blank for the contact number only. Only C exists: C is linked. Only E exists: E is linked. Both exist: a quote dated on or after cutoverDate gets C; a quote dated before it, and a quote without a usable quote date (date_quoted blank or not a date), follows tiePolicy ('hold' holds it for review, 'prefer_ship_to' links E, 'prefer_customer_level' links C). More than one record for C or for E: held for review under every tiePolicy. Neither exists: left unmatched, with the reason. The environment variables CONTACT_QUOTE_CUTOVER_DATE and CONTACT_QUOTE_TIE_POLICY, when set, take the place of cutoverDate and tiePolicy."
     }
   ],
   "dealAmount": {

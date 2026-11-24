@@ -272,7 +272,7 @@ Only the `Epicor Contact` custom object (`2-55947981`) is linked. The standard H
 | Epicor Quote | `shipping_customer_id` | `customerNumber` | The Epicor customer number |
 | Epicor Quote | `ship_to` | `shipTo` | "Ship To Number", text: `1`, `2`, `6`, `Pershing`, or blank |
 | Epicor Quote | `person_contact_number` | `quoteContactNumber` | "Person Contact Number", text. `0` or blank: the quote names no contact |
-| Epicor Quote | `date_quoted` | `dateQuoted` | The quote date |
+| Epicor Quote | `date_quoted` | `dateQuoted` | "Date Quoted", the quote date. A text property, written like `2025-01-15T00:00:00`; blank on some older quotes |
 | Epicor Contact | `custnum` | `customerNumber` | The Epicor customer number |
 | Epicor Contact | `ship_to_number` | `shipToNumber` | "Ship To Number", text. Blank on a customer-level contact; `1` to `6` and the like on a ship-to contact |
 | Epicor Contact | `contact_number` | `contactNumber` | "Contact Number", text: `1` to `56` |
@@ -288,7 +288,7 @@ Rule `quote_to_epicor_contact`, the last rule of every run.
 3. **Candidates.** `C` is the Epicor Contact with the quote's customer number, the quote's contact number and no ship-to number (the customer-level contact). `E`, only when the quote has a ship-to, is the Epicor Contact with the quote's customer number, the quote's ship-to number and the quote's contact number (the ship-to contact).
 4. **Duplicates are never guessed at.** If `C` is more than one record, or `E` is more than one record, the quote is held for review.
 5. **One candidate.** Only `C` exists: `C` is linked, also when the quote carries a ship-to. Only `E` exists: `E` is linked.
-6. **Both `C` and `E` exist.** A quote dated on or after the cutover date (`2025-01-01`) gets `C`. A quote dated before it follows the tie policy, `hold` as shipped: the quote is held for review with both candidates recorded. A quote whose `date_quoted` is blank or cannot be read is always held, under every tie policy, because it cannot be told which side of the cutover it is on.
+6. **Both `C` and `E` exist.** A quote dated on or after the cutover date (`2025-01-01`) gets `C`. A quote dated before it follows the tie policy, `hold` as shipped: the quote is held for review with both candidates recorded. A quote whose `date_quoted` is blank or cannot be read as a date cannot be placed on either side of the cutover, so it follows the tie policy too: held under `hold`, linked to `E` under `prefer_ship_to`, linked to `C` under `prefer_customer_level`. The report and the Review page keep the two apart ("dated before the cutover date" and "no usable quote date").
 7. **Neither exists.** The quote is left unmatched, with the reason: the contact number exists for that customer but only on another ship-to; the customer has no Epicor Contact with that number; or the customer has no Epicor Contact in HubSpot at all.
 8. **Add-only and repeatable.** A quote that already carries the contact it names is counted as already linked and left alone. Otherwise the one association is created next to whatever the quote already has. Nothing is removed or replaced, a second run finds every link in place and changes nothing, and a dry run reports what it would link without writing, exactly as for the other rules.
 
@@ -299,9 +299,17 @@ Rule `quote_to_epicor_contact`, the last rule of every run.
 | Setting | Environment variable | In the mapping (`rules[].quoteContact`) | Default |
 | --- | --- | --- | --- |
 | Cutover date | `CONTACT_QUOTE_CUTOVER_DATE` | `cutoverDate` | `2025-01-01` |
-| What happens to a quote dated before it when both `C` and `E` exist | `CONTACT_QUOTE_TIE_POLICY` | `tiePolicy` | `hold` |
+| What happens to a quote dated before it, or without a usable quote date, when both `C` and `E` exist | `CONTACT_QUOTE_TIE_POLICY` | `tiePolicy` | `hold` |
 
-Tie policies: `hold` (held for review), `prefer_ship_to` (link `E`), `prefer_customer_level` (link `C`). A variable, when set, takes the place of the value in the mapping file; a value that is not a date written `YYYY-MM-DD` or not one of the three policies stops the service at start with a message saying so. The policy only decides quotes dated before the cutover date: on or after it `C` is always linked, and duplicates and undated quotes are always held.
+Tie policies, for a quote where both `C` and `E` exist:
+
+| Tie policy | Quote dated on or after the cutover date | Quote dated before it | Quote date blank or not a date |
+| --- | --- | --- | --- |
+| `hold` (as shipped) | `C` linked | Held for review | Held for review |
+| `prefer_ship_to` | `C` linked | `E` linked | `E` linked |
+| `prefer_customer_level` | `C` linked | `C` linked | `C` linked |
+
+A variable, when set, takes the place of the value in the mapping file; a value that is not a date written `YYYY-MM-DD` or not one of the three policies stops the service at start with a message saying so. Only `hold` holds a tie: switching to `prefer_ship_to` or `prefer_customer_level` releases every held tie on the next run, the undated ones included. Duplicate contacts (step 4) are held under every policy, and on or after the cutover date `C` is always linked.
 
 Changing either setting takes effect on the next run after the deploy. Since nothing is ever removed, a later change does not undo links made under the earlier setting.
 
@@ -314,7 +322,18 @@ Changing either setting takes effect on the next run after the deploy. Since not
 
 ### The names shown next to a contact
 
-The Review page and its CSV show a name next to each candidate's record ID. Which properties give that name is worked out from HubSpot at every run and never used for matching: the Epicor Contact object's own display properties (primary and secondary, read from its schema), then the first property that exists out of the names listed under `objects.contact.display` in the mapping for a name, a first name, a last name and an email address. Only properties that exist are asked for, so a listed name the portal does not have is harmless. `preflight` prints which ones are in use. Of the listed names only `email` is known to exist on Epicor Contact; to use another property, put its internal name first in the matching list.
+The Review page and its CSV show a name next to each candidate's record ID. Which properties give that name is worked out from HubSpot at every run and never used for matching: the Epicor Contact object's own display properties (primary and secondary, read from its schema), then the first property that exists out of the names listed under `objects.contact.display` in the mapping for a name, a first name, a last name and an email address. Only properties that exist are asked for, so a listed name the portal does not have is harmless. `preflight` prints which ones are in use.
+
+As read from the Epicor Contact schema of portal `44686929` on 2026-11-24, and as listed in the mapping:
+
+| Part | Property | Label in HubSpot | Notes |
+| --- | --- | --- | --- |
+| Primary display property, and `name` | `name` | Name | Required on the object, so every Epicor Contact has one |
+| `firstName` | `firstname` | First Name | Used when `name` is empty |
+| `lastName` | `lastname` | Last Name | Used when `name` is empty |
+| `email` | `email` | Email | Shown in brackets after the name |
+
+The object has no secondary display properties. A candidate is therefore shown as, for example, `Jane Doe (jane@example.com)`, or as the name alone when the contact has no email address. The object's other own properties (`custid`, `customername`, `epicor_id`, `phone`) are not read. To use another property, put its internal name first in the matching list.
 
 ### The first run after this change is deployed
 
@@ -374,6 +393,6 @@ A dry run lists the changes it would hold without recording them.
 
 Tested: the automated suite (`npm test`) against an in-memory stand-in for the HubSpot API, on the embedded Postgres and on a Postgres 16 server through the `pg` driver. It covers the shipped mapping against a stand-in laid out like the Industrious portal, the command line end to end in its own process (including the service, the health check, the admin page and alerts through local stand-ins for Resend and Slack), migrations, the admin page's sign-in and form protections, changing and recovering the admin password, link health (per kind of record, in dry and live runs, with the two deal rules counted once), and "Sync now" and the schedule (through the real service in dry run, and the scheduler with pausing, interval changes and runs by hand). A copy of the portal's records and associations (read on 2026-11-12) was loaded into the stand-in and the service run against that copy. The suite also covers the Review pages (the lists, paging, record links, CSV downloads, text shown as text, no call to HubSpot) and releasing a held deal amount change (confirmation, form protections, applied by the next live run for the approved amount only, dropped when the quote amount moves, cancelling). The admin page, including link health, the password change, "Sync now" and the schedule, was checked in Chrome at desktop and phone widths against a local dry run with the stand-in HubSpot; the Review pages and a release, from ticking the change to the run that applied it, were checked the same way against a local live run with the stand-in. Read-only against the real portal: `preflight` passes, and a full `reconcile` dry run was made on 2026-11-13.
 
-Epicor Quote to Epicor Contact (added 2026-11-24) is covered by the automated suite only: the decision for one quote (blank and `0` contact numbers, `0` kept as a ship-to, ship-to case, customer-level only, ship-to only, both on either side of the cutover, each tie policy, undated quotes, duplicate contacts, each unmatched reason, the quote date formats), whole dry and live runs against the stand-in with the shipped mapping (type 148, nothing removed, a second run changes nothing), the run report and its CSV, Last run, Link health, the Review lists and their CSV downloads, the names shown next to a contact, `preflight`, migration 007 on an empty database and on one at migration 006, and the one-time full re-read. It has not been run against the real portal, not even read-only: `preflight` was not re-run there after this change, and the property names and association type 148 are as confirmed for the portal on 2026-11-24, not re-read by this service.
+Epicor Quote to Epicor Contact (added 2026-11-24) is covered by the automated suite: the decision for one quote (blank and `0` contact numbers, `0` kept as a ship-to, ship-to case, customer-level only, ship-to only, both on either side of the cutover, each tie policy for dated and for undated quotes, duplicate contacts, each unmatched reason, the quote date formats), releasing the held ties by switching the tie policy, whole dry and live runs against the stand-in with the shipped mapping (type 148, nothing removed, a second run changes nothing), the run report and its CSV, Last run, Link health, the Review lists and their CSV downloads, the names shown next to a contact, `preflight`, migration 007 on an empty database and on one at migration 006, and the one-time full re-read. Read-only against the real portal on 2026-11-24, with GET requests only: `preflight` passes on the shipped mapping (both custom objects, every mapped property, the display properties `name`, `firstname`, `lastname` and `email`, and type 148 in the direction Epicor Quote to Epicor Contact, with 147 the reverse); the Epicor Contact schema was read for its display properties; and `date_quoted` was read on every Epicor Quote, where it is either blank or written `YYYY-MM-DDTHH:MM:SS`, a form the service reads. No run of this rule, dry or live, has been made against the real portal.
 
 Not tested: any write to the real portal; a live `reconcile` against the real portal; the amounts HubSpot's rollup really shows after lines are linked (the projection assumes the quote amount is the sum of its line amounts, which held for every quote with lines when the portal was read); a live run on Railway (the build and the migrations have run there, the migrations against Railway's Postgres 18); delivery through the real Resend API or a real Slack webhook; `docker-compose.yml`.

@@ -131,7 +131,7 @@ test('quote contacts: ship-to numbers match without regard to case, and a ship-t
   assert.equal(decide(q('100', '0', '7', '2025-06-01'), contacts).targetId, 'onlyOnZero');
 });
 
-test('quote contacts: both exist: on or after the cutover date the customer-level contact is linked; before it, or without a date, the quote is held', () => {
+test('quote contacts: both exist: on or after the cutover date the customer-level contact is linked; before it, or without a date, the quote is held (tie policy hold, as shipped)', () => {
   const contacts = [['C', '100', '', '1'], ['E', '100', '1', '1']];
   const both = ['customer_level:C', 'ship_to:E'];
   for (const date of ['2025-01-01', '2025-01-02', '2026-11-24', '2025-01-01T00:00:00Z', String(Date.UTC(2025, 0, 1)), String(Date.UTC(2026, 5, 1))]) {
@@ -148,17 +148,32 @@ test('quote contacts: both exist: on or after the cutover date the customer-leve
   }
 });
 
-test('quote contacts: the tie policy and the cutover date can be changed; a quote without a usable date is held under every policy', () => {
+test('quote contacts: the tie policy and the cutover date can be changed; the policy decides a quote without a usable date like one dated before the cutover', () => {
   const contacts = [['C', '100', '', '1'], ['E', '100', '1', '1']];
+  const both = ['customer_level:C', 'ship_to:E'];
   const before = q('100', '1', '1', '2024-06-30');
-  assert.deepEqual(decide(before, contacts, { tiePolicy: 'prefer_ship_to' }), { outcome: 'link', reason: 'both_before_cutover_ship_to', targetId: 'E', candidates: ['customer_level:C', 'ship_to:E'], day: '2024-06-30' });
-  assert.deepEqual(decide(before, contacts, { tiePolicy: 'prefer_customer_level' }), { outcome: 'link', reason: 'both_before_cutover_customer_level', targetId: 'C', candidates: ['customer_level:C', 'ship_to:E'], day: '2024-06-30' });
+  assert.deepEqual(decide(before, contacts, { tiePolicy: 'prefer_ship_to' }), { outcome: 'link', reason: 'both_before_cutover_ship_to', targetId: 'E', candidates: both, day: '2024-06-30' });
+  assert.deepEqual(decide(before, contacts, { tiePolicy: 'prefer_customer_level' }), { outcome: 'link', reason: 'both_before_cutover_customer_level', targetId: 'C', candidates: both, day: '2024-06-30' });
   assert.equal(decide(before, contacts, { tiePolicy: 'hold' }).outcome, 'hold');
   // On or after the cutover the customer-level contact is linked whatever the policy.
   for (const tiePolicy of ['hold', 'prefer_ship_to', 'prefer_customer_level']) {
     assert.equal(decide(q('100', '1', '1', '2025-03-01'), contacts, { tiePolicy }).targetId, 'C', tiePolicy);
-    // Without a date it cannot be told which side of the cutover the quote is on.
-    assert.deepEqual([decide(q('100', '1', '1', ''), contacts, { tiePolicy }).outcome, decide(q('100', '1', '1', 'n/a'), contacts, { tiePolicy }).reason], ['hold', 'both_no_quote_date'], tiePolicy);
+  }
+  // Blank, or something that is not a date: only hold holds it. The reason says the quote had no date.
+  for (const date of ['', '   ', null, undefined, 'n/a', '13/13/2025', '2025-02-31']) {
+    assert.deepEqual(decide(q('100', '1', '1', date), contacts, { tiePolicy: 'hold' }), { outcome: 'hold', reason: 'both_no_quote_date', targetId: null, candidates: both, day: null }, JSON.stringify(date));
+    assert.deepEqual(decide(q('100', '1', '1', date), contacts, { tiePolicy: 'prefer_ship_to' }), { outcome: 'link', reason: 'both_no_quote_date_ship_to', targetId: 'E', candidates: both, day: null }, JSON.stringify(date));
+    assert.deepEqual(decide(q('100', '1', '1', date), contacts, { tiePolicy: 'prefer_customer_level' }), { outcome: 'link', reason: 'both_no_quote_date_customer_level', targetId: 'C', candidates: both, day: null }, JSON.stringify(date));
+    // The cutover date has no say over a quote without a date.
+    for (const cutoverDate of ['1990-01-01', '2099-01-01']) {
+      assert.equal(decide(q('100', '1', '1', date), contacts, { tiePolicy: 'prefer_ship_to', cutoverDate }).targetId, 'E');
+      assert.equal(decide(q('100', '1', '1', date), contacts, { tiePolicy: 'prefer_customer_level', cutoverDate }).targetId, 'C');
+      assert.equal(decide(q('100', '1', '1', date), contacts, { tiePolicy: 'hold', cutoverDate }).reason, 'both_no_quote_date');
+    }
+  }
+  // With one contact only, the date and the policy play no part.
+  for (const tiePolicy of ['hold', 'prefer_ship_to', 'prefer_customer_level']) {
+    assert.deepEqual([decide(q('100', '1', '1', ''), [['C', '100', '', '1']], { tiePolicy }).reason, decide(q('100', '1', '1', ''), [['E', '100', '1', '1']], { tiePolicy }).reason], ['customer_level_only', 'ship_to_only'], tiePolicy);
   }
   // A different cutover date moves the line.
   assert.equal(decide(before, contacts, { cutoverDate: '2024-06-30' }).reason, 'both_on_or_after_cutover');
@@ -265,8 +280,8 @@ const contactWrites = (fake) => fake.writes.filter((w) => w.to === P.epicorConta
 /** One customer with every case the rules name. Returns the record IDs. */
 function seedCases(fake) {
   const c = {
-    c1: addContact(fake, '', '1', { email: 'jane@example.com' }),
-    e1: addContact(fake, '1', '1', { email: 'dock@example.com' }),
+    c1: addContact(fake, '', '1', { name: 'Jane Doe', firstname: 'Jane', lastname: 'Doe', email: 'jane@example.com' }),
+    e1: addContact(fake, '1', '1', { name: 'Receiving Dock', lastname: 'Receiving Dock', email: 'dock@example.com' }),
     c2: addContact(fake, '', '2'),
     e3: addContact(fake, '2', '3'),
     dupA: addContact(fake, 'Pershing', '4'),
@@ -316,6 +331,8 @@ const EXPECTED_REASONS = {
   both_on_or_after_cutover: 2,
   both_before_cutover_ship_to: 0,
   both_before_cutover_customer_level: 0,
+  both_no_quote_date_ship_to: 0,
+  both_no_quote_date_customer_level: 0,
   duplicate_contacts: 1,
   both_before_cutover: 2,
   both_no_quote_date: 2,
@@ -420,8 +437,8 @@ test('quote contacts: a run links each quote to the one contact it names, adds n
     cutoverDate: '2025-01-01',
     quote: { quoteNumber: 'H1', customerNumber: '100', shipTo: '1', contactNumber: '1', dateQuoted: '2024-12-31', day: '2024-12-31' },
     candidates: [
-      { id: c.c1, role: 'customer_level', shipTo: '', label: 'jane@example.com', linked: true },
-      { id: c.e1, role: 'ship_to', shipTo: '1', label: 'dock@example.com', linked: true },
+      { id: c.c1, role: 'customer_level', shipTo: '', label: 'Jane Doe (jane@example.com)', linked: true },
+      { id: c.e1, role: 'ship_to', shipTo: '1', label: 'Receiving Dock (dock@example.com)', linked: true },
     ],
   });
   assert.equal(items[quotes.tieBefore].key, 'shipping_customer_id=100, ship_to=1, person_contact_number=1');
@@ -449,7 +466,7 @@ test('quote contacts: a run links each quote to the one contact it names, adds n
   // ---- the report ----
   const markdown = renderRunMarkdown(live);
   assert.match(markdown, /## Epicor Quote to Epicor Contact \(Item B2\)/);
-  assert.match(markdown, /quotes dated on or after 2025-01-01 get the customer-level contact; quotes dated before it are held for review; quotes without a usable quote date are held\./);
+  assert.match(markdown, /quotes dated on or after 2025-01-01 get the customer-level contact; quotes dated before it, and quotes without a usable quote date, are held for review \(tie policy hold\)\./);
   assert.match(markdown, /\| Quotes checked \| Skipped \(contact number blank or 0, or no customer number\) \| Evaluated \| Already linked \| Linked \| Held for review \| Unmatched \| Failed \|\n\| --- \| --- \| --- \| --- \| --- \| --- \| --- \| --- \|\n\| 19 \| 4 \| 15 \| 1 \| 6 \| 5 \| 3 \| 0 \|/);
   assert.match(markdown, /\| Held: both exist and the quote is dated before the cutover date \| 2 \|/);
   assert.match(markdown, /\| Unmatched: the contact number exists on another ship-to of that customer \| 1 \|/);
@@ -513,14 +530,15 @@ test('quote contacts: a quote that starts naming a contact, or whose contact arr
   await h.cleanup();
 });
 
-test('quote contacts: CONTACT_QUOTE_TIE_POLICY and CONTACT_QUOTE_CUTOVER_DATE change what a run does with a quote that has both contacts', async () => {
+test('quote contacts: CONTACT_QUOTE_TIE_POLICY and CONTACT_QUOTE_CUTOVER_DATE change what a run does with a quote that has both contacts; only hold holds an early or undated quote', async () => {
   const seed = (fake) => {
     const ids = {
       c: addContact(fake, '', '1'),
       e: addContact(fake, '1', '1'),
-      before: addQuote(fake, 'T1', { shipTo: '1', contactNumber: '1', date: '2024-06-30' }),
-      after: addQuote(fake, 'T2', { shipTo: '1', contactNumber: '1', date: '2025-06-30' }),
+      before: addQuote(fake, 'T1', { shipTo: '1', contactNumber: '1', date: '2024-06-30T00:00:00' }),
+      after: addQuote(fake, 'T2', { shipTo: '1', contactNumber: '1', date: '2025-06-30T00:00:00' }),
       undated: addQuote(fake, 'T3', { shipTo: '1', contactNumber: '1' }),
+      unreadable: addQuote(fake, 'T4', { shipTo: '1', contactNumber: '1', date: 'not a date' }),
     };
     fake.advance(10);
     return ids;
@@ -529,39 +547,136 @@ test('quote contacts: CONTACT_QUOTE_TIE_POLICY and CONTACT_QUOTE_CUTOVER_DATE ch
     const h = await makePortalHarness(options);
     const ids = seed(h.fake);
     const summary = await executeRun(h.ctx(), { mode: 'incremental' });
+    const linked = (quote) => contactsOf(h.fake, quote).map((id) => (id === ids.c ? 'C' : 'E'));
     const result = {
-      before: contactsOf(h.fake, ids.before).map((id) => (id === ids.c ? 'C' : 'E')),
-      after: contactsOf(h.fake, ids.after).map((id) => (id === ids.c ? 'C' : 'E')),
-      undated: contactsOf(h.fake, ids.undated),
+      linked: [linked(ids.before), linked(ids.after), linked(ids.undated), linked(ids.unreadable)],
       stats: h.rule(summary, RULE).quoteContact,
       review: await h.review(RULE),
+      markdown: renderRunMarkdown(summary),
+      archives: h.fake.writes.filter((w) => w.kind === 'archive').length,
       ids,
     };
     await h.cleanup();
     return result;
   };
+  const reasons = (stats) => Object.fromEntries(Object.entries(stats.reasons).filter(([, n]) => n > 0));
 
+  // As shipped (hold): the earlier quote and the two without a usable date are held.
   const byDefault = await run({});
-  assert.deepEqual([byDefault.before, byDefault.after, byDefault.undated], [[], ['C'], []]);
-  assert.deepEqual(byDefault.review, { [byDefault.ids.before]: 'multiple_targets', [byDefault.ids.undated]: 'multiple_targets' });
+  assert.deepEqual(byDefault.linked, [[], ['C'], [], []]);
+  assert.deepEqual(byDefault.review, { [byDefault.ids.before]: 'multiple_targets', [byDefault.ids.undated]: 'multiple_targets', [byDefault.ids.unreadable]: 'multiple_targets' });
+  assert.deepEqual(reasons(byDefault.stats), { both_on_or_after_cutover: 1, both_before_cutover: 1, both_no_quote_date: 2 });
+  assert.deepEqual([byDefault.stats.linked, byDefault.stats.held], [1, 3]);
 
+  // prefer_ship_to: the earlier quote and the quotes without a usable date get the ship-to contact. Nothing is left held.
   const shipTo = await run({ settings: { contactQuote: loadSettings({ CONTACT_QUOTE_TIE_POLICY: 'prefer_ship_to' }).contactQuote } });
-  assert.deepEqual([shipTo.before, shipTo.after, shipTo.undated], [['E'], ['C'], []]);
-  assert.deepEqual([shipTo.stats.tiePolicy, shipTo.stats.reasons.both_before_cutover_ship_to, shipTo.stats.held], ['prefer_ship_to', 1, 1]);
-  assert.deepEqual(shipTo.review, { [shipTo.ids.undated]: 'multiple_targets' });
+  assert.deepEqual(shipTo.linked, [['E'], ['C'], ['E'], ['E']]);
+  assert.deepEqual(reasons(shipTo.stats), { both_on_or_after_cutover: 1, both_before_cutover_ship_to: 1, both_no_quote_date_ship_to: 2 });
+  assert.deepEqual([shipTo.stats.tiePolicy, shipTo.stats.linked, shipTo.stats.held], ['prefer_ship_to', 4, 0]);
+  assert.deepEqual(shipTo.review, {});
+  assert.match(shipTo.markdown, /quotes dated on or after 2025-01-01 get the customer-level contact; quotes dated before it, and quotes without a usable quote date, get the ship-to contact \(tie policy prefer_ship_to\)\./);
+  assert.match(shipTo.markdown, /\| Both exist, quote has no usable quote date: ship-to contact \(tie policy prefer_ship_to\) \| 2 \|/);
+  assert.match(shipTo.markdown, /\| Both exist, quote dated before the cutover date: ship-to contact \(tie policy prefer_ship_to\) \| 1 \|/);
 
-  // The same, set in the mapping file instead of the variable.
+  // prefer_customer_level, set in the mapping file instead of the variable: all of them get the customer-level contact.
   const customerLevel = await run({ mutateMapping: (m) => { m.rules.find((r) => r.id === RULE).quoteContact.tiePolicy = 'prefer_customer_level'; } });
-  assert.deepEqual([customerLevel.before, customerLevel.after, customerLevel.undated], [['C'], ['C'], []]);
-  assert.equal(customerLevel.stats.reasons.both_before_cutover_customer_level, 1);
+  assert.deepEqual(customerLevel.linked, [['C'], ['C'], ['C'], ['C']]);
+  assert.deepEqual(reasons(customerLevel.stats), { both_on_or_after_cutover: 1, both_before_cutover_customer_level: 1, both_no_quote_date_customer_level: 2 });
+  assert.deepEqual([customerLevel.stats.linked, customerLevel.stats.held], [4, 0]);
+  assert.deepEqual(customerLevel.review, {});
+  assert.match(customerLevel.markdown, /quotes dated before it, and quotes without a usable quote date, get the customer-level contact \(tie policy prefer_customer_level\)\./);
+  assert.match(customerLevel.markdown, /\| Both exist, quote has no usable quote date: customer-level contact \(tie policy prefer_customer_level\) \| 2 \|/);
 
+  // The cutover date moves the dated quotes only; under hold the quotes without a date stay held wherever it is.
   const earlier = await run({ settings: { contactQuote: loadSettings({ CONTACT_QUOTE_CUTOVER_DATE: '2024-06-30' }).contactQuote } });
-  assert.deepEqual([earlier.before, earlier.after, earlier.undated], [['C'], ['C'], []]);
+  assert.deepEqual(earlier.linked, [['C'], ['C'], [], []]);
   assert.equal(earlier.stats.cutoverDate, '2024-06-30');
+  assert.deepEqual(earlier.review, { [earlier.ids.undated]: 'multiple_targets', [earlier.ids.unreadable]: 'multiple_targets' });
 
   const laterCutover = await run({ settings: { contactQuote: loadSettings({ CONTACT_QUOTE_CUTOVER_DATE: '2026-01-01' }).contactQuote } });
-  assert.deepEqual([laterCutover.before, laterCutover.after, laterCutover.undated], [[], [], []]);
-  assert.equal(laterCutover.stats.held, 3);
+  assert.deepEqual(laterCutover.linked, [[], [], [], []]);
+  assert.equal(laterCutover.stats.held, 4);
+
+  // Both variables together: a later cutover with prefer_ship_to sends every tie before it, and every undated one, to the ship-to contact.
+  const combined = await run({ settings: { contactQuote: loadSettings({ CONTACT_QUOTE_CUTOVER_DATE: '2026-01-01', CONTACT_QUOTE_TIE_POLICY: 'prefer_ship_to' }).contactQuote } });
+  assert.deepEqual(combined.linked, [['E'], ['E'], ['E'], ['E']]);
+
+  for (const result of [byDefault, shipTo, customerLevel, earlier, laterCutover, combined]) assert.equal(result.archives, 0);
+});
+
+test('quote contacts: switching the tie policy releases the held ties, undated ones included, on the next run; duplicates stay held and nothing is removed', async () => {
+  const release = async (tiePolicy, expected) => {
+    const h = await makePortalHarness();
+    const { fake } = h;
+    const c = addContact(fake, '', '1', { name: 'Jane Doe' });
+    const e = addContact(fake, '1', '1', { name: 'Dock Office' });
+    const dupA = addContact(fake, '2', '7');
+    const dupB = addContact(fake, '2', '7');
+    const cDup = addContact(fake, '', '7');
+    const other = addContact(fake, '', '9');
+    const quotes = {
+      before: addQuote(fake, 'R1', { shipTo: '1', contactNumber: '1', date: '2023-03-01T00:00:00' }),
+      undated: addQuote(fake, 'R2', { shipTo: '1', contactNumber: '1' }),
+      unreadable: addQuote(fake, 'R3', { shipTo: '1', contactNumber: '1', date: 'TBD' }),
+      // Undated, and already carrying the other candidate and an unrelated contact from the retired workflow.
+      overLinked: addQuote(fake, 'R4', { shipTo: '1', contactNumber: '1' }),
+      undatedDuplicate: addQuote(fake, 'R5', { shipTo: '2', contactNumber: '7' }),
+    };
+    fake.associate(P.quote, quotes.overLinked, P.epicorContact, tiePolicy === 'prefer_ship_to' ? c : e, 148);
+    fake.associate(P.quote, quotes.overLinked, P.epicorContact, other, 148);
+    const name = (id) => ({ [c]: 'C', [e]: 'E', [other]: 'other', [dupA]: 'dupA', [dupB]: 'dupB', [cDup]: 'cDup' })[id];
+    const linked = () => Object.fromEntries(Object.entries(quotes).map(([key, id]) => [key, contactsOf(fake, id).map(name).sort()]));
+    fake.advance(10);
+
+    // As shipped: all five are held.
+    const held = await executeRun(h.ctx(), { mode: 'incremental' });
+    assert.deepEqual([h.rule(held, RULE).quoteContact.held, h.rule(held, RULE).quoteContact.linked], [5, 0]);
+    assert.deepEqual(Object.keys(await h.review(RULE)).length, 5);
+    const start = linked();
+    assert.deepEqual(start.undated, []);
+
+    // The operator sets CONTACT_QUOTE_TIE_POLICY. Nothing changed in HubSpot, so the next scheduled run reads no quote again.
+    h.settings.contactQuote = loadSettings({ CONTACT_QUOTE_TIE_POLICY: tiePolicy }).contactQuote;
+    fake.advance(30);
+    const writesBefore = fake.writes.length;
+    const released = await executeRun(h.ctx(), { mode: 'incremental' });
+    assert.equal(released.status, 'ok');
+    const stats = h.rule(released, RULE).quoteContact;
+    assert.deepEqual([stats.tiePolicy, stats.linked, stats.held, stats.reasons.duplicate_contacts, stats.reasons.both_no_quote_date, stats.reasons.both_before_cutover], [tiePolicy, 4, 1, 1, 0, 0]);
+    assert.equal(stats.reasons[`both_no_quote_date_${expected.suffix}`], 3);
+    assert.equal(stats.reasons[`both_before_cutover_${expected.suffix}`], 1);
+    assert.deepEqual(linked(), {
+      before: [expected.contact],
+      undated: [expected.contact],
+      unreadable: [expected.contact],
+      overLinked: ['C', 'E', 'other'],
+      undatedDuplicate: [],
+    });
+    // Only the duplicate is still on the review list. Every write added a link of type 148; none removed one.
+    assert.deepEqual(await h.review(RULE), { [quotes.undatedDuplicate]: 'multiple_targets' });
+    const writes = fake.writes.slice(writesBefore);
+    assert.equal(writes.filter((w) => w.kind === 'archive').length, 0);
+    assert.ok(writes.length > 0 && writes.every((w) => w.kind === 'associate' && w.from === P.quote && w.to === P.epicorContact
+      && w.inputs.every((input) => input.types.length === 1 && input.types[0].associationTypeId === 148 && input.types[0].associationCategory === 'USER_DEFINED')), JSON.stringify(writes));
+    assert.equal(writes.reduce((n, w) => n + w.inputs.length, 0), 4);
+
+    // The run after that has nothing left to do.
+    fake.advance(30);
+    const settled = await executeRun(h.ctx(), { mode: 'incremental' });
+    assert.equal(fake.writes.length, writesBefore + writes.length);
+    assert.deepEqual([h.rule(settled, RULE).quoteContact.linked, h.rule(settled, RULE).quoteContact.alreadyLinked, h.rule(settled, RULE).quoteContact.held], [0, 4, 1]);
+
+    // Back to hold: the quotes keep what they were given and go back on the list as ties, each showing its contact as already on the quote.
+    h.settings.contactQuote = loadSettings({ CONTACT_QUOTE_TIE_POLICY: 'hold' }).contactQuote;
+    fake.advance(30);
+    const back = await executeRun(h.ctx(), { mode: 'incremental' });
+    assert.equal(fake.writes.length, writesBefore + writes.length);
+    assert.deepEqual([h.rule(back, RULE).quoteContact.held, h.rule(back, RULE).quoteContact.heldWithCandidateLinked], [5, 4]);
+    assert.deepEqual(linked().undated, [expected.contact]);
+    await h.cleanup();
+  };
+  await release('prefer_ship_to', { contact: 'E', suffix: 'ship_to' });
+  await release('prefer_customer_level', { contact: 'C', suffix: 'customer_level' });
 });
 
 test('quote contacts: a failing association is reported and retried; a contact deleted in HubSpot is not an error; --limit holds the rest back', async () => {
@@ -617,7 +732,7 @@ test('quote contacts: quotes staged before the new properties were mapped are re
   assert.equal(first.ingest.quoteHeader.mode, 'full');
   const cursor = async (key) => (await h.db.query('SELECT properties_read, display_properties FROM ingest_cursors WHERE object_key = $1', [key])).rows[0];
   assert.deepEqual((await cursor('quoteHeader')).properties_read, ['quote_number', 'customer_uid', 'shipping_customer_id', 'hubspot_deal_id', 'amount', 'ship_to', 'person_contact_number', 'date_quoted']);
-  assert.deepEqual((await cursor('contact')).properties_read, ['custnum', 'ship_to_number', 'contact_number', 'email']);
+  assert.deepEqual((await cursor('contact')).properties_read, ['custnum', 'ship_to_number', 'contact_number', 'name', 'firstname', 'lastname', 'email']);
 
   // A staging database as it was before this change: no record of what was read, and quotes staged without the three properties.
   await h.db.query('UPDATE ingest_cursors SET properties_read = NULL, display_properties = NULL');
@@ -657,40 +772,55 @@ test('quote contacts: the name shown next to a contact comes from the properties
   assert.equal(displayLabel({ ...display, firstName: null, lastName: null, email: null, secondary: ['title'] }, { title: 'Buyer' }), 'Buyer');
   assert.equal(displayLabel(null, { name: 'x' }), '');
 
-  // The portal-shaped fixture has an email property only: the label is the email address.
-  const plain = await makePortalHarness();
-  assert.deepEqual(await resolveDisplay(plain.ctx().api, plain.mapping.objects.contact), { primary: null, secondary: [], name: null, firstName: null, lastName: null, email: 'email' });
-  assert.equal(await resolveDisplay(plain.ctx().api, plain.mapping.objects.quoteHeader), null, 'an object without a display section is left alone');
-  await plain.cleanup();
-
-  // A portal whose Epicor Contact has a display property and name properties.
-  const h = await makePortalHarness({ seed: seedWithNames });
+  // The shipped mapping against the portal's Epicor Contact: name is its primary display property, and it has first name, last name and email.
+  const h = await makePortalHarness();
   const { fake } = h;
-  assert.deepEqual(await resolveDisplay(h.ctx().api, h.mapping.objects.contact), {
-    primary: 'contact_name', secondary: ['email'], name: 'contact_name', firstName: 'first_name', lastName: 'last_name', email: 'email',
-  });
-  const c = addContact(fake, '', '1', { contact_name: 'Jane Doe', first_name: 'Jane', last_name: 'Doe', email: 'jane@example.com' });
-  const e = addContact(fake, '1', '1', { first_name: 'Dock', last_name: 'Office' });
+  const { notes, ...listed } = h.mapping.objects.contact.display;
+  assert.deepEqual(listed, { fromSchema: true, name: ['name'], firstName: ['firstname'], lastName: ['lastname'], email: ['email'] }, 'only properties the portal has are listed');
+  assert.deepEqual(await resolveDisplay(h.ctx().api, h.mapping.objects.contact), { primary: 'name', secondary: [], name: 'name', firstName: 'firstname', lastName: 'lastname', email: 'email' });
+  assert.equal(await resolveDisplay(h.ctx().api, h.mapping.objects.quoteHeader), null, 'an object without a display section is left alone');
+  const c = addContact(fake, '', '1', { name: 'Jane Doe', firstname: 'Jane', lastname: 'Doe', email: 'jane@example.com' });
+  // No name on the record: first and last name are used.
+  const e = addContact(fake, '1', '1', { firstname: 'Dock', lastname: 'Office' });
   const quote = addQuote(fake, 'D1', { shipTo: '1', contactNumber: '1', date: '2024-01-01' });
   fake.advance(10);
   await executeRun(h.ctx(), { mode: 'incremental' });
   const labels = async () => (await openReviewItems(h.db, RULE)).find((item) => item.id === quote).context.candidates.map((x) => [x.id, x.label]);
   assert.deepEqual(await labels(), [[c, 'Jane Doe (jane@example.com)'], [e, 'Dock Office']]);
-  assert.deepEqual((await h.db.query(`SELECT properties_read FROM ingest_cursors WHERE object_key = 'contact'`)).rows[0].properties_read, ['custnum', 'ship_to_number', 'contact_number', 'contact_name', 'email', 'first_name', 'last_name']);
+  assert.deepEqual((await h.db.query(`SELECT properties_read FROM ingest_cursors WHERE object_key = 'contact'`)).rows[0].properties_read, ['custnum', 'ship_to_number', 'contact_number', 'name', 'firstname', 'lastname', 'email']);
 
   // HubSpot refusing the schema read does not stop the run: the properties resolved before are used.
   fake.advance(30);
-  fake.updateRecord(P.epicorContact, e, { last_name: 'Desk' });
+  fake.updateRecord(P.epicorContact, e, { lastname: 'Desk' });
   fake.failNext({ method: 'GET', pathIncludes: '/schemas', status: 403, body: { status: 'error', message: 'missing scope' }, times: 5 });
   const run = await executeRun(h.ctx(), { mode: 'incremental' });
   assert.equal(run.status, 'ok');
   assert.ok(h.logs.some((l) => l.level === 'warn' && /could not read the display properties/.test(l.msg)));
   assert.deepEqual(await labels(), [[c, 'Jane Doe (jane@example.com)'], [e, 'Dock Desk']]);
   await h.cleanup();
+
+  // An object laid out differently: its schema display properties are followed, and of the names listed for each part the first one the object has is used.
+  const other = await makePortalHarness({
+    seed: seedOtherNames,
+    mutateMapping: (m) => { m.objects.contact.display = { fromSchema: true, name: ['full_name', 'contact_name'], firstName: ['first_name'], lastName: ['surname', 'last_name'], email: ['email_address', 'email'] }; },
+  });
+  assert.deepEqual(await resolveDisplay(other.ctx().api, other.mapping.objects.contact), {
+    primary: 'contact_name', secondary: ['email'], name: 'contact_name', firstName: 'first_name', lastName: 'last_name', email: 'email',
+  });
+  // Without the schema: the listed names only.
+  assert.deepEqual(await resolveDisplay(other.ctx().api, { ...other.mapping.objects.contact, display: { ...other.mapping.objects.contact.display, fromSchema: false } }), {
+    primary: null, secondary: [], name: 'contact_name', firstName: 'first_name', lastName: 'last_name', email: 'email',
+  });
+  await other.cleanup();
+
+  // The shipped names against an object that has only an email property: the email address is the label.
+  const emailOnly = await makePortalHarness({ seed: seedEmailOnly });
+  assert.deepEqual(await resolveDisplay(emailOnly.ctx().api, emailOnly.mapping.objects.contact), { primary: null, secondary: [], name: null, firstName: null, lastName: null, email: 'email' });
+  await emailOnly.cleanup();
 });
 
-/** The portal, with an Epicor Contact object that has a display property and name properties. */
-function seedWithNames(fake) {
+/** The portal, with an Epicor Contact object whose display property and name properties have other names. */
+function seedOtherNames(fake) {
   seedPortalSchema(fake);
   fake.defineObject(P.epicorContact, {
     name: 'epicor_contacts',
@@ -699,6 +829,12 @@ function seedWithNames(fake) {
     // A display property the object no longer has is ignored.
     secondaryDisplayProperties: ['email', 'retired_property'],
   });
+}
+
+/** The portal, with an Epicor Contact object that has no display property and, of the properties that name a contact, only email. */
+function seedEmailOnly(fake) {
+  seedPortalSchema(fake);
+  fake.defineObject(P.epicorContact, { name: 'epicor_contacts', properties: ['custnum', 'epicor_id', 'email', 'ship_to_number', 'contact_number'] });
 }
 
 test('quote contacts: preflight checks the properties and association type 148 against the portal, lists the display properties, and only reads', async () => {
@@ -712,10 +848,18 @@ test('quote contacts: preflight checks the properties and association type 148 a
     'property contact.customerNumber (custnum)', 'property contact.shipToNumber (ship_to_number)', 'property contact.contactNumber (contact_number)',
     `association for ${RULE}: type 148`,
   ]) assert.ok(names.includes(name), name);
-  // Of the names listed under display only email exists in this portal: reported, never a failure.
-  assert.deepEqual(ok.checks.find((check) => check.name === 'display properties of contact'), { name: 'display properties of contact', ok: true, detail: 'using email' });
-  assert.ok(h.fake.requests.every((r) => r.method === 'GET'));
+  // The four properties that name a contact, as the portal has them.
+  assert.deepEqual(ok.checks.find((check) => check.name === 'display properties of contact'), { name: 'display properties of contact', ok: true, detail: 'using name, firstname, lastname, email' });
+  assert.ok(h.fake.requests.length > 0 && h.fake.requests.every((r) => r.method === 'GET'));
+  assert.equal(h.fake.writes.length, 0);
   await h.cleanup();
+
+  // A display name the object does not have is reported, never a failure.
+  const emailOnly = await makePortalHarness({ seed: seedEmailOnly });
+  const fewer = await runPreflight(emailOnly.ctx({ dryRun: true }));
+  assert.equal(fewer.ok, true);
+  assert.equal(fewer.checks.find((check) => check.name === 'display properties of contact').detail, 'using email');
+  await emailOnly.cleanup();
 
   // A portal without the quote's ship-to property, and with the association only in the other direction's type.
   const broken = await makePortalHarness({
@@ -815,7 +959,7 @@ test('quote contacts: the admin page shows the counts of the last run, link heal
   const block = overview.text.split('<section class="review-pair"').find((part) => part.startsWith(' id="quoteHeader-contact"'));
   assert.match(block, /<h3>Epicor Quote <span class="health-to">to<\/span> Epicor Contact<\/h3>/);
   assert.match(block, new RegExp(`<td>Epicor Quote to Epicor Contact<span class="sub">Matched on <code>shipping_customer_id</code> and <code>ship_to</code> and <code>person_contact_number</code></span></td><td class="num" data-label="Held for review"><a href="/review/records\\?rule=${RULE}&amp;status=multiple_targets">6</a></td><td class="num" data-label="No match"><a href="/review/records\\?rule=${RULE}&amp;status=no_target">3</a></td><td class="num" data-label="No ID">0</td><td class="num" data-label="Failed">0</td>`));
-  assert.match(block, /<p class="hint">Add-only: a contact is added to a quote and none is removed\. When a contact number exists both at customer level and on the quote's ship-to, quotes dated on or after 2025-01-01 are linked to the customer-level contact, earlier quotes are held for review, and quotes without a usable quote date are held\. Quotes whose contact number is blank or 0 name no contact: they are skipped and not listed here\.<\/p>/);
+  assert.match(block, /<p class="hint">Add-only: a contact is added to a quote and none is removed\. When a contact number exists both at customer level and on the quote's ship-to, quotes dated on or after 2025-01-01 are linked to the customer-level contact, and earlier quotes and quotes without a usable quote date are held for review\. Quotes whose contact number is blank or 0 name no contact: they are skipped and not listed here\.<\/p>/);
 
   // ---- held quotes: both candidates, each a link into HubSpot, with its name and whether the quote carries it ----
   const held = await a.request('GET', `${LIST}multiple_targets`, { cookie });
@@ -827,9 +971,9 @@ test('quote contacts: the admin page shows the counts of the last run, link heal
   assert.equal(heldRows.length, 6);
   const rowOf = (rows, id, type = P.quote) => rows.find((row) => row.includes(`/record/${type}/${id}"`) && row.startsWith(`<tr><td data-label="Epicor Quote">${link(P.quote, id)}`));
   const since = '2026-11-01 00:40 UTC';
-  assert.equal(rowOf(heldRows, quotes.tieBefore), `<tr><td data-label="Epicor Quote">${link(P.quote, quotes.tieBefore)}<span class="sub">Quote H1</span></td><td data-label="Customer">100</td><td data-label="Ship to">1</td><td data-label="Contact number">1</td><td data-label="Date quoted" class="nowrap">2024-12-31</td><td data-label="Why" class="detail">The contact number exists at customer level and on the quote&#39;s ship-to, and the quote is dated before 2025-01-01</td><td data-label="Customer-level contact"><span class="cand">${link(P.epicorContact, c.c1)}<span class="sub">jane@example.com &middot; On the quote already</span></span></td><td data-label="Ship-to contact"><span class="cand">${link(P.epicorContact, c.e1)}<span class="sub">dock@example.com &middot; Ship to 1 &middot; On the quote already</span></span></td><td data-label="On the list since" class="nowrap">${since}</td></tr>`);
+  assert.equal(rowOf(heldRows, quotes.tieBefore), `<tr><td data-label="Epicor Quote">${link(P.quote, quotes.tieBefore)}<span class="sub">Quote H1</span></td><td data-label="Customer">100</td><td data-label="Ship to">1</td><td data-label="Contact number">1</td><td data-label="Date quoted" class="nowrap">2024-12-31</td><td data-label="Why" class="detail">The contact number exists at customer level and on the quote&#39;s ship-to, and the quote is dated before 2025-01-01</td><td data-label="Customer-level contact"><span class="cand">${link(P.epicorContact, c.c1)}<span class="sub">Jane Doe (jane@example.com) &middot; On the quote already</span></span></td><td data-label="Ship-to contact"><span class="cand">${link(P.epicorContact, c.e1)}<span class="sub">Receiving Dock (dock@example.com) &middot; Ship to 1 &middot; On the quote already</span></span></td><td data-label="On the list since" class="nowrap">${since}</td></tr>`);
   // No quote date: said so, and neither candidate is on the quote.
-  assert.equal(rowOf(heldRows, quotes.tieNoDate), `<tr><td data-label="Epicor Quote">${link(P.quote, quotes.tieNoDate)}<span class="sub">Quote H2</span></td><td data-label="Customer">100</td><td data-label="Ship to">1</td><td data-label="Contact number">1</td><td data-label="Date quoted" class="nowrap"><span class="muted">blank</span></td><td data-label="Why" class="detail">The contact number exists at customer level and on the quote&#39;s ship-to, and the quote has no usable quote date</td><td data-label="Customer-level contact"><span class="cand">${link(P.epicorContact, c.c1)}<span class="sub">jane@example.com &middot; Not on the quote</span></span></td><td data-label="Ship-to contact"><span class="cand">${link(P.epicorContact, c.e1)}<span class="sub">dock@example.com &middot; Ship to 1 &middot; Not on the quote</span></span></td><td data-label="On the list since" class="nowrap">${since}</td></tr>`);
+  assert.equal(rowOf(heldRows, quotes.tieNoDate), `<tr><td data-label="Epicor Quote">${link(P.quote, quotes.tieNoDate)}<span class="sub">Quote H2</span></td><td data-label="Customer">100</td><td data-label="Ship to">1</td><td data-label="Contact number">1</td><td data-label="Date quoted" class="nowrap"><span class="muted">blank</span></td><td data-label="Why" class="detail">The contact number exists at customer level and on the quote&#39;s ship-to, and the quote has no usable quote date</td><td data-label="Customer-level contact"><span class="cand">${link(P.epicorContact, c.c1)}<span class="sub">Jane Doe (jane@example.com) &middot; Not on the quote</span></span></td><td data-label="Ship-to contact"><span class="cand">${link(P.epicorContact, c.e1)}<span class="sub">Receiving Dock (dock@example.com) &middot; Ship to 1 &middot; Not on the quote</span></span></td><td data-label="On the list since" class="nowrap">${since}</td></tr>`);
   // A date that cannot be read is shown as it is written on the quote.
   assert.match(rowOf(heldRows, quotes.tieBadDate), /<td data-label="Date quoted" class="nowrap">not a date<\/td>/);
   // Duplicate contacts: both records in the same column.
@@ -879,8 +1023,8 @@ test('quote contacts: the admin page shows the counts of the last run, link heal
     quotes.tieBefore, url(P.quote, quotes.tieBefore), 'H1', 'Held for review: more than one match',
     `"The contact number exists at customer level and on the quote's ship-to, and the quote is dated before 2025-01-01"`,
     '100', '1', '1', '2024-12-31',
-    c.c1, url(P.epicorContact, c.c1), 'jane@example.com', 'yes',
-    c.e1, url(P.epicorContact, c.e1), 'dock@example.com', '1', 'yes',
+    c.c1, url(P.epicorContact, c.c1), 'Jane Doe (jane@example.com)', 'yes',
+    c.e1, url(P.epicorContact, c.e1), 'Receiving Dock (dock@example.com)', '1', 'yes',
     '', '', '', '', '',
     '2025-01-01', `"contact number 1 exists at customer level (Epicor Contact ${c.c1}) and on ship to ""1"" (Epicor Contact ${c.e1}); the quote is dated 2024-12-31, before 2025-01-01"`,
     listedAt(csvRow(heldCsv, quotes.tieBefore)),
@@ -888,7 +1032,7 @@ test('quote contacts: the admin page shows the counts of the last run, link heal
   assert.match(listedAt(csvRow(heldCsv, quotes.tieBefore)), /^2026-11-01T00:40:00/);
   // Two records in one cell are separated by "; ".
   assert.ok(csvRow(heldCsv, quotes.duplicates).includes(`,,,,,${c.dupA}; ${c.dupB},${url(P.epicorContact, c.dupA)}; ${url(P.epicorContact, c.dupB)},; ,Pershing; pershing,yes; no,`), csvRow(heldCsv, quotes.duplicates));
-  assert.ok(csvRow(heldCsv, quotes.tieNoDate).includes(`,100,1,1,,${c.c1},${url(P.epicorContact, c.c1)},jane@example.com,no,${c.e1},${url(P.epicorContact, c.e1)},dock@example.com,1,no,`));
+  assert.ok(csvRow(heldCsv, quotes.tieNoDate).includes(`,100,1,1,,${c.c1},${url(P.epicorContact, c.c1)},Jane Doe (jane@example.com),no,${c.e1},${url(P.epicorContact, c.e1)},Receiving Dock (dock@example.com),1,no,`));
   // A name that a spreadsheet would run as a formula is written as text.
   assert.ok(csvRow(heldCsv, odd).includes(`,${formula},${url(P.epicorContact, formula)},"'=HYPERLINK(""http://evil.example"",""x"")",3,no,`), csvRow(heldCsv, odd));
   assert.ok(csvRow(heldCsv, odd).includes(`,<b>Q</b>,Held for review: more than one match,`));
@@ -911,7 +1055,7 @@ test('quote contacts: the admin page shows the counts of the last run, link heal
   // With CONTACT_QUOTE_CUTOVER_DATE and CONTACT_QUOTE_TIE_POLICY set on the service, the page describes the rule as it runs.
   const b = await startAdmin(h, { mapping: h.mapping, now: () => new Date(fake.clock), env: { DRY_RUN: 'false', CONTACT_QUOTE_CUTOVER_DATE: '2024-07-01', CONTACT_QUOTE_TIE_POLICY: 'prefer_ship_to' } });
   const other = await b.request('GET', '/review', { cookie: (await b.login()).cookie });
-  assert.match(other.text, /quotes dated on or after 2024-07-01 are linked to the customer-level contact, earlier quotes are linked to the ship-to contact, and quotes without a usable quote date are held\./);
+  assert.match(other.text, /quotes dated on or after 2024-07-01 are linked to the customer-level contact, and earlier quotes and quotes without a usable quote date are linked to the ship-to contact\./);
   await b.close();
   await h.cleanup();
 });

@@ -58,6 +58,9 @@ test('the shipped mapping is ready for Items B1 and B3, links quotes to Epicor C
   const c = mapping.objects.contact.properties;
   assert.deepEqual([c.customerNumber, c.shipToNumber, c.contactNumber], ['custnum', 'ship_to_number', 'contact_number']);
   assert.equal(mapping.objects.contact.objectType, '2-55947981');
+  // The names shown next to a contact: the Epicor Contact properties the portal has, its display property first.
+  const d = mapping.objects.contact.display;
+  assert.deepEqual([d.fromSchema, d.name, d.firstName, d.lastName, d.email], [true, ['name'], ['firstname'], ['lastname'], ['email']]);
   // Removing contact associations is a separate, manual command, and it is switched off.
   assert.equal(mapping.contactCleanup.enabled, false);
   assert.deepEqual(mappingProblems(mapping, { forCleanup: true }), []);

@@ -152,6 +152,60 @@ function projectionSection(d) {
   return lines;
 }
 
+const QUOTE_CONTACT_REASONS = {
+  blank_contact_number: 'Skipped: the quote has no contact number (blank or 0)',
+  blank_customer: 'Skipped: the quote has no customer number',
+  customer_level_only: 'Matched the customer-level contact (the only one with that number)',
+  ship_to_only: "Matched the contact on the quote's ship-to (the only one with that number)",
+  both_on_or_after_cutover: 'Both exist, quote dated on or after the cutover date: customer-level contact',
+  both_before_cutover_ship_to: 'Both exist, quote dated before the cutover date: ship-to contact (tie policy prefer_ship_to)',
+  both_before_cutover_customer_level: 'Both exist, quote dated before the cutover date: customer-level contact (tie policy prefer_customer_level)',
+  duplicate_contacts: 'Held: more than one Epicor Contact carries the same customer, ship-to and contact number',
+  both_before_cutover: 'Held: both exist and the quote is dated before the cutover date',
+  both_no_quote_date: 'Held: both exist and the quote has no usable quote date',
+  on_other_ship_to: 'Unmatched: the contact number exists on another ship-to of that customer',
+  contact_number_not_found: 'Unmatched: that customer has no contact with this contact number',
+  customer_has_no_contacts: 'Unmatched: the customer has no Epicor Contact in HubSpot',
+};
+
+export function quoteContactReasonText(reason) {
+  return QUOTE_CONTACT_REASONS[reason] ?? reason;
+}
+
+/** The counts of a quote-to-contact rule, in the words used everywhere they are shown. */
+export function quoteContactLine(rule, dryRun) {
+  const q = rule.quoteContact;
+  return `${q.evaluated} evaluated, ${q.skipped} skipped (contact number blank or 0), ${q.alreadyLinked} already linked, ${dryRun ? q.wouldLink : q.linked} ${dryRun ? 'would be linked' : 'linked'}, ${q.held} held for review, ${q.unmatched} unmatched`;
+}
+
+function quoteContactSection(rule, dry) {
+  const q = rule.quoteContact;
+  const lines = [`## ${rule.label}${rule.item ? ` (Item ${rule.item})` : ''}`, ''];
+  lines.push('Add-only: the Epicor Contact a quote names is added next to the contacts the quote already has; no contact association is removed. A quote names its contact by customer number, ship-to number and contact number (Epicor QuoteHed.PrcConNum, the primary / sold-to customer contact).');
+  lines.push('');
+  lines.push(`When the contact number exists both at customer level and on the quote's ship-to: quotes dated on or after ${q.cutoverDate} get the customer-level contact; ${q.tiePolicy === 'hold'
+    ? 'quotes dated before it are held for review'
+    : `quotes dated before it get the ${q.tiePolicy === 'prefer_ship_to' ? 'ship-to' : 'customer-level'} contact (tie policy ${q.tiePolicy})`}; quotes without a usable quote date are held.`);
+  lines.push('');
+  lines.push(table(
+    ['Quotes checked', 'Skipped (contact number blank or 0, or no customer number)', 'Evaluated', 'Already linked', dry ? 'Would be linked' : 'Linked', 'Held for review', 'Unmatched', 'Failed'],
+    [[rule.sources, q.skipped, q.evaluated, q.alreadyLinked, dry ? q.wouldLink : q.linked, q.held, q.unmatched, rule.failed]],
+  ));
+  lines.push('');
+  const reasons = Object.entries(q.reasons || {}).filter(([, n]) => n > 0);
+  if (reasons.length) {
+    lines.push(table(['How each quote was decided', 'Quotes'], reasons.map(([reason, n]) => [quoteContactReasonText(reason), n])));
+    lines.push('');
+  }
+  if (q.held > 0) {
+    lines.push(`${q.heldWithCandidateLinked || 0} of the ${q.held} held quote(s) already carry at least one of their candidate contacts in HubSpot.`);
+    lines.push('');
+  }
+  lines.push('Skipped quotes are not a problem to fix and are not on the review list. Held and unmatched quotes are in the unresolved CSV with their candidate contacts and, after a live run, on the Review page.');
+  lines.push('');
+  return lines;
+}
+
 /** Before and after counts for one rule. In dry run "after" is the projection. */
 export function ruleCounts(rule, dryRun) {
   const createdSources = dryRun ? rule.planned : rule.created + rule.createdUnverified;
@@ -244,6 +298,11 @@ export function renderRunMarkdown(summary) {
     lines.push(`${rule.label}: ${rule.notAttempted} more record(s) need this association and were left for a run without --limit.`);
   }
   if (limited.length) lines.push('');
+  const contactRules = summary.rules.filter((r) => r.quoteContact);
+  for (const rule of contactRules) {
+    lines.push(`${rule.label}: "Blank Epicor ID" counts the ${rule.quoteContact.skipped} quote(s) that name no contact (contact number blank or 0); they are skipped, not a problem. Details in the section for this association below.`);
+  }
+  if (contactRules.length) lines.push('');
   const gone = summary.rules.reduce((n, r) => n + (r.gone || 0), 0);
   if (gone > 0) {
     lines.push(`${gone} record(s) no longer exist in HubSpot and were dropped from the staging database.`);
@@ -270,6 +329,7 @@ export function renderRunMarkdown(summary) {
     lines.push(`${unverified} filled record(s) could not be confirmed on re-read and will be checked again on the next run.`);
     lines.push('');
   }
+  for (const rule of contactRules) lines.push(...quoteContactSection(rule, dry));
   if (summary.dealAmount) {
     const d = summary.dealAmount;
     lines.push('## Deal amounts (Item B3)');
@@ -334,10 +394,16 @@ export function writeRunReport(dir, summary) {
   fs.writeFileSync(files.markdown, renderRunMarkdown(summary) + '\n');
   fs.writeFileSync(files.json, JSON.stringify(summary, null, 2));
 
-  const rows = ['rule,record_id,status,epicor_key,detail'];
+  // The last six columns are filled for Epicor Quote to Epicor Contact only.
+  const rows = ['rule,record_id,status,epicor_key,detail,reason,quote_number,customer_level_contact_ids,ship_to_contact_ids,other_ship_to_contact_ids,candidates_already_linked'];
+  const ids = (context, pick) => (context?.candidates || []).filter(pick).map((c) => c.id).join('; ');
   for (const rule of summary.rules) {
     for (const u of rule.unresolved) {
-      rows.push([rule.id, u.id, u.status, u.key, u.detail].map(csvCell).join(','));
+      const c = u.context || null;
+      rows.push([
+        rule.id, u.id, u.status, u.key, u.detail, c?.reason ?? '', c?.quote?.quoteNumber ?? '',
+        ids(c, (x) => x.role === 'customer_level'), ids(c, (x) => x.role === 'ship_to'), ids(c, (x) => x.role === 'other_ship_to'), ids(c, (x) => x.linked),
+      ].map(csvCell).join(','));
     }
   }
   fs.writeFileSync(files.unresolved, rows.join('\n') + '\n');
@@ -380,6 +446,10 @@ export function summaryLines(summary) {
   for (const rule of summary.rules || []) {
     const c = ruleCounts(rule, summary.dryRun);
     const held = c.multipleTargets + c.associatedElsewhere;
+    if (rule.quoteContact) {
+      lines.push(`${rule.label}: ${quoteContactLine(rule, summary.dryRun)}, failed ${c.failed}`);
+      continue;
+    }
     lines.push(`${rule.label}: checked ${c.checked}, ${summary.dryRun ? 'would fill' : 'filled'} ${c.filled}, no match ${c.noTarget}, held for review ${held}, failed ${c.failed}`);
   }
   if (summary.dealAmount) {

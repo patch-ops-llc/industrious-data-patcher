@@ -1,3 +1,6 @@
+import { QUOTE_CONTACT_MATCHER } from '../config.js';
+import { matchQuoteContacts } from './quoteContact.js';
+
 /**
  * Matching on the Epicor IDs, done in the staging database.
  *
@@ -79,3 +82,14 @@ export async function matchRule(db, mapping, rule) {
 export function describeRawKey(propertyNames, raw) {
   return propertyNames.map((name, i) => `${name}=${raw?.[i] ?? ''}`).join(', ');
 }
+
+/**
+ * The rows for a rule: the Epicor ID match above, or the rule's own matcher
+ * (Epicor Quote to Epicor Contact, quoteContact.js). Both return the same row
+ * shape.
+ */
+export async function matchRows(db, mapping, rule, settings) {
+  if (rule.matcher === QUOTE_CONTACT_MATCHER) return matchQuoteContacts(db, mapping, rule, settings);
+  return matchRule(db, mapping, rule);
+}
+

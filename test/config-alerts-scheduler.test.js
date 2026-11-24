@@ -158,12 +158,11 @@ test('mapping: the standard Contact part of the cleanup is off unless switched o
   assert.equal(shipped.dealAmount.backfillInFullRun, false);
   assert.equal(shipped.dealAmount.trigger, 'header_amount_changed');
   assert.deepEqual(mappingProblems(shipped), []);
-  // Item B2 stays off until its two property names exist.
-  assert.equal(shipped.rules.find((r) => r.id === 'contacts_to_header').enabled, false);
-  assert.deepEqual(mappingProblems(shipped, { forCleanup: true }).sort(), [
-    'objects.contact.properties.customerContactNumber is not filled in',
-    'objects.quoteHeader.properties.quoteContactNumber is not filled in',
-  ]);
+  // Epicor Quote to Epicor Contact is on and add-only; the cleanup that removes contact associations is switched off.
+  assert.equal(shipped.rules.find((r) => r.id === 'quote_to_epicor_contact').enabled, true);
+  assert.equal(shipped.contactCleanup.enabled, false);
+  assert.equal(shipped.contactCleanup.rule, 'quote_to_epicor_contact');
+  assert.deepEqual(mappingProblems(shipped, { forCleanup: true }), []);
   // The quote-number rule comes after the deal-ID rule and never links on a repeated number.
   const ids = shipped.rules.map((r) => r.id);
   assert.ok(ids.indexOf('header_to_deal_by_quote_number') === ids.indexOf('header_to_deal') + 1);
@@ -183,6 +182,10 @@ test('mapping: the standard Contact part of the cleanup is off unless switched o
   const raw = fixture();
   delete raw.contactCleanup;
   assert.equal(normalizeMapping(raw).contactCleanup.standardContacts.enabled, false);
+  assert.equal(normalizeMapping(raw).contactCleanup.enabled, false, 'the cleanup itself is off unless the mapping switches it on');
+  const notBoolean = fixture();
+  notBoolean.contactCleanup.enabled = 'yes';
+  assert.match(mappingProblems(normalizeMapping(notBoolean), { forCleanup: true }).join('\n'), /contactCleanup\.enabled must be true or false/);
 
   const on = fixture();
   on.contactCleanup.standardContacts = { enabled: true };
@@ -246,6 +249,10 @@ test('staging database: migrations create every table once, are safe to repeat, 
   assert.ok(applied.includes('005_schedule_settings.sql'));
   assert.ok(applied.includes('006_deal_amount_release.sql'));
   assert.deepEqual((await db.query(`SELECT released_at, released_amount FROM deal_amount_holds`)).rows, []);
+  // Migration 007 (Epicor Quote to Epicor Contact) adds columns only; the quotes and contacts are in the generic staging tables.
+  assert.ok(applied.includes('007_quote_contact_matching.sql'));
+  assert.deepEqual((await db.query(`SELECT context FROM review_items`)).rows, []);
+  assert.deepEqual((await db.query(`SELECT properties_read, display_properties FROM ingest_cursors`)).rows, []);
   assert.equal((await db.query('SELECT count(*)::int AS n FROM schedule_settings')).rows[0].n, 0);
   await assert.rejects(db.query(`INSERT INTO schedule_settings (id, enabled, interval_minutes, updated_at) VALUES (2, true, 30, now())`));
   await assert.rejects(db.query(`INSERT INTO schedule_settings (id, enabled, interval_minutes, updated_at) VALUES (1, true, 0, now())`));

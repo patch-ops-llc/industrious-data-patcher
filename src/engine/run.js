@@ -210,7 +210,7 @@ async function runDealAmounts(ctx, run, { touchedHeaderIds, headersWithNewLinks,
  *    the previous ingest).
  * 2. Association rules, in the order listed in the mapping file (lines to
  *    header, tasks to header, header to deal, header to company, IC codes to
- *    company, contacts to header). Matching happens in the staging database.
+ *    company, quote to Epicor Contact). Matching happens in the staging database.
  * 3. Deal amounts (Item B3).
  *
  * mode "incremental" is the scheduled run. mode "full" (the reconcile
@@ -347,8 +347,21 @@ export async function executeRun(ctx, { mode = 'incremental', limit = null, deal
           await markNewLines(db, { ids: gained, until: newLinesUntil(dealCfg, startedAt) });
         }
       }
-      const { unresolved, links, ...counts } = stats;
+      const { unresolved, links, quoteContact: q, ...counts } = stats;
       log.info('rule processed', counts);
+      if (q) {
+        log.info('quote contacts processed', {
+          rule: rule.id,
+          cutoverDate: q.cutoverDate,
+          tiePolicy: q.tiePolicy,
+          evaluated: q.evaluated,
+          skippedBlankOrZero: q.skipped,
+          alreadyLinked: q.alreadyLinked,
+          [api.dryRun ? 'wouldLink' : 'linked']: api.dryRun ? q.wouldLink : q.linked,
+          heldForReview: q.held,
+          unmatched: q.unmatched,
+        });
+      }
     }
     summary.health = linkHealth(mapping, enabledRules(mapping), run.outcomes);
     for (const { rules, keys, ...counts } of summary.health) log.info('link health', counts);

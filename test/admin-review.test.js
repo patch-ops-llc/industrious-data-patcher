@@ -50,6 +50,7 @@ test('review: the portal ID is a mapping setting; record links are built from it
     ['quoteHeader-deal', ['header_to_deal', 'header_to_deal_by_quote_number']],
     ['quoteHeader-company', ['header_to_company']],
     ['icCode-company', ['ic_codes_to_company']],
+    ['quoteHeader-contact', ['quote_to_epicor_contact']],
   ]);
   for (const rule of catalog.rules) {
     assert.ok(recordUrl(catalog.portalId, rule.from.objectType, '1'), rule.id);

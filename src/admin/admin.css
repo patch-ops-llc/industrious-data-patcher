@@ -363,8 +363,12 @@ td .sub code { font-size: 12px; }
 table.records td { vertical-align: top; }
 table.records td.detail { overflow-wrap: anywhere; }
 table.records td:not(.act) .sub { white-space: nowrap; }
-table.holds { font-size: 13.5px; }
-table.holds th { white-space: normal; }
+table.holds, table.candidates { font-size: 13.5px; }
+table.holds th, table.candidates th { white-space: normal; }
+/* A candidate contact: the record link, then its name and whether the quote carries it. Labels wrap; they can be long. */
+.cand { display: block; }
+.cand + .cand { margin-top: 8px; }
+table.records td:not(.act) .cand .sub { white-space: normal; overflow-wrap: anywhere; }
 td.act form { margin: 6px 0 0; }
 td.act button { margin: 0; white-space: nowrap; }
 td.act .sub { margin-top: 5px; }

@@ -74,6 +74,7 @@ test('link health: every run counts, per kind of record, how many are linked to 
     ['quoteHeader', 'deal', 'Epicor Quote', 'Deal', ['header_to_deal', 'header_to_deal_by_quote_number'], ['hubspot_deal_id', 'quote_number']],
     ['quoteHeader', 'company', 'Epicor Quote', 'Company', ['header_to_company'], ['customer_uid']],
     ['icCode', 'company', 'Customer IC Code', 'Company', ['ic_codes_to_company'], ['customer_uid']],
+    ['quoteHeader', 'contact', 'Epicor Quote', 'Epicor Contact', ['quote_to_epicor_contact'], ['shipping_customer_id + ship_to + person_contact_number']],
   ]);
   assert.deepEqual(byPair(dry.health), {
     'quoteLine>quoteHeader': { records: 5, withKey: 3, linked: 1, pending: 1, failed: 0, held: 0, noMatch: 1, noKey: 2 },
@@ -82,6 +83,8 @@ test('link health: every run counts, per kind of record, how many are linked to 
     'quoteHeader>deal': { records: 9, withKey: 8, linked: 1, pending: 2, failed: 0, held: 1, noMatch: 4, noKey: 1 },
     'quoteHeader>company': { records: 9, withKey: 8, linked: 1, pending: 6, failed: 0, held: 0, noMatch: 1, noKey: 1 },
     'icCode>company': { records: 1, withKey: 1, linked: 0, pending: 1, failed: 0, held: 0, noMatch: 0, noKey: 0 },
+    // None of these quotes names a contact (test/quote-contact.test.js covers the ones that do).
+    'quoteHeader>contact': { records: 9, withKey: 0, linked: 0, pending: 0, failed: 0, held: 0, noMatch: 0, noKey: 9 },
   });
   assertAddsUp(dry.health);
   // Quote A: the quote number rule treats the association the deal ID rule only planned as existing.
@@ -99,6 +102,7 @@ test('link health: every run counts, per kind of record, how many are linked to 
     'quoteHeader>deal': { records: 9, withKey: 8, linked: 3, pending: 0, failed: 0, held: 1, noMatch: 4, noKey: 1 },
     'quoteHeader>company': { records: 9, withKey: 8, linked: 7, pending: 0, failed: 0, held: 0, noMatch: 1, noKey: 1 },
     'icCode>company': { records: 1, withKey: 1, linked: 1, pending: 0, failed: 0, held: 0, noMatch: 0, noKey: 0 },
+    'quoteHeader>contact': { records: 9, withKey: 0, linked: 0, pending: 0, failed: 0, held: 0, noMatch: 0, noKey: 9 },
   };
   assert.deepEqual(byPair(live.health), expected);
   assertAddsUp(live.health);

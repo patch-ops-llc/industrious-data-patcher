@@ -55,12 +55,12 @@ export class FakeHubSpot {
     return new Date(this.clock);
   }
 
-  defineObject(type, { custom = true, name = type, properties = [] } = {}) {
+  defineObject(type, { custom = true, name = type, properties = [], primaryDisplayProperty = null, secondaryDisplayProperties = [] } = {}) {
     const dates = custom ? CUSTOM_DATES : STANDARD_DATES[type];
     const props = new Map();
     for (const p of ['hs_object_id', dates.created, dates.modified]) props.set(p, { name: p, label: p, type: 'string', hubspotDefined: true });
     for (const p of properties) props.set(p.name ?? p, { name: p.name ?? p, label: p.label ?? p.name ?? p, type: p.type ?? 'string', hubspotDefined: false });
-    this.types.set(type, { type, custom, name, dates, props, records: new Map() });
+    this.types.set(type, { type, custom, name, dates, props, records: new Map(), primaryDisplayProperty, secondaryDisplayProperties });
   }
 
   defineAssociation(typeA, typeB, { aToB, bToA, label = null, category = 'USER_DEFINED', unlabeled = false }) {
@@ -487,6 +487,8 @@ export class FakeHubSpot {
         name: t.name,
         fullyQualifiedName: `p12345_${t.name}`,
         labels: { singular: t.name, plural: `${t.name}s` },
+        primaryDisplayProperty: t.primaryDisplayProperty,
+        secondaryDisplayProperties: t.secondaryDisplayProperties,
         properties: [...t.props.values()],
         associations: this.definitions
           .filter((d) => d.a === t.type || d.b === t.type)

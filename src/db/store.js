@@ -8,6 +8,15 @@ const iso = (value) => (value instanceof Date ? value.toISOString() : value);
 const idList = (ids) => JSON.stringify([...ids].map(String));
 const ID_ARRAY = (n) => `ARRAY(SELECT jsonb_array_elements_text($${n}::jsonb))`;
 
+/** JSON with object keys in a fixed order, so a value read back from a JSONB column compares equal to the one written. */
+function canonicalJson(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value && typeof value === 'object') {
+    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value ?? null);
+}
+
 // ---- staging records -------------------------------------------------------
 
 export async function upsertRecords(db, { objectKey, objectType, records, runId, now }) {
@@ -82,18 +91,34 @@ export async function* recordPages(db, objectKey, pageSize = BULK) {
 }
 
 export async function getCursor(db, objectKey) {
-  const { rows } = await db.query('SELECT changes_since, full_ingest_at FROM ingest_cursors WHERE object_key = $1', [objectKey]);
-  return rows[0] ? { changesSince: rows[0].changes_since, fullIngestAt: rows[0].full_ingest_at } : { changesSince: null, fullIngestAt: null };
+  const { rows } = await db.query('SELECT changes_since, full_ingest_at, properties_read FROM ingest_cursors WHERE object_key = $1', [objectKey]);
+  return rows[0]
+    ? { changesSince: rows[0].changes_since, fullIngestAt: rows[0].full_ingest_at, propertiesRead: Array.isArray(rows[0].properties_read) ? rows[0].properties_read : null }
+    : { changesSince: null, fullIngestAt: null, propertiesRead: null };
 }
 
-export async function saveCursor(db, objectKey, { changesSince, fullIngestAt = null }) {
+/**
+ * propertiesRead is given after a full ingest: the properties every staged
+ * record of the object now carries. display says which of them name a record
+ * for people, and is replaced on every ingest.
+ */
+export async function saveCursor(db, objectKey, { changesSince, fullIngestAt = null, propertiesRead = null, display = null }) {
   await db.query(
-    `INSERT INTO ingest_cursors (object_key, changes_since, full_ingest_at) VALUES ($1, $2::timestamptz, $3::timestamptz)
+    `INSERT INTO ingest_cursors (object_key, changes_since, full_ingest_at, properties_read, display_properties)
+     VALUES ($1, $2::timestamptz, $3::timestamptz, $4::jsonb, $5::jsonb)
      ON CONFLICT (object_key) DO UPDATE SET
        changes_since = EXCLUDED.changes_since,
-       full_ingest_at = COALESCE(EXCLUDED.full_ingest_at, ingest_cursors.full_ingest_at)`,
-    [objectKey, iso(changesSince), iso(fullIngestAt)],
+       full_ingest_at = COALESCE(EXCLUDED.full_ingest_at, ingest_cursors.full_ingest_at),
+       properties_read = COALESCE(EXCLUDED.properties_read, ingest_cursors.properties_read),
+       display_properties = EXCLUDED.display_properties`,
+    [objectKey, iso(changesSince), iso(fullIngestAt), propertiesRead ? JSON.stringify(propertiesRead) : null, display ? JSON.stringify(display) : null],
   );
+}
+
+/** Which staged properties name a record of this object for people, or null when none were resolved. */
+export async function getDisplayProperties(db, objectKey) {
+  const { rows } = await db.query('SELECT display_properties FROM ingest_cursors WHERE object_key = $1', [objectKey]);
+  return rows[0]?.display_properties ?? null;
 }
 
 /**
@@ -271,7 +296,7 @@ export async function insertActions(db, { runId, ruleId, fromType, toType, links
  */
 export async function saveReviewItems(db, { ruleId, items, now }) {
   const { rows } = await db.query(
-    'SELECT hubspot_id, status, match_key, detail FROM review_items WHERE rule_id = $1 AND resolved_at IS NULL',
+    'SELECT hubspot_id, status, match_key, detail, context FROM review_items WHERE rule_id = $1 AND resolved_at IS NULL',
     [ruleId],
   );
   const open = new Map(rows.map((row) => [row.hubspot_id, row]));
@@ -282,21 +307,24 @@ export async function saveReviewItems(db, { ruleId, items, now }) {
     const before = open.get(item.id);
     const key = item.key || '';
     const detail = item.detail || '';
-    if (!before || before.status !== item.status || before.match_key !== key || before.detail !== detail) {
-      changed.push({ id: item.id, status: item.status, key, detail });
+    const context = item.context ?? null;
+    if (!before || before.status !== item.status || before.match_key !== key || before.detail !== detail
+      || canonicalJson(before.context ?? null) !== canonicalJson(context)) {
+      changed.push({ id: item.id, status: item.status, key, detail, context });
     }
   }
   const resolved = [...open.keys()].filter((id) => !current.has(id));
 
   for (const group of chunk(changed, BULK * 2)) {
     await db.query(
-      `INSERT INTO review_items (rule_id, hubspot_id, status, match_key, detail, first_seen_at, updated_at)
-       SELECT $1, x.id, x.status, x.key, x.detail, $3::timestamptz, $3::timestamptz
-       FROM jsonb_to_recordset($2::jsonb) AS x(id text, status text, key text, detail text)
+      `INSERT INTO review_items (rule_id, hubspot_id, status, match_key, detail, context, first_seen_at, updated_at)
+       SELECT $1, x.id, x.status, x.key, x.detail, NULLIF(x.context, 'null'::jsonb), $3::timestamptz, $3::timestamptz
+       FROM jsonb_to_recordset($2::jsonb) AS x(id text, status text, key text, detail text, context jsonb)
        ON CONFLICT (rule_id, hubspot_id) DO UPDATE SET
          status = EXCLUDED.status,
          match_key = EXCLUDED.match_key,
          detail = EXCLUDED.detail,
+         context = EXCLUDED.context,
          first_seen_at = CASE WHEN review_items.resolved_at IS NULL THEN review_items.first_seen_at ELSE EXCLUDED.first_seen_at END,
          updated_at = EXCLUDED.updated_at,
          resolved_at = NULL`,
@@ -322,14 +350,14 @@ export async function openReviewCounts(db) {
 
 export async function openReviewItems(db, ruleId) {
   const { rows } = await db.query(
-    `SELECT hubspot_id, status, match_key, detail, first_seen_at FROM review_items
+    `SELECT hubspot_id, status, match_key, detail, context, first_seen_at FROM review_items
      WHERE rule_id = $1 AND resolved_at IS NULL ORDER BY length(hubspot_id), hubspot_id`,
     [ruleId],
   );
-  return rows.map((row) => ({ id: row.hubspot_id, status: row.status, key: row.match_key, detail: row.detail, firstSeenAt: row.first_seen_at }));
+  return rows.map((row) => ({ id: row.hubspot_id, status: row.status, key: row.match_key, detail: row.detail, context: row.context ?? null, firstSeenAt: row.first_seen_at }));
 }
 
-const reviewItemRow = (row) => ({ id: row.hubspot_id, status: row.status, key: row.match_key, detail: row.detail, firstSeenAt: iso(row.first_seen_at) });
+const reviewItemRow = (row) => ({ id: row.hubspot_id, status: row.status, key: row.match_key, detail: row.detail, context: row.context ?? null, firstSeenAt: iso(row.first_seen_at) });
 
 /**
  * Open review items of one rule and one reason, newest first (admin page).
@@ -337,7 +365,7 @@ const reviewItemRow = (row) => ({ id: row.hubspot_id, status: row.status, key: r
  */
 export async function reviewItemsList(db, { ruleId, status, limit = null, offset = 0, max = 100_000 }) {
   const { rows } = await db.query(
-    `SELECT hubspot_id, status, match_key, detail, first_seen_at FROM review_items
+    `SELECT hubspot_id, status, match_key, detail, context, first_seen_at FROM review_items
      WHERE rule_id = $1 AND status = $2 AND resolved_at IS NULL
      ORDER BY first_seen_at DESC, length(hubspot_id), hubspot_id LIMIT $3 OFFSET $4`,
     [ruleId, status, limit ?? max, offset],

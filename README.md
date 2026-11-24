@@ -1,6 +1,6 @@
 # Industrious association cleanup middleware (Option B v3)
 
-A Node.js service that fills in missing associations between Epicor-sourced records in HubSpot, on a schedule, and lets deal amounts follow their quotes when a quote gains lines. It implements Items B1, B2 and B3 of "Industrious - Epicor HubSpot Association Cleanup - Option B v3", with the decisions Zach made on 2026-11-12 (staging database, quote number matching, Resend, admin page) and 2026-11-13 (second deal by quote number; deal amounts change only on open deals, only when the quote gained a new line, and only when the change is not out of proportion).
+A Node.js service that fills in missing associations between Epicor-sourced records in HubSpot, on a schedule, and lets deal amounts follow their quotes when a quote gains lines. It implements Items B1, B2 and B3 of "Industrious - Epicor HubSpot Association Cleanup - Option B v3", with the decisions Zach made on 2026-11-12 (staging database, quote number matching, Resend, admin page) 2026-11-13 (second deal by quote number; deal amounts change only on open deals, only when the quote gained a new line, and only when the change is not out of proportion) and 2026-11-24 (Epicor Quote to Epicor Contact, add-only; see "Item B2").
 
 **It works only in HubSpot.** Jitterbit keeps upserting Epicor data into HubSpot exactly as it does today; this service reads what has landed in HubSpot and fixes the links there. It has no Epicor connection, no Jitterbit connection, and no setting for either. The outside systems it talks to are the HubSpot API, its own Postgres database and, for failure alerts, Resend (email) and a Slack webhook.
 
@@ -11,7 +11,7 @@ A Node.js service that fills in missing associations between Epicor-sourced reco
 Each run has three steps.
 
 1. **Ingest.** The records of every object the rules use are copied from HubSpot into the staging database (Postgres): everything the first time and once every `FULL_REFRESH_HOURS` (24 by default), otherwise the records created or modified since the previous run.
-2. **Match and associate.** For each rule below, in this order, the staging database matches records on the Epicor IDs they already carry. For every match that is not associated in HubSpot, the association is created. Existing associations are never changed or removed, so running twice changes nothing the second time.
+2. **Match and associate.** For each rule below, in this order, the staging database matches records on the Epicor IDs they already carry (rule 7 has its own match, described under "Item B2"). For every match that is not associated in HubSpot, the association is created. Existing associations are never changed or removed, so running twice changes nothing the second time.
 3. **Deal amounts (Item B3).** When a quote has gained a new line and its amount has changed since the service last recorded it, the amount on the quote's deal is set to the quote amount. Amount is the only deal field written. Closed deals (won or lost) are never changed. A quote amount that changed without a new line is left alone. A change that would set the deal to 0, move it by more than 1,000,000, or change it by more than 50% of what the deal carries now is held for review instead of being applied.
 
 | Order | Item | Association | Matched on | Type ID |
@@ -22,7 +22,7 @@ Each run has three steps.
 | 4 | B1 | Quote header -> deal, by quote number | quote `quote_number` = deal `quote_num` (typed by hand on the deal) | 99 |
 | 5 | B1 | Quote header -> company | quote `customer_uid` = company `customer_uid` | 95 |
 | 6 | B1 | IC code -> company | IC code `customer_uid` = company `epicor_customer_id` | 93 |
-| 7 | B2 | Quote header -> Epicor Contact | customer number + quote contact number (off until the two properties exist) | 148 |
+| 7 | B2 | Quote header -> Epicor Contact | quote `shipping_customer_id` + `ship_to` + `person_contact_number` = Epicor Contact `custnum` + `ship_to_number` + `contact_number`, with the rules under "Item B2" | 148 |
 
 Rules 1 to 3, 5 and 6 use the same keys and association types as the portal's existing association workflows, read from the portal on 2026-11-12.
 
@@ -30,9 +30,10 @@ Every run matches all records in staging, not only the new ones. A line that arr
 
 ### Records held for review
 
-One kind of match is not clear-cut. The service does not associate it; it lists it for a person to decide.
+Two kinds of match are not clear-cut. The service does not associate them; it lists them for a person to decide.
 
 - **A quote number typed on more than one deal.** The quote is not linked to any of them (rule 4, `onMultipleTargets: "skip"`), whether or not it already has a deal.
+- **A quote whose contact number fits more than one Epicor Contact** (rule 7): the number exists both at customer level and on the quote's ship-to and the quote is dated before the cutover date or has no usable date, or two Epicor Contact records carry the same customer, ship-to and contact number. See "Item B2".
 
 The count is in the "Held for review" section of every report, the record IDs are in the report's unresolved CSV, and after a live run they are in the `review_items` table and listed on the admin page under Review, each with a link that opens the record in HubSpot. When the duplicate quote number is cleared on one deal in HubSpot, the next run links the quote and drops it from the list.
 
@@ -53,17 +54,19 @@ Postgres, on Railway next to the service. It replaces the state file of the earl
 | --- | --- |
 | `staging_records` | A copy of each record the rules use: object, HubSpot ID, the mapped properties (including the Epicor IDs), when it was last copied |
 | `staging_associations` | The associations as last read from HubSpot |
-| `ingest_cursors` | Per object: where the next ingest starts, and when everything was last copied |
+| `ingest_cursors` | Per object: where the next ingest starts, when everything was last copied, which properties that full copy read, and which properties name a record for people |
 | `runs` | One row per run: mode, dry run or live, status, counts, the report text |
 | `association_actions` | Every association a run created (or, in a dry run, would create) |
-| `review_items` | Records that could not be associated and why (no match, blank ID, held for review) |
+| `review_items` | Records that could not be associated and why (no match, blank ID, held for review). For rule 7 also the values the match used and the candidate Epicor Contacts (`context`) |
 | `deal_amount_baselines` | Item B3: the last quote amount recorded per quote, and until when a quote that gained a line still counts as having new lines |
 | `deal_amount_holds` | Item B3: deal amount changes held for review by the guard, with the deal, the quote and the amount before and after, and whether the change was released on the admin page |
-| `contact_cleanup_removals` | Item B2 cleanup: every association removed, for restore |
+| `contact_cleanup_removals` | Item B2 cleanup (switched off): every association removed, for restore |
 | `alert_settings`, `alert_state` | Alert switch, recipients, repeat interval; whether runs are currently failing |
 | `admin_password` | The admin page password once it has been changed on the page, as salted hashes only. Empty while `ADMIN_PASSWORD` is the password |
 | `schedule_settings` | The schedule once it has been saved on the admin page: on or paused, and how often. Empty while `RUN_INTERVAL_MINUTES` is the schedule |
 | `run_lock` | Stops two live runs from writing at the same time |
+
+The quotes, the Epicor Contacts and the associations between them have no tables of their own: `staging_records` keeps whichever properties the mapping names for an object, and `staging_associations` every pair of objects a rule links. Migration `007_quote_contact_matching.sql` therefore only adds three columns (`review_items.context`, `ingest_cursors.properties_read`, `ingest_cursors.display_properties`). It can be applied to an empty database and to one that is at migration 006, and running it again changes nothing.
 
 HubSpot stays the authority. Before creating anything the service re-reads the associations of the records involved from HubSpot, and every `FULL_REFRESH_HOURS` it re-reads everything. If the database is lost, the next run rebuilds the staging copy from HubSpot; see the runbook for what else is affected.
 
@@ -141,14 +144,14 @@ Commands are run in a shell on the service (Railway CLI: `railway ssh`, then `no
 | `run` | Records created or modified since the last run (everything on the first run and every `FULL_REFRESH_HOURS`) | Creates missing associations. Sets `amount` on open deals whose quote gained a new line and changed amount, except changes held by the guard | Staging database, report files |
 | `reconcile` | Every record of every object, and every association | Creates missing associations. Deal amounts as `run` | Staging database, `reconciliation-*` report files |
 | `reconcile --deal-amounts` | Same | Also sets every deal amount that differs from its quote amount, for that one run, whether or not the quote gained a line (the catch-up; off unless asked for, see Item B3). Closed deals are still left alone and the guard applies here too | Same |
-| `cleanup-contacts` | Every quote and its contact associations | Item B2 one-time cleanup: removes contact associations from quotes, keeping the contact named on the quote | Backup of every removal (database and file), summary |
+| `cleanup-contacts` | Every quote and its contact associations | **Switched off** (`contactCleanup.enabled: false`): refuses to run and sends nothing to HubSpot. If the mapping ever switches it on: removes contact associations from quotes, keeping the contact named on the quote | Backup of every removal (database and file), summary |
 | `cleanup-contacts --restore <run id or file>` | The backup | Puts the removed associations back | Summary |
 | `migrate` | Nothing | Nothing, ever | Creates or updates the staging tables |
 | `report [run id]` | Nothing | Nothing, ever | Prints the stored report of the last run, or of the given run |
 | `preflight` | Object schemas, properties, association types | Nothing, ever | Nothing |
 | `discover` | Same, as a listing | Nothing, ever | `discover-*.json` |
 
-Nothing in HubSpot is ever deleted except associations in `cleanup-contacts`. No record is created, merged or deleted. No property other than deal `amount` is written. No workflow, property definition or setting is changed.
+Nothing in HubSpot is ever deleted except associations in `cleanup-contacts`, and that command is switched off as shipped: with the shipped mapping the service never removes an association. No record is created, merged or deleted. No property other than deal `amount` is written. No workflow, property definition or setting is changed.
 
 Options: `--apply` writes; `--dry-run` forces a dry run; `--limit <n>` changes at most n records per association and n deals (n quotes for `cleanup-contacts`), for a first small live sample; `--output <dir>` moves the report files.
 
@@ -164,18 +167,20 @@ Each `run` and `reconcile` writes to `REPORTS_DIR` (default `./reports`): a Mark
 
 ## Configuration: `config/mapping.json`
 
-All object types, property names, match keys and association type IDs live in this file, so adding an object or a mapping later is a configuration change. It is filled in for the Industrious portal. Two values are placeholders because the properties do not exist yet (see Item B2). `preflight` checks the file against the portal.
+All object types, property names, match keys and association type IDs live in this file, so adding an object or a mapping later is a configuration change. It is filled in for the Industrious portal, with no placeholders left. `preflight` checks the file against the portal.
 
 - `portalId`: the HubSpot portal (account) ID, `44686929`. Only used to build the links to records on the admin page (`https://app.hubspot.com/contacts/<portalId>/record/<object type>/<record ID>`). Without it the Review lists show record IDs as plain text.
 - `rules[].enabled`: switch a rule on or off.
 - `rules[].onMultipleTargets`: `skip` (default; a record whose key matches more than one parent is held for review) or `associate_all`.
 - `rules[].ifAssociatedElsewhere`: `add` (default, and what every shipped rule uses; the matching record is added next to a different one already associated, nothing is removed) or `skip` (held for review).
 - `rules[].ifNoMatch`: `report` (default) or `ignore_if_associated`. Rule 4 uses the second: a quote whose number is on no deal is only reported as unmatched when it has no deal at all.
+- `rules[].matcher` and `rules[].quoteContact`: rule 7 only. `matcher: "quote_contact"` selects the quote-to-contact match; `quoteContact` names the three property pairs (`customer`, `shipTo`, `contactNumber`), the quote date (`quoteDate`), `cutoverDate` (`2025-01-01`) and `tiePolicy` (`hold`, `prefer_ship_to` or `prefer_customer_level`). The environment variables `CONTACT_QUOTE_CUTOVER_DATE` and `CONTACT_QUOTE_TIE_POLICY`, when set, take the place of the last two. Such a rule must keep `onMultipleTargets: "skip"`, `ifAssociatedElsewhere: "add"` and `ifNoMatch: "report"`; the mapping is refused otherwise. See "Item B2".
+- `objects.<name>.display`: which properties give a record a name on the Review page (used for Epicor Contact). `fromSchema: true` reads the custom object's own display properties from HubSpot; `name`, `firstName`, `lastName` and `email` each list property names to try, and the first one that exists on the object is used. Never used for matching.
 - `keyNormalization.treatAsBlank`: filler values that mean "no ID" (`0` on tasks without a quote).
 - `dealAmount`: `enabled`, `skipClosedDeals` (`true`: the amount of a closed deal is never changed), `requireNewLines` (`true`: a deal amount only changes when its quote gained a new line) with `newLinesWindowMinutes` (`120`), `requireOneToOne` (`true`: a deal is only updated when the quote has exactly one deal and the deal exactly one quote), `backfillInFullRun` (`false`: the catch-up of existing mismatches is off), `backlogLinkedLines` (`update_deals`) and `backlogSettleMinutes` (see Item B3).
 - `dealAmount.guard`: `holdZeroAmount` (`true`: a change that would set a deal amount to 0 is held), `holdLargeChange` (`true`) with `largeChangeThreshold` (`1000000`: a change that moves a deal amount by more than this, up or down, is held), `holdPercentChange` (`true`) with `percentChangeThreshold` (`50`: a change of more than this percentage of the deal's current amount, up or down, is held), and `releaseDealIds` (deal record IDs the guard lets through). See "The guard on deal amount changes".
 - `dealAmount.projection`: `enabled` (`true`) and `lineAmount` (the name, under `objects.quoteLine.properties`, of the line amount). Dry runs only; see "What a dry run does".
-- `contactCleanup`: `requireNamedContactFound`, `removeOnlyTypeIds`, and the `standardContacts` block (see Item B2).
+- `contactCleanup`: `enabled` (`false`: the one-time cleanup refuses to run), `requireNamedContactFound`, `removeOnlyTypeIds`, and the `standardContacts` block (see Item B2).
 
 Editing mappings in a web page is a later phase in the spec and is not built.
 
@@ -203,10 +208,12 @@ These settings are stored in the staging database, so they survive restarts and 
 | Epicor Quote to Deal | the quote is associated with the deal its deal ID names, or with the deal that carries its quote number | `hubspot_deal_id` or `quote_number` |
 | Epicor Quote to Company | the quote is associated with the company that has its customer ID | `customer_uid` |
 | Customer IC Code to Company | the IC code is associated with the company that has its customer ID | `customer_uid` |
+| Epicor Quote to Epicor Contact | the quote is associated with the one Epicor Contact it names (see "Item B2") | `shipping_customer_id + ship_to + person_contact_number` |
 
 Each line shows the number of records, how many of them carry an ID, how many are linked, and that share as a percentage and a bar. What is not linked is listed next to it with the reason: would be linked by a live run (after a dry run), failed, held for review, the ID matches no record, or the record has no ID. Linked, pending, failed, held and no match add up to the records with an ID.
 
 - The percentage is the share of records with an ID. A record without one (a task with quote ID 0, for example) cannot be matched and is counted separately, not against the percentage. It is rounded down, so 100% means every one.
+- For Epicor Quote to Epicor Contact the ID is the contact number. A quote whose contact number is blank or 0 names no contact: it is shown as "have no contact number", is not counted against the percentage, and is not on the Review lists. Held quotes (more than one contact fits) and unmatched quotes are shown as such and lead to their Review lists.
 - "Linked" means linked by ID. A quote someone associated by hand with a deal that neither its deal ID nor its quote number leads to is counted under "match no Deal", and its association is left alone.
 - The two ways of finding a quote's deal are one line: a quote counts as linked when either found it linked, and once.
 - The figures are those of the last finished run, which the box names. Every run works them out from what it already reads, for every record and not only the changed ones, with no extra call to HubSpot. They are stored with the run (`runs.summary`, key `health`) and logged as `link health` lines. A run in progress or a failed run leaves the previous figures in place. After a deploy the box fills in when the first run has finished.
@@ -214,6 +221,7 @@ Each line shows the number of records, how many of them carry an ID, how many ar
 **Review.** The second section of the page, linked from the header, from the chips in Link health and from Last run. It answers "which records are these": everything on it is read from the staging database, as the last live run left it, with no call to HubSpot.
 
 - **Associations.** One block per pair of record types, as in Link health, and one row per way of matching (the two ways of finding a quote's deal are two rows). Each row counts the records that are held for review (the ID matches more than one record), have no match, have no ID, or failed. A count opens the list: the record, the ID it carries, the reason (for a held quote: the deals its number is typed on, and the deal it already has), and since when it has been on the list. Lists are 100 to a page, newest first, and each has a CSV download with every record and its link.
+- **Epicor Quote to Epicor Contact.** The two lists of this pair show more. Held for review: the quote (with its quote number), the customer number, ship-to, contact number and quote date the match used, why it is held, and the candidate contacts side by side, the customer-level one and the ship-to one, each a link into HubSpot with its name, its ship-to and whether the quote already carries it. No match: the same values, the reason (the number exists on another ship-to of that customer, with those contacts linked; the customer has no contact with that number; the customer has no Epicor Contact at all). The CSV of either list has one row per quote with the quote link and, per candidate, the record ID, link, name, ship-to and whether it is already on the quote.
 - **Record links.** Every record ID opens that record in HubSpot in a new tab. The links are built from `portalId` in the mapping and the object type; the page sends no referrer to HubSpot. The pages show what is on a record as text only.
 - **Deal amount changes held.** The changes the guard holds (see "The guard on deal amount changes"): deal, quote and quote number, the amount the deal carries now, the quote amount that was not applied, the difference, why it is held and since when. Also as a CSV.
 - **Releasing a held change.** Tick the changes, choose "Release selected" (or "Release all"), and confirm on the next page, which lists exactly what will be released. The release is written to the staging database (`deal_amount_holds.released_at`, `released_amount`) and to the service log; the page itself does not touch HubSpot. The next live run, scheduled or started with "Sync now", sets each released deal to that amount and takes it off the list; the report of that run says "applied: released on the admin page", and the page lists it under "Released and applied". In a dry-run service the release waits for the first live run.
@@ -249,18 +257,74 @@ An alert goes out on the first run that fails or finishes with errors, at most o
 
 `ALERT_EMAIL_TO` and `ALERT_MIN_REPEAT_MINUTES` only fill in the settings the first time the database is created. After that the admin page is the place to change them.
 
-## Item B2 (contacts) is built but switched off
+## Item B2: Epicor Quote to Epicor Contact (add-only)
 
-The spec has the middleware associate contacts to quote headers on the quote contact number, after Jitterbit starts sending two fields. Neither exists in the portal today: there is no quote contact number on Epicor Quote and no contact number on Epicor Contact. Until Jitterbit writes them:
+Agreed with Industrious and confirmed by Zach on 2026-11-24. The service links each Epicor Quote to the one Epicor Contact it names, going forward. It is **add-only**: it adds the missing association and never removes or replaces a contact association a quote already has. The quotes the retired workflow linked to too many contacts keep those links, and the one-time cleanup stays switched off.
 
-- the `contacts_to_header` rule is disabled, and
-- `cleanup-contacts` refuses to run.
+Only the `Epicor Contact` custom object (`2-55947981`) is linked. The standard HubSpot Contact is not part of this: it carries no contact number and no Epicor ID in this portal.
 
-To switch it on: put the two property names in `config/mapping.json` (the `REPLACE_ME` values), set the rule's `enabled` to `true`, run `preflight`, then dry-run `cleanup-contacts`. The match is customer number plus contact number, on the reading that contact numbers are unique within a customer.
+**Where the contact number comes from.** `person_contact_number` on the Epicor Quote is fed by Epicor `QuoteHed.PrcConNum`, the quote's primary (sold-to) customer contact. The same contact number can exist twice for one customer in HubSpot: on a customer-level Epicor Contact (no ship-to number) and on an Epicor Contact of one of the customer's ship-tos. The quote carries only the number and its own ship-to, which is why the match below has a rule for the case where both exist.
 
-### The one-time cleanup
+### Properties and association type
 
-`cleanup-contacts` removes the Epicor Contact associations the retired workflow left on quotes and keeps the one contact named by the quote contact number. A quote with no quote contact number, or whose named contact is missing or ambiguous in HubSpot, is left untouched and counted.
+| Object | Property | Name in the mapping | Holds |
+| --- | --- | --- | --- |
+| Epicor Quote | `shipping_customer_id` | `customerNumber` | The Epicor customer number |
+| Epicor Quote | `ship_to` | `shipTo` | "Ship To Number", text: `1`, `2`, `6`, `Pershing`, or blank |
+| Epicor Quote | `person_contact_number` | `quoteContactNumber` | "Person Contact Number", text. `0` or blank: the quote names no contact |
+| Epicor Quote | `date_quoted` | `dateQuoted` | The quote date |
+| Epicor Contact | `custnum` | `customerNumber` | The Epicor customer number |
+| Epicor Contact | `ship_to_number` | `shipToNumber` | "Ship To Number", text. Blank on a customer-level contact; `1` to `6` and the like on a ship-to contact |
+| Epicor Contact | `contact_number` | `contactNumber` | "Contact Number", text: `1` to `56` |
+
+The association is type `148`, Epicor Quote to Epicor Contact (`147` is the same association read from the contact's side), category `USER_DEFINED`. It is written in the rule in `config/mapping.json`; `preflight` checks that the type exists in that direction and that every property above exists, and `discover` lists the types the portal has between the two objects.
+
+### How a quote is matched
+
+Rule `quote_to_epicor_contact`, the last rule of every run.
+
+1. **Values are cleaned first.** Every value is trimmed, and missing, empty and whitespace-only all count as blank. Ship-to numbers are compared without regard to case (`Pershing` matches `pershing`). `0` counts as blank **for the contact number only**; a ship-to of `0` is a ship-to like any other. The customer number is compared the way every other Epicor ID in the mapping is (`keyNormalization`: trimmed, case ignored, `0` and `null` count as blank), the same as for quote to company.
+2. **Skipped.** A quote whose `person_contact_number` is blank or `0`, or whose `shipping_customer_id` is blank, names no contact. It is skipped and counted; it is not reported as a problem and is not put on the review list.
+3. **Candidates.** `C` is the Epicor Contact with the quote's customer number, the quote's contact number and no ship-to number (the customer-level contact). `E`, only when the quote has a ship-to, is the Epicor Contact with the quote's customer number, the quote's ship-to number and the quote's contact number (the ship-to contact).
+4. **Duplicates are never guessed at.** If `C` is more than one record, or `E` is more than one record, the quote is held for review.
+5. **One candidate.** Only `C` exists: `C` is linked, also when the quote carries a ship-to. Only `E` exists: `E` is linked.
+6. **Both `C` and `E` exist.** A quote dated on or after the cutover date (`2025-01-01`) gets `C`. A quote dated before it follows the tie policy, `hold` as shipped: the quote is held for review with both candidates recorded. A quote whose `date_quoted` is blank or cannot be read is always held, under every tie policy, because it cannot be told which side of the cutover it is on.
+7. **Neither exists.** The quote is left unmatched, with the reason: the contact number exists for that customer but only on another ship-to; the customer has no Epicor Contact with that number; or the customer has no Epicor Contact in HubSpot at all.
+8. **Add-only and repeatable.** A quote that already carries the contact it names is counted as already linked and left alone. Otherwise the one association is created next to whatever the quote already has. Nothing is removed or replaced, a second run finds every link in place and changes nothing, and a dry run reports what it would link without writing, exactly as for the other rules.
+
+`date_quoted` is read as `YYYY-MM-DD`, as an ISO date and time (with a time zone the instant decides the day, in UTC, as HubSpot stores dates; without one the date is taken as written), or as a timestamp in milliseconds.
+
+### Cutover date and tie policy
+
+| Setting | Environment variable | In the mapping (`rules[].quoteContact`) | Default |
+| --- | --- | --- | --- |
+| Cutover date | `CONTACT_QUOTE_CUTOVER_DATE` | `cutoverDate` | `2025-01-01` |
+| What happens to a quote dated before it when both `C` and `E` exist | `CONTACT_QUOTE_TIE_POLICY` | `tiePolicy` | `hold` |
+
+Tie policies: `hold` (held for review), `prefer_ship_to` (link `E`), `prefer_customer_level` (link `C`). A variable, when set, takes the place of the value in the mapping file; a value that is not a date written `YYYY-MM-DD` or not one of the three policies stops the service at start with a message saying so. The policy only decides quotes dated before the cutover date: on or after it `C` is always linked, and duplicates and undated quotes are always held.
+
+Changing either setting takes effect on the next run after the deploy. Since nothing is ever removed, a later change does not undo links made under the earlier setting.
+
+### What a run reports
+
+- **Counts.** Every run report has a section for this rule, the one-line summary in the log and in alerts has its line, and Last run on the admin page shows the same: quotes evaluated, skipped (contact number blank or 0), already linked, linked (or, in a dry run, would be linked), held for review and unmatched. The report also breaks the quotes down by how each was decided, and says how many held quotes already carry one of their candidates. The log has a `quote contacts processed` line per run with the same counts and the cutover date and tie policy in force.
+- **Link health** on the admin page has the line "Epicor Quote to Epicor Contact". Skipped quotes are shown as having no contact number and are not counted against the percentage.
+- **Review.** Held and unmatched quotes are on the Review page after a live run, with the candidate contacts as links into HubSpot (portal `44686929`, object types `2-45361208` and `2-55947981`), and in a CSV download; see "The admin page". The unresolved CSV of every run report, dry or live, has them too, with the reason code and the candidate record IDs.
+- **A held quote stays on the list for as long as more than one contact fits it.** Linking one of the candidates by hand in HubSpot does not take it off: the list then shows that candidate as already on the quote. It leaves the list when the ambiguity is gone (a duplicate contact is removed, the quote gets a date on or after the cutover, the tie policy is changed).
+
+### The names shown next to a contact
+
+The Review page and its CSV show a name next to each candidate's record ID. Which properties give that name is worked out from HubSpot at every run and never used for matching: the Epicor Contact object's own display properties (primary and secondary, read from its schema), then the first property that exists out of the names listed under `objects.contact.display` in the mapping for a name, a first name, a last name and an email address. Only properties that exist are asked for, so a listed name the portal does not have is harmless. `preflight` prints which ones are in use. Of the listed names only `email` is known to exist on Epicor Contact; to use another property, put its internal name first in the matching list.
+
+### The first run after this change is deployed
+
+The staging copy of the quotes was made before `ship_to`, `person_contact_number` and `date_quoted` were mapped, and the Epicor Contacts were not copied at all. The service keeps a record of which properties its last full copy of each object read; when the mapping names one that is not in it, the next run reads every record of that object again instead of only the changed ones. So the first run after the deploy reads every object in full once (the same work as the 24-hourly refresh), evaluates every quote, and links what is missing if the service is live. Runs after that are incremental again. The same happens whenever a property is added to the mapping later.
+
+### The one-time cleanup is switched off
+
+`cleanup-contacts` would remove the Epicor Contact associations the retired workflow left on quotes and keep only the contact each quote names. That is outside the agreed scope, so the mapping ships with `contactCleanup.enabled: false`: the command refuses to run (exit code 2) before it reads or writes anything, and nothing else in the service removes an association.
+
+If that decision ever changes, set `contactCleanup.enabled: true` and dry-run the command first. It follows the same match as above: a quote that is skipped, held or unmatched is left untouched and counted, and only quotes with exactly one named contact are cleaned.
 
 **Standard Contacts are a separate switch, off by default.** With `contactCleanup.standardContacts.enabled: true` the same command also removes standard HubSpot Contact associations from those quotes. It keeps the standard Contact(s) associated to the quote's named Epicor Contact. A quote whose named Epicor Contact has no standard Contact is left alone, because nothing says which standard Contact to keep. (`keepLinkedToNamedContact: false` removes them all instead.)
 
@@ -299,7 +363,9 @@ A dry run lists the changes it would hold without recording them.
 
 ## What is not in this build
 
-- **Anything in Epicor or Jitterbit.** Item B4 and the Jitterbit mapping changes for the two Item B2 fields are being handled outside this service.
+- **Anything in Epicor or Jitterbit.** Item B4 and the Jitterbit mappings that feed the Item B2 fields are handled outside this service.
+- **Removing contact associations.** Item B2 is add-only; the cleanup command exists but is switched off.
+- **Linking quotes to standard HubSpot Contacts.** Only the Epicor Contact custom object is linked.
 - **Workflow changes.** Turning off the existing HubSpot association workflows is a manual step after validation.
 - **The repository and the Railway project** are not part of the build, but both now exist: repository `patch-ops-llc/industrious-data-patcher`, Railway project `industrious-data-patcher` in the PatchOps workspace. See "Deploying to Railway".
 - **Mapping editing in the admin page.** A later phase in the spec.
@@ -307,5 +373,7 @@ A dry run lists the changes it would hold without recording them.
 ## Tested and not tested
 
 Tested: the automated suite (`npm test`) against an in-memory stand-in for the HubSpot API, on the embedded Postgres and on a Postgres 16 server through the `pg` driver. It covers the shipped mapping against a stand-in laid out like the Industrious portal, the command line end to end in its own process (including the service, the health check, the admin page and alerts through local stand-ins for Resend and Slack), migrations, the admin page's sign-in and form protections, changing and recovering the admin password, link health (per kind of record, in dry and live runs, with the two deal rules counted once), and "Sync now" and the schedule (through the real service in dry run, and the scheduler with pausing, interval changes and runs by hand). A copy of the portal's records and associations (read on 2026-11-12) was loaded into the stand-in and the service run against that copy. The suite also covers the Review pages (the lists, paging, record links, CSV downloads, text shown as text, no call to HubSpot) and releasing a held deal amount change (confirmation, form protections, applied by the next live run for the approved amount only, dropped when the quote amount moves, cancelling). The admin page, including link health, the password change, "Sync now" and the schedule, was checked in Chrome at desktop and phone widths against a local dry run with the stand-in HubSpot; the Review pages and a release, from ticking the change to the run that applied it, were checked the same way against a local live run with the stand-in. Read-only against the real portal: `preflight` passes, and a full `reconcile` dry run was made on 2026-11-13.
+
+Epicor Quote to Epicor Contact (added 2026-11-24) is covered by the automated suite only: the decision for one quote (blank and `0` contact numbers, `0` kept as a ship-to, ship-to case, customer-level only, ship-to only, both on either side of the cutover, each tie policy, undated quotes, duplicate contacts, each unmatched reason, the quote date formats), whole dry and live runs against the stand-in with the shipped mapping (type 148, nothing removed, a second run changes nothing), the run report and its CSV, Last run, Link health, the Review lists and their CSV downloads, the names shown next to a contact, `preflight`, migration 007 on an empty database and on one at migration 006, and the one-time full re-read. It has not been run against the real portal, not even read-only: `preflight` was not re-run there after this change, and the property names and association type 148 are as confirmed for the portal on 2026-11-24, not re-read by this service.
 
 Not tested: any write to the real portal; a live `reconcile` against the real portal; the amounts HubSpot's rollup really shows after lines are linked (the projection assumes the quote amount is the sum of its line amounts, which held for every quote with lines when the portal was read); a live run on Railway (the build and the migrations have run there, the migrations against Railway's Postgres 18); delivery through the real Resend API or a real Slack webhook; `docker-compose.yml`.

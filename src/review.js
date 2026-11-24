@@ -1,4 +1,4 @@
-import { enabledRules } from './config.js';
+import { enabledRules, QUOTE_CONTACT_MATCHER, quoteContactPolicy } from './config.js';
 
 /**
  * What the admin page's Review section needs to know about the mapping: which
@@ -26,7 +26,7 @@ export function recordUrl(portalId, objectType, id) {
 // The reasons a record is on the review list (review_items.status), in the order they are shown.
 export const REVIEW_STATUSES = ['multiple_targets', 'associated_elsewhere', 'no_target', 'missing_key', 'failed'];
 
-export function reviewCatalog(mapping) {
+export function reviewCatalog(mapping, settings = null) {
   const object = (key) => {
     const obj = mapping.objects[key] || {};
     return { key, label: obj.label || key, objectType: obj.objectType ?? null };
@@ -37,6 +37,8 @@ export function reviewCatalog(mapping) {
     from: object(rule.from),
     to: object(rule.to),
     keys: (rule.match || []).map((pair) => mapping.objects[rule.from]?.properties?.[pair.from]).filter(Boolean),
+    // Epicor Quote to Epicor Contact: the cutover date and tie policy in force, shown with its lists.
+    ...(rule.matcher === QUOTE_CONTACT_MATCHER ? { quoteContact: quoteContactPolicy(rule, settings) } : {}),
   }));
   // Rules between the same two kinds of record are shown together, as in Link health.
   const pairs = [];

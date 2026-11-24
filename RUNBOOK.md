@@ -13,6 +13,7 @@ The service works only in HubSpot. It does not connect to Epicor or Jitterbit. I
 - Runs never overlap. If a run takes longer than the interval, the next one starts when it finishes, and "Sync now" is refused while a run is in progress.
 - A run copies the records created or modified in HubSpot since the previous run (minus a five-minute overlap) into the staging database, then matches every record in staging. A record that misses an association on one run is picked up on the next.
 - Once every `FULL_REFRESH_HOURS` (default 24) a run copies everything again and re-reads every association from HubSpot. This is what notices records deleted or merged in HubSpot and associations removed by hand.
+- A run also copies an object in full when the mapping names a property its last full copy did not read (the first run after a deploy that adds a property, for example). That happens once per added property; the run after it is incremental again.
 
 ## Railway setup
 
@@ -27,7 +28,7 @@ The service works only in HubSpot. It does not connect to Epicor or Jitterbit. I
 | Draining time | 120 seconds |
 | Overlap time | 0 seconds |
 | Replicas | 1 |
-| Variables | `DATABASE_URL=${{Postgres.DATABASE_URL}}`, `HUBSPOT_PRIVATE_APP_TOKEN`, `ADMIN_PASSWORD`, `DRY_RUN`, and the alert settings. See `.env.example` |
+| Variables | `DATABASE_URL=${{Postgres.DATABASE_URL}}`, `HUBSPOT_PRIVATE_APP_TOKEN`, `ADMIN_PASSWORD`, `DRY_RUN`, and the alert settings. Optional: `CONTACT_QUOTE_CUTOVER_DATE` and `CONTACT_QUOTE_TIE_POLICY` (see "Epicor Quote to Epicor Contact"). See `.env.example` |
 | Public domain | Needed for the admin page |
 
 The start command, pre-deploy command, health check, restart policy, draining time and overlap time are settings on the middleware service in Railway, not files in the repository. Railway has deprecated `railway.json` (Config as Code) and ignores it on new services, so the repository has none. If the service is ever recreated, enter these values by hand in the service's settings before the first deploy; without them a deploy runs with no pre-deploy step and no health check.
@@ -39,7 +40,7 @@ On a deploy the old copy is told to stop and is given two minutes to finish its 
 ## Where to look
 
 - **Admin page** (the service's public address): link health (how many records of each type are linked to the record their ID matches, with the share as a percentage), status and counts of the last run, "Sync now", the schedule, alert settings, test alert, and changing the page's password. Under **Review**: the records that are held for review, unmatched or without an ID, per kind of record, each with a link that opens it in HubSpot and a CSV download, and the deal amount changes the guard holds, which can be released there. The lists are as the last live run left them.
-- **Service log:** JSON lines in Railway under the service. Each run logs `run started`, one `rule processed` line per association with its counts, one `link health` line per kind of record (`records`, `withKey`, `linked`, `pending`, `failed`, `held`, `noMatch`, `noKey`), `deal amounts processed`, and `run finished` with the status.
+- **Service log:** JSON lines in Railway under the service. Each run logs `run started`, one `rule processed` line per association with its counts, a `quote contacts processed` line for Epicor Quote to Epicor Contact (`evaluated`, `skippedBlankOrZero`, `alreadyLinked`, `linked` or `wouldLink`, `heldForReview`, `unmatched`, `cutoverDate`, `tiePolicy`), one `link health` line per kind of record (`records`, `withKey`, `linked`, `pending`, `failed`, `held`, `noMatch`, `noKey`), `deal amounts processed`, and `run finished` with the status.
 - **Last report:** `node src/cli.js report` in a shell on the service (`railway ssh`), or `report <run id>` for an earlier run.
 - **Staging database** (Railway's data view, or any Postgres client):
 
@@ -59,6 +60,24 @@ SELECT rule_id, status, count(*) FROM review_items WHERE resolved_at IS NULL GRO
 -- quotes held because their quote number is on more than one deal
 SELECT hubspot_id, match_key, detail FROM review_items
 WHERE rule_id = 'header_to_deal_by_quote_number' AND status = 'multiple_targets' AND resolved_at IS NULL;
+
+-- Epicor Quote to Epicor Contact: quotes held for review, with why and the candidate contacts
+SELECT hubspot_id AS quote_id, context->'quote'->>'quoteNumber' AS quote_number, context->>'reason' AS reason,
+       context->'quote'->>'dateQuoted' AS date_quoted, detail, first_seen_at,
+       (SELECT string_agg(c->>'id' || ' (' || (c->>'role') || CASE WHEN (c->>'linked')::boolean THEN ', on the quote' ELSE '' END || ')', ', ')
+        FROM jsonb_array_elements(context->'candidates') c) AS candidates
+FROM review_items
+WHERE rule_id = 'quote_to_epicor_contact' AND status = 'multiple_targets' AND resolved_at IS NULL ORDER BY first_seen_at;
+
+-- Epicor Quote to Epicor Contact: unmatched quotes, by reason
+SELECT context->>'reason' AS reason, count(*) FROM review_items
+WHERE rule_id = 'quote_to_epicor_contact' AND status = 'no_target' AND resolved_at IS NULL GROUP BY 1 ORDER BY 2 DESC;
+
+-- Epicor Quote to Epicor Contact: the counts of the last finished run
+SELECT r.started_at, r.dry_run, rule->'quoteContact' AS counts
+FROM (SELECT started_at, dry_run, summary FROM runs WHERE finished_at IS NOT NULL AND jsonb_typeof(summary->'rules') = 'array' ORDER BY started_at DESC LIMIT 1) r,
+     jsonb_array_elements(r.summary->'rules') rule
+WHERE rule->>'id' = 'quote_to_epicor_contact';
 
 -- quotes with more than one deal (Item B3 does not update either deal)
 SELECT from_id AS quote_id, count(*) AS deals, string_agg(to_id, ', ') AS deal_ids
@@ -98,9 +117,9 @@ Why a record was not associated (`review_items.status`, and the unresolved CSV o
 
 | Reason | Meaning | What happens |
 | --- | --- | --- |
-| `no_target` | No record with that Epicor ID exists in HubSpot. For the quote number rule: the quote has no deal at all | Matched again every run; linked when the other record arrives |
-| `missing_key` | The Epicor ID on the record is blank (or `0`) | Picked up when the record gets its ID |
-| `multiple_targets` | The ID matches more than one record (for example a quote number typed on two deals) | Held for review. Fix the duplicate in HubSpot and the next run links it |
+| `no_target` | No record with that Epicor ID exists in HubSpot. For the quote number rule: the quote has no deal at all. For Epicor Quote to Epicor Contact: no Epicor Contact carries the quote's contact number for its customer at customer level or on its ship-to (`context.reason` says whether the number exists on another ship-to, is not on that customer, or the customer has no contacts) | Matched again every run; linked when the other record arrives |
+| `missing_key` | The Epicor ID on the record is blank (or `0`). Not used for Epicor Quote to Epicor Contact: a quote whose contact number is blank or `0` names no contact, is counted as skipped and is not listed | Picked up when the record gets its ID |
+| `multiple_targets` | The ID matches more than one record (for example a quote number typed on two deals). For Epicor Quote to Epicor Contact: more than one contact fits the quote (`context.reason`: `both_before_cutover`, `both_no_quote_date`, `duplicate_contacts`) | Held for review. Fix the duplicate in HubSpot and the next run links it. For contacts see "Epicor Quote to Epicor Contact" below |
 | `associated_elsewhere` | Already associated to a different record than its ID points to. Only appears for a rule set to `ifAssociatedElsewhere: "skip"`; no shipped rule is, they add the matching record next to the existing one | Held for review; nothing is changed |
 | `failed` | HubSpot rejected the write | Tried again next run |
 
@@ -160,13 +179,56 @@ A held change that comes off the list is named in that run's report as applied o
 
 **The staging database was lost or replaced.** Nothing in HubSpot is lost. Deploy (the pre-deploy step creates the tables) and the next run copies everything from HubSpot again. What does not come back: the run history, the review list (rebuilt by the next live run), alert settings (start again from `ALERT_EMAIL_TO`), the recorded quote amounts (every quote counts as seen for the first time, so an amount change made while the database was gone is not pushed to the deal), the record of which lines have arrived (no line counts as newly arrived until the first live run on the new database has finished), the list of held deal amount changes (the deals stay as they are; a held change is not listed again until that quote next changes amount, so export the query above before replacing the database), and the contact cleanup backup. Keep the cleanup's backup file somewhere safe for that reason, and turn on backups for the Postgres service in Railway.
 
-**Undoing something.** Every association created is in `association_actions` and in the run's `-associations.csv`; every deal amount change is in the run's `-deal-amounts.csv` with the amount before and after (rows marked `held:` or `skipped:` were not applied). The contact cleanup has `cleanup-contacts --restore <run id> --apply`.
+**Undoing something.** Every association created is in `association_actions` and in the run's `-associations.csv` (for contacts: `rule_id = 'quote_to_epicor_contact'`); every deal amount change is in the run's `-deal-amounts.csv` with the amount before and after (rows marked `held:` or `skipped:` were not applied). The service has no command that removes the associations it created; they are removed in HubSpot. The contact cleanup, if it is ever switched on and run, has `cleanup-contacts --restore <run id> --apply`.
 
-## The one-time contact cleanup (Item B2)
+## Epicor Quote to Epicor Contact (Item B2, add-only)
 
-It can only run once the two Item B2 properties exist and are in `config/mapping.json`.
+The rule `quote_to_epicor_contact` links each Epicor Quote to the one Epicor Contact it names and never removes a contact association. The README section "Item B2" has the full rule; this is what an operator needs.
 
-1. `node src/cli.js cleanup-contacts` (dry run). Read the summary: quotes scanned, associations to remove, quotes skipped and why.
+**What it reads.** On the quote: `shipping_customer_id`, `ship_to`, `person_contact_number` (fed by Epicor `QuoteHed.PrcConNum`, the primary / sold-to customer contact) and `date_quoted`. On the Epicor Contact: `custnum`, `ship_to_number`, `contact_number`. Association type 148.
+
+**What it does with a quote.**
+
+| The quote | Result |
+| --- | --- |
+| Contact number blank or `0`, or no customer number | Skipped and counted. Not a problem, not on the Review list |
+| Only a customer-level contact has that number (no ship-to number on the contact) | Linked to it, also when the quote has a ship-to |
+| Only a contact on the quote's ship-to has that number | Linked to it |
+| Both exist, quote dated on or after the cutover date (2025-01-01) | Linked to the customer-level contact |
+| Both exist, quote dated before the cutover date | Tie policy. `hold` as shipped: held for review with both candidates |
+| Both exist, quote date blank or unreadable | Held for review, under every tie policy |
+| Two Epicor Contact records with the same customer, ship-to and contact number | Held for review |
+| No contact with that number at customer level or on the quote's ship-to | Unmatched, with the reason |
+| Already carries the contact it names | Counted as already linked, nothing written |
+
+**Settings.** Two optional service variables; without them the values in the rule in `config/mapping.json` apply (`quoteContact.cutoverDate`, `quoteContact.tiePolicy`).
+
+| Variable | Values | Default |
+| --- | --- | --- |
+| `CONTACT_QUOTE_CUTOVER_DATE` | A date written `YYYY-MM-DD` | `2025-01-01` |
+| `CONTACT_QUOTE_TIE_POLICY` | `hold`, `prefer_ship_to` (link the ship-to contact), `prefer_customer_level` (link the customer-level contact) | `hold` |
+
+A value that cannot be read stops the service at start with a message naming the variable. A change applies from the next run after the redeploy. Because nothing is removed, quotes linked under an earlier setting keep those links: changing the policy from `prefer_ship_to` to `prefer_customer_level` adds the customer-level contact to the quotes that already got the ship-to one. Dry-run a change first (`node src/cli.js reconcile --dry-run` with the variables set in that shell) and read the section for this rule in the report.
+
+**Where to see it.** Last run on the admin page ("Epicor Quote to Epicor Contact: N evaluated, N skipped (contact number blank or 0), N already linked, N linked, N held for review, N unmatched"), the line of that name in Link health, the section of that name in every run report, and the queries above.
+
+**Reviewing held and unmatched quotes.** Admin page, Review, block "Epicor Quote to Epicor Contact". "Held for review" lists each quote with the customer number, ship-to, contact number and quote date, the reason, and the candidate contacts side by side, each a link into HubSpot with its name and whether the quote already carries it. "No match" lists the unmatched quotes with the reason and, where the number exists on another ship-to, those contacts. Each list has a CSV download.
+
+- To settle a held quote, link the right contact to it in HubSpot by hand, or leave it. The service removes nothing either way.
+- A held quote stays on the list while more than one contact fits it, also after a contact was linked by hand; the list then shows that contact as "On the quote already". It comes off when the reason is gone: the duplicate Epicor Contact is removed or corrected, the quote's `date_quoted` is filled in with a date on or after the cutover, or the tie policy is changed.
+- An unmatched quote is linked by the first run after a matching Epicor Contact exists in HubSpot. If the reason is "only on another ship-to", check the quote's `ship_to` and the contact's `ship_to_number` in HubSpot; they are compared as text, ignoring case and surrounding spaces.
+
+**Deploying this change (migration 007).** The pre-deploy step applies `007_quote_contact_matching.sql`, which adds three columns and changes no existing row. The first run after the deploy reads every object from HubSpot in full once, because the quotes in staging do not carry the three new properties yet and the Epicor Contacts were never copied; it takes about as long as the 24-hourly refresh. If the service is live (`DRY_RUN=false`), that first run links contacts. To look before it writes: set `DRY_RUN=true` on the service before approving the deploy, let it make a run, read Last run and the report (`node src/cli.js report`), run `node src/cli.js preflight` to confirm the property names and type 148 against the portal, then set `DRY_RUN=false` again. `preflight` also prints which properties name an Epicor Contact on the Review page ("display properties of contact"); if it says only `email`, or none, put the right property name first in the matching list under `objects.contact.display` in the mapping.
+
+**Switching the rule off.** Set `"enabled": false` on the rule `quote_to_epicor_contact` in `config/mapping.json` and deploy. Links already made stay.
+
+## The one-time contact cleanup (Item B2): switched off
+
+The agreed scope is add-only, so the mapping ships with `contactCleanup.enabled: false`. `node src/cli.js cleanup-contacts` then refuses to run, with exit code 2 and the message "The contact cleanup is switched off", before it reads or writes anything. Leave it that way unless Industrious decides the old contact links should be removed.
+
+If that decision is made: set `contactCleanup.enabled: true` in the mapping, deploy, and then
+
+1. `node src/cli.js cleanup-contacts` (dry run). Read the summary: quotes scanned, associations to remove, quotes skipped and why. Quotes that are skipped, held or unmatched by the rule above are left untouched.
 2. `node src/cli.js cleanup-contacts --limit 20 --apply` for a sample of 20 quotes; check them in HubSpot.
 3. `node src/cli.js cleanup-contacts --apply`. The output ends with the restore command for that run. Copy the backup file out of the container.
 

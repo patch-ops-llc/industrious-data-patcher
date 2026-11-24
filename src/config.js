@@ -11,6 +11,20 @@ const DEAL_TRIGGERS = new Set(['header_amount_changed', 'any_difference']);
 const BACKLOG_MODES = new Set(['record_only', 'update_deals']);
 const STANDARD_OBJECT_TYPES = /^(contacts?|compan(y|ies)|deals?|tickets?|0-\d+)$/i;
 
+// Epicor Quote to Epicor Contact (Item B2, add-only). See src/engine/quoteContact.js.
+export const QUOTE_CONTACT_MATCHER = 'quote_contact';
+export const TIE_POLICIES = ['hold', 'prefer_ship_to', 'prefer_customer_level'];
+export const DEFAULT_CUTOVER_DATE = '2025-01-01';
+export const DEFAULT_TIE_POLICY = 'hold';
+const DISPLAY_ROLES = ['name', 'firstName', 'lastName', 'email'];
+
+/** True for a real calendar day written YYYY-MM-DD. */
+export function isDay(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
 export class ConfigError extends Error {
   constructor(message, problems = []) {
     super(problems.length ? `${message}\n  - ${problems.join('\n  - ')}` : message);
@@ -77,6 +91,11 @@ export function loadSettings(env = process.env, overrides = {}) {
     adminPassword: env.ADMIN_PASSWORD || '',
     adminSessionHours: parseNumber('ADMIN_SESSION_HOURS', env.ADMIN_SESSION_HOURS, 12, { min: 1 }),
     adminInsecureCookie: parseBool(env.ADMIN_INSECURE_COOKIE, false),
+    // Each one, when set, takes the place of the value in the mapping file.
+    contactQuote: {
+      cutoverDate: (env.CONTACT_QUOTE_CUTOVER_DATE || '').trim() || null,
+      tiePolicy: (env.CONTACT_QUOTE_TIE_POLICY || '').trim().toLowerCase() || null,
+    },
     alerts: {
       slackWebhookUrl: env.ALERT_SLACK_WEBHOOK_URL || '',
       emailTo: recipients.addresses,
@@ -87,6 +106,9 @@ export function loadSettings(env = process.env, overrides = {}) {
     },
     ...overrides,
   };
+  const { cutoverDate, tiePolicy } = settings.contactQuote || {};
+  if (cutoverDate && !isDay(cutoverDate)) throw new ConfigError('CONTACT_QUOTE_CUTOVER_DATE must be a date written YYYY-MM-DD, such as 2025-01-01');
+  if (tiePolicy && !TIE_POLICIES.includes(tiePolicy)) throw new ConfigError(`CONTACT_QUOTE_TIE_POLICY must be one of ${TIE_POLICIES.join(', ')}`);
   if (!/^(legacy|\d{4}-\d{2})$/.test(settings.hubspotApiVersion)) {
     throw new ConfigError('HUBSPOT_API_VERSION must be "legacy" or a date version such as 2026-09');
   }
@@ -126,6 +148,11 @@ export function normalizeMapping(input) {
     // HubSpot's own objects use createdate; custom objects use hs_createdate.
     obj.createdProperty ??= STANDARD_OBJECT_TYPES.test(String(obj.objectType || '')) ? 'createdate' : 'hs_createdate';
     obj.modifiedProperty ??= 'hs_lastmodifieddate';
+    if (obj.display && typeof obj.display === 'object') {
+      const list = (value) => (Array.isArray(value) ? value : value === undefined || value === null ? [] : [value]);
+      obj.display = { ...obj.display, fromSchema: obj.display.fromSchema !== false };
+      for (const role of DISPLAY_ROLES) obj.display[role] = list(obj.display[role]);
+    }
   }
   for (const rule of mapping.rules) {
     rule.enabled = rule.enabled !== false;
@@ -133,6 +160,19 @@ export function normalizeMapping(input) {
     rule.ifAssociatedElsewhere ??= 'add';
     rule.ifNoMatch ??= 'report';
     rule.label ??= rule.id;
+    if (rule.matcher === QUOTE_CONTACT_MATCHER) {
+      rule.quoteContact = {
+        customer: { from: 'customerNumber', to: 'customerNumber' },
+        shipTo: { from: 'shipTo', to: 'shipToNumber' },
+        contactNumber: { from: 'quoteContactNumber', to: 'contactNumber' },
+        quoteDate: 'dateQuoted',
+        cutoverDate: DEFAULT_CUTOVER_DATE,
+        tiePolicy: DEFAULT_TIE_POLICY,
+        ...(rule.quoteContact || {}),
+      };
+      // The three parts of the key, in the order they are shown wherever a rule's key is listed.
+      rule.match = [rule.quoteContact.customer, rule.quoteContact.shipTo, rule.quoteContact.contactNumber];
+    }
   }
   mapping.dealAmount = {
     enabled: false,
@@ -165,6 +205,8 @@ export function normalizeMapping(input) {
   };
   const cleanup = mapping.contactCleanup || {};
   mapping.contactCleanup = {
+    // Off unless the mapping switches it on: the agreed scope is add-only.
+    enabled: false,
     rule: 'contacts_to_header',
     requireNamedContactFound: true,
     removeOnlyTypeIds: null,
@@ -224,11 +266,48 @@ function checkAssociation(rule, problems) {
   }
 }
 
+function checkQuoteContact(mapping, rule, problems) {
+  const where = `rules.${rule.id}`;
+  const cfg = rule.quoteContact;
+  for (const part of ['customer', 'shipTo', 'contactNumber']) {
+    const pair = cfg[part];
+    if (!pair || typeof pair !== 'object' || !pair.from || !pair.to) {
+      problems.push(`${where}.quoteContact.${part} must be a { from, to } property pair`);
+    }
+  }
+  if (!cfg.quoteDate) problems.push(`${where}.quoteContact.quoteDate must name the quote date under objects.${rule.from}.properties`);
+  else checkProperty(mapping, rule.from, cfg.quoteDate, where, problems);
+  if (!isDay(cfg.cutoverDate)) problems.push(`${where}.quoteContact.cutoverDate must be a date written YYYY-MM-DD`);
+  if (!TIE_POLICIES.includes(cfg.tiePolicy)) problems.push(`${where}.quoteContact.tiePolicy must be one of ${TIE_POLICIES.join(', ')}`);
+  // A quote with more than one candidate contact is held, never linked to all of them.
+  if (rule.onMultipleTargets !== 'skip') problems.push(`${where}.onMultipleTargets must be "skip" for the ${QUOTE_CONTACT_MATCHER} matcher`);
+  // Add-only: the matching contact is added next to the contacts a quote already has.
+  if (rule.ifAssociatedElsewhere !== 'add') problems.push(`${where}.ifAssociatedElsewhere must be "add" for the ${QUOTE_CONTACT_MATCHER} matcher`);
+  if (rule.ifNoMatch !== 'report') problems.push(`${where}.ifNoMatch must be "report" for the ${QUOTE_CONTACT_MATCHER} matcher`);
+}
+
+function checkDisplay(mapping, key, problems) {
+  const display = mapping.objects[key]?.display;
+  if (display === undefined || display === null) return;
+  if (typeof display !== 'object' || Array.isArray(display)) {
+    problems.push(`objects.${key}.display must be an object`);
+    return;
+  }
+  for (const role of DISPLAY_ROLES) {
+    if (!display[role].every((name) => typeof name === 'string' && name.trim() !== '' && !isPlaceholder(name))) {
+      problems.push(`objects.${key}.display.${role} must be a list of HubSpot property names`);
+    }
+  }
+}
+
 function checkRule(mapping, rule, problems) {
   const where = `rules.${rule.id}`;
   checkObject(mapping, rule.from, where, problems);
   checkObject(mapping, rule.to, where, problems);
-  if (!Array.isArray(rule.match) || rule.match.length === 0) {
+  if (rule.matcher !== undefined && rule.matcher !== QUOTE_CONTACT_MATCHER) {
+    problems.push(`${where}.matcher must be "${QUOTE_CONTACT_MATCHER}" when it is given`);
+  }
+  if (!Array.isArray(rule.match) || rule.match.length === 0 || rule.match.some((pair) => !pair || typeof pair !== 'object')) {
     problems.push(`${where}.match must list at least one { from, to } property pair`);
   } else {
     for (const pair of rule.match) {
@@ -236,6 +315,8 @@ function checkRule(mapping, rule, problems) {
       checkProperty(mapping, rule.to, pair.to, where, problems);
     }
   }
+  checkDisplay(mapping, rule.from, problems);
+  checkDisplay(mapping, rule.to, problems);
   checkAssociation(rule, problems);
   if (!MULTI_TARGET_MODES.has(rule.onMultipleTargets)) {
     problems.push(`${where}.onMultipleTargets must be one of ${[...MULTI_TARGET_MODES].join(', ')}`);
@@ -246,6 +327,20 @@ function checkRule(mapping, rule, problems) {
   if (!['report', 'ignore_if_associated'].includes(rule.ifNoMatch)) {
     problems.push(`${where}.ifNoMatch must be "report" or "ignore_if_associated"`);
   }
+  if (rule.matcher === QUOTE_CONTACT_MATCHER) checkQuoteContact(mapping, rule, problems);
+}
+
+/**
+ * The cutover date and the tie policy a quote-to-contact rule runs with: the
+ * environment variable when it is set, otherwise the rule in the mapping file.
+ */
+export function quoteContactPolicy(rule, settings) {
+  const cfg = rule?.quoteContact || {};
+  const env = settings?.contactQuote || {};
+  return {
+    cutoverDate: env.cutoverDate || cfg.cutoverDate || DEFAULT_CUTOVER_DATE,
+    tiePolicy: env.tiePolicy || cfg.tiePolicy || DEFAULT_TIE_POLICY,
+  };
 }
 
 /**
@@ -320,6 +415,7 @@ export function mappingProblems(mapping, { forCleanup = false } = {}) {
 
   if (forCleanup) {
     const cleanup = mapping.contactCleanup;
+    if (typeof cleanup.enabled !== 'boolean') problems.push('contactCleanup.enabled must be true or false');
     const rule = mapping.rules.find((r) => r.id === cleanup.rule);
     if (!rule) {
       problems.push(`contactCleanup.rule "${cleanup.rule}" does not match any rule id`);

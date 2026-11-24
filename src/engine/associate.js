@@ -1,6 +1,8 @@
+import { QUOTE_CONTACT_MATCHER } from '../config.js';
 import { insertActions, markMissingByIds, replaceAssociations, saveReviewItems } from '../db/store.js';
 import { outcomeRecorder } from './health.js';
-import { describeRawKey, matchRule } from './match.js';
+import { describeRawKey, matchRows } from './match.js';
+import { newQuoteContactStats } from './quoteContact.js';
 
 const MAX_UNRESOLVED_ROWS = 100_000;
 
@@ -35,12 +37,14 @@ export function newRuleStats(rule) {
   };
 }
 
-function noteUnresolved(stats, id, status, key, detail) {
+function noteUnresolved(stats, id, status, key, detail, context = null) {
   if (stats.unresolved.length >= MAX_UNRESOLVED_ROWS) {
     stats.unresolvedTruncated = true;
     return;
   }
-  stats.unresolved.push({ id, status, key, detail: detail || '' });
+  const item = { id, status, key, detail: detail || '' };
+  if (context) item.context = context;
+  stats.unresolved.push(item);
 }
 
 const pairKey = (fromType, toType) => `${fromType}>${toType}`;
@@ -55,6 +59,9 @@ function setFor(map, key) {
  *
  * 1. The staging database matches every source record to its target by the
  *    Epicor IDs (match.js) and says which associations it already knows of.
+ *    A rule with its own matcher (Epicor Quote to Epicor Contact,
+ *    quoteContact.js) decides each record there: link one target, hold, leave
+ *    unmatched or skip. From here on it is treated like any other rule.
  * 2. For every record that looks unassociated, was just created or modified,
  *    or (on a refresh run) for every matched record, the associations are
  *    read from HubSpot again. HubSpot is the authority; the staging copy is
@@ -91,30 +98,39 @@ export async function processRule(ctx, rule, run, stats) {
   // only reported when it has no parent of that type at all.
   const quiet = rule.ifNoMatch === 'ignore_if_associated';
   const undecided = [];
+  // Held and unmatched quotes that have candidate contacts: listed with whether the quote already carries each one.
+  const withCandidates = [];
 
-  const rows = await matchRule(db, mapping, rule);
+  const rows = await matchRows(db, mapping, rule, ctx.settings);
   stats.sources = rows.length;
+  // Epicor Quote to Epicor Contact: the matcher has already decided each quote (quoteContact.js).
+  if (rule.matcher === QUOTE_CONTACT_MATCHER) stats.quoteContact = newQuoteContactStats(rule, ctx.settings);
 
   const expected = [];
   for (const row of rows) {
     const key = describeRawKey(fromProps, row.raw);
+    const resolution = row.resolution || null;
+    if (resolution && stats.quoteContact) stats.quoteContact.reasons[resolution.reason] += 1;
     if (row.missingKey) {
       stats.missingKey += 1;
       found(row.id, 'noKey');
-      noteUnresolved(stats, row.id, 'missing_key', key);
+      // A quote without a contact number has no contact to link: skipped and counted, not put on the review list.
+      if (!resolution) noteUnresolved(stats, row.id, 'missing_key', key);
     } else if (row.targetIds.length === 0) {
       found(row.id, 'noMatch');
       if (quiet) {
         undecided.push({ row, key, status: 'no_target' });
       } else {
         stats.noTarget += 1;
-        noteUnresolved(stats, row.id, 'no_target', key, `no ${toLabel} found`);
+        if (resolution?.context?.candidates.length) withCandidates.push({ row, key, status: 'no_target' });
+        else noteUnresolved(stats, row.id, 'no_target', key, resolution?.detail || `no ${toLabel} found`, resolution?.context);
       }
-    } else if (row.targetIds.length > 1 && rule.onMultipleTargets === 'skip') {
+    } else if (row.held || (row.targetIds.length > 1 && rule.onMultipleTargets === 'skip')) {
       stats.multipleTargets += 1;
       found(row.id, 'held');
       multiKeys.add((row.raw || []).map((v) => String(v ?? '').trim().toLowerCase()).join('\u0000'));
       if (quiet) undecided.push({ row, key, status: 'multiple_targets' });
+      else if (resolution?.context) withCandidates.push({ row, key, status: 'multiple_targets' });
       else noteUnresolved(stats, row.id, 'multiple_targets', key, `matches ${toLabel} ${row.targetIds.join(', ')}`);
     } else {
       expected.push(row);
@@ -139,7 +155,7 @@ export async function processRule(ctx, rule, run, stats) {
     }
   }
 
-  const recheck = undecided.map((entry) => entry.row).filter((row) => run.refresh || changedSources.has(row.id));
+  const recheck = [...undecided, ...withCandidates].map((entry) => entry.row).filter((row) => run.refresh || changedSources.has(row.id));
   const toRead = [...live, ...recheck].map((row) => row.id).filter((id) => !refreshed.has(id));
   const fresh = toRead.length ? await api.readAssociations(fromObj.objectType, toObj.objectType, toRead) : new Map();
   if (toRead.length) {
@@ -168,6 +184,14 @@ export async function processRule(ctx, rule, run, stats) {
       stats.noTarget += 1;
       noteUnresolved(stats, row.id, 'no_target', key, `no ${toLabel} found`);
     }
+  }
+
+  // Nothing is linked for these; the list only says which candidates the quote already carries in HubSpot.
+  for (const { row, key, status } of withCandidates) {
+    const have = inHubSpot(row);
+    const context = { ...row.resolution.context, candidates: row.resolution.context.candidates.map((c) => ({ ...c, linked: have.has(c.id) })) };
+    if (status === 'multiple_targets' && context.candidates.some((c) => c.linked)) stats.quoteContact.heldWithCandidateLinked += 1;
+    noteUnresolved(stats, row.id, status, key, row.resolution.detail, context);
   }
 
   const withGaps = [];
@@ -214,6 +238,17 @@ export async function processRule(ctx, rule, run, stats) {
     } else {
       await confirmCreated(ctx, rule, run, stats, { withGaps, troubled, links, newLinkTargets, found });
     }
+  }
+
+  if (stats.quoteContact) {
+    const q = stats.quoteContact;
+    q.skipped = stats.missingKey;
+    q.evaluated = stats.sources - stats.missingKey;
+    q.alreadyLinked = stats.alreadyAssociated;
+    q.linked = stats.created + stats.createdUnverified;
+    q.wouldLink = stats.planned;
+    q.held = stats.multipleTargets;
+    q.unmatched = stats.noTarget;
   }
 
   if (links.length) {

@@ -107,6 +107,7 @@
     "guard": { "holdPercentChange": false }
   },
   "contactCleanup": {
+    "enabled": true,
     "item": "B2",
     "rule": "contacts_to_header",
     "requireNamedContactFound": true,

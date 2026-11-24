@@ -160,6 +160,9 @@ function healthRow(group, dryRun, review) {
   const complete = withKey > 0 && linked >= withKey;
   const width = withKey ? Math.min(100, (linked / withKey) * 100).toFixed(2) : '0';
   const to = esc(group.toLabel);
+  // "ID" for the Epicor IDs; the quote-to-contact rule matches on the quote's contact number.
+  const noun = esc(group.keyNoun || 'ID');
+  const withNoun = `${/^[aeiou]/i.test(noun) ? 'an' : 'a'} ${noun}`;
   // The records behind a chip are listed on the Review page, under this pair of record types.
   const listed = review ? `/review#${esc(`${group.from}-${group.to}`.replace(/[^A-Za-z0-9_-]/g, ''))}` : null;
   const rest = [
@@ -167,19 +170,20 @@ function healthRow(group, dryRun, review) {
     [n(group.failed), 'bad', 'failed', true],
     [n(group.held), 'warn', 'held for review', true],
     [n(group.noMatch), 'warn', `${n(group.noMatch) === 1 ? 'matches' : 'match'} no ${to}`, true],
-    [n(group.noKey), 'quiet', n(group.noKey) === 1 ? 'has no ID' : 'have no ID', true],
+    // Records without an Epicor ID are on the Review page; quotes that name no contact are skipped, not listed.
+    [n(group.noKey), 'quiet', `${n(group.noKey) === 1 ? 'has' : 'have'} no ${noun}`, !group.keyNoun],
   ].filter(([value]) => value > 0).map(([value, tone, text, onReview]) => {
     const inner = `<strong>${count(value)}</strong> ${text}`;
     return `<li class="chip ${tone}">${listed && onReview ? `<a href="${listed}">${inner}</a>` : inner}</li>`;
   });
-  if (complete) rest.unshift(`<li class="chip good">${n(group.noKey) ? 'Every record with an ID is linked' : 'Every record is linked'}</li>`);
+  if (complete) rest.unshift(`<li class="chip good">${n(group.noKey) ? `Every record with ${withNoun} is linked` : 'Every record is linked'}</li>`);
   if (!records) rest.push('<li class="chip quiet">No records yet</li>');
   const chips = rest.join('\n');
   const keys = (group.keys || []).map((key) => `<code>${esc(key)}</code>`).join(' or ');
   return `<li class="health-row">
 <div class="health-what">
 <p class="health-name">${esc(group.fromLabel)} <span class="health-to">to</span> ${to}</p>
-<p class="hint">${plural(records, 'record', 'records')}${n(group.noKey) ? `, ${count(withKey)} with an ID` : ''}${keys ? `. Matched on ${keys}.` : '.'}</p>
+<p class="hint">${plural(records, 'record', 'records')}${n(group.noKey) ? `, ${count(withKey)} with ${withNoun}` : ''}${keys ? `. Matched on ${keys}.` : '.'}</p>
 </div>
 <div class="health-figure">
 <p class="health-share${complete ? ' good' : ''}">${percent ?? '&ndash;'}</p>
@@ -279,6 +283,12 @@ ${controls}
       : ''}`
     : '';
 
+  // Epicor Quote to Epicor Contact: the same run, counted the way that rule is described.
+  const contacts = (summary.rules || []).filter((rule) => rule.quoteContact).map((rule) => {
+    const q = rule.quoteContact;
+    return `<p class="deal-line">${esc(rule.label)}: ${count(q.evaluated)} evaluated, ${count(q.skipped)} skipped (contact number blank or 0), ${count(q.alreadyLinked)} already linked, ${count(dry ? q.wouldLink : q.linked)} ${dry ? 'would be linked' : 'linked'}, ${count(q.held)} held for review, ${count(q.unmatched)} unmatched.</p>`;
+  }).join('\n');
+
   const held = totals.held + dealsHeld;
   const failed = totals.failed + dealsFailed;
   const stats = summary.rules?.length
@@ -314,6 +324,7 @@ ${rules ? `<div class="table-wrap"><table class="rules">
 ${rules}
 </tbody>
 </table></div>` : ''}
+${contacts}
 ${deal}
 ${review && (rules || deal) ? '<p class="hint">The records held for review and the records without a match are listed under <a href="/review">Review</a>.</p>' : ''}
 </section>`;

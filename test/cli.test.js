@@ -202,26 +202,33 @@ test('CLI: with the shipped mapping, every command is a dry run unless --apply i
   });
 });
 
-test('CLI: the contact cleanup refuses to run while the Item B2 properties are not filled in', async () => {
+test('CLI: the contact cleanup refuses to run with the shipped mapping, which keeps it switched off (contacts are add-only)', async () => {
   await withFakePortal(async ({ fake, env }) => {
-    const result = await runCli(['cleanup-contacts', '--apply'], env);
-    assert.equal(result.code, 2);
-    assert.match(result.stderr, /quoteContactNumber is not filled in/);
+    const quote = fake.addRecord(P.quote, { quote_number: '500', customer_uid: 'U95', shipping_customer_id: '95', person_contact_number: '2' });
+    const named = fake.addRecord(P.epicorContact, { custnum: '95', contact_number: '2' });
+    const colleague = fake.addRecord(P.epicorContact, { custnum: '95', contact_number: '1' });
+    for (const c of [named, colleague]) fake.associate(P.quote, quote, P.epicorContact, c, 148);
+    for (const args of [['cleanup-contacts', '--apply'], ['cleanup-contacts']]) {
+      const result = await runCli(args, env);
+      assert.equal(result.code, 2, args.join(' '));
+      assert.match(result.stderr, /The contact cleanup is switched off \(contactCleanup\.enabled is false in the mapping file\)/);
+    }
     assert.equal(fake.requests.length, 0);
+    assert.deepEqual(fake.associated(P.quote, quote, P.epicorContact).sort(), [named, colleague].sort());
   });
 });
 
 test('CLI: the one-time contact cleanup is a dry run by default, and --restore with the run ID puts everything back', async () => {
   await withFakePortal(async ({ fake, env, dir }) => {
     const mapping = JSON.parse(fs.readFileSync(SHIPPED_MAPPING_FILE, 'utf8'));
-    mapping.objects.quoteHeader.properties.quoteContactNumber = 'quote_contact_number';
-    mapping.objects.contact.properties.customerContactNumber = 'contact_number';
+    // Only a mapping that switches the cleanup on can run it.
+    mapping.contactCleanup.enabled = true;
     mapping.contactCleanup.standardContacts.enabled = true;
     const mappingFile = path.join(dir, 'mapping.json');
     fs.writeFileSync(mappingFile, JSON.stringify(mapping));
     const withMapping = { ...env, MAPPING_FILE: mappingFile };
 
-    const quote = fake.addRecord(P.quote, { quote_number: '500', customer_uid: 'U95', shipping_customer_id: '95', quote_contact_number: '2' });
+    const quote = fake.addRecord(P.quote, { quote_number: '500', customer_uid: 'U95', shipping_customer_id: '95', person_contact_number: '2' });
     const named = fake.addRecord(P.epicorContact, { custnum: '95', contact_number: '2' });
     const colleague = fake.addRecord(P.epicorContact, { custnum: '95', contact_number: '1' });
     const stdNamed = fake.addRecord(P.contact, { email: 'named@example.com' });
@@ -345,6 +352,8 @@ test('CLI: the service answers the health check and the admin page, runs straigh
     assert.ok(lines.some((l) => l.msg === 'run finished' && l.status === 'ok'));
     assert.deepEqual(lines.filter((l) => l.msg === 'link health').map((l) => [l.from, l.to, l.records, l.linked]), [
       ['quoteLine', 'quoteHeader', 1, 1], ['quoteTask', 'quoteHeader', 1, 1], ['quoteHeader', 'deal', 1, 1], ['quoteHeader', 'company', 1, 1], ['icCode', 'company', 0, 0],
+      // The quote of this family names no contact (no contact number), so there is nothing to link.
+      ['quoteHeader', 'contact', 1, 0],
     ]);
     assert.ok(lines.some((l) => /shutting down/.test(l.msg)));
     assert.ok(!result.stdout.includes(TOKEN), 'the token never appears in the log');

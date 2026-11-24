@@ -39,6 +39,102 @@ const REASONS = {
 
 export const reasonTitle = (status) => REASONS[status]?.title ?? status;
 
+// Epicor Quote to Epicor Contact (add-only). The reason codes are the ones the run records with each quote.
+const TIE_POLICY_TEXT = {
+  hold: 'held for review',
+  prefer_ship_to: 'linked to the ship-to contact',
+  prefer_customer_level: 'linked to the customer-level contact',
+};
+
+const QUOTE_CONTACT_REASONS = {
+  duplicate_contacts: () => 'More than one Epicor Contact carries the same customer, ship-to and contact number',
+  both_before_cutover: (context) => `The contact number exists at customer level and on the quote's ship-to, and the quote is dated before ${context?.cutoverDate ?? 'the cutover date'}`,
+  both_no_quote_date: () => "The contact number exists at customer level and on the quote's ship-to, and the quote has no usable quote date",
+  on_other_ship_to: () => 'The contact number exists for this customer, but only on another ship-to',
+  contact_number_not_found: () => 'This customer has no Epicor Contact with this contact number',
+  customer_has_no_contacts: () => 'This customer has no Epicor Contact in HubSpot',
+};
+
+/** Why a quote is on the list, in words. Falls back to the text the run recorded. */
+export function quoteContactReason(item) {
+  const text = QUOTE_CONTACT_REASONS[item.context?.reason];
+  return text ? text(item.context) : String(item.detail ?? '');
+}
+
+const QUOTE_CONTACT_EXPLAIN = {
+  multiple_targets: (rule) => `Each of these quotes names a contact number that fits more than one ${rule.to.label}, so the service did not choose. Either the number exists both at customer level and on the quote's ship-to and the quote is dated before ${rule.quoteContact.cutoverDate} or has no usable quote date, or two ${rule.to.label} records carry the same customer, ship-to and contact number. Both candidates are shown, with whether the quote already carries them. Nothing is removed from a quote: to settle one, link the right contact to the quote in HubSpot, or leave it as it is. A quote stays on this list for as long as more than one contact fits it.`,
+  no_target: (rule) => `Each of these quotes names a contact number that no ${rule.to.label} carries for its customer at customer level or on the quote's ship-to. The reason says whether the number exists on another ship-to of that customer or not at all. The next run links a quote as soon as a matching ${rule.to.label} exists. Quotes whose contact number is blank or 0 name no contact and are not listed.`,
+};
+
+const explain = (rule, status) => (rule.quoteContact && QUOTE_CONTACT_EXPLAIN[status] ? QUOTE_CONTACT_EXPLAIN[status](rule) : REASONS[status].explain(rule));
+
+const ROLE_HEADINGS = { customer_level: 'Customer-level contact', ship_to: 'Ship-to contact', other_ship_to: 'Same number on another ship-to' };
+
+export const candidatesOf = (item, role) => (Array.isArray(item.context?.candidates) ? item.context.candidates.filter((c) => c && c.role === role) : []);
+
+/** The candidate contacts of one role: each a record link, with its name, its ship-to and whether the quote already carries it. */
+function candidateCell(catalog, rule, item, role) {
+  const list = candidatesOf(item, role);
+  if (!list.length) return '<span class="muted">none</span>';
+  return list.map((c) => {
+    const notes = [
+      c.label ? esc(c.label) : '',
+      role !== 'customer_level' && c.shipTo !== undefined && c.shipTo !== '' ? `Ship to ${esc(c.shipTo)}` : '',
+      c.linked === true ? 'On the quote already' : c.linked === false ? 'Not on the quote' : '',
+    ].filter(Boolean).join(' &middot; ');
+    return `<span class="cand">${recordLink(catalog, rule.to, c.id)}${notes ? `<span class="sub">${notes}</span>` : ''}</span>`;
+  }).join('');
+}
+
+const blank = (value) => (String(value ?? '') === '' ? '<span class="muted">blank</span>' : esc(value));
+
+function quoteContactTable(catalog, rule, status, items) {
+  const roles = status === 'multiple_targets' ? ['customer_level', 'ship_to'] : ['other_ship_to'];
+  const rows = items.map((item) => {
+    const q = item.context?.quote || {};
+    return `<tr><td data-label="${esc(rule.from.label)}">${recordLink(catalog, rule.from, item.id)}${q.quoteNumber ? `<span class="sub">Quote ${esc(q.quoteNumber)}</span>` : ''}</td><td data-label="Customer">${blank(q.customerNumber)}</td><td data-label="Ship to">${blank(q.shipTo)}</td><td data-label="Contact number">${blank(q.contactNumber)}</td><td data-label="Date quoted" class="nowrap">${q.day ? esc(q.day) : blank(q.dateQuoted)}</td><td data-label="Why" class="detail">${esc(quoteContactReason(item))}</td>${roles.map((role) => `<td data-label="${ROLE_HEADINGS[role]}">${candidateCell(catalog, rule, item, role)}</td>`).join('')}<td data-label="On the list since" class="nowrap">${esc(when(item.firstSeenAt))}</td></tr>`;
+  }).join('\n');
+  return `<div class="table-wrap"><table class="rules records candidates">
+<thead><tr><th>${esc(rule.from.label)}</th><th>Customer</th><th>Ship to</th><th>Contact number</th><th>Date quoted</th><th>Why</th>${roles.map((role) => `<th>${ROLE_HEADINGS[role]}</th>`).join('')}<th>On the list since</th></tr></thead>
+<tbody>
+${rows}
+</tbody>
+</table></div>`;
+}
+
+/** The rows of the CSV download for a quote-to-contact list: one row per quote, the candidate contacts side by side. */
+export function quoteContactCsvRows(catalog, rule, status, items) {
+  const roles = ['customer_level', 'ship_to', 'other_ship_to'];
+  const names = { customer_level: 'Customer-level contact', ship_to: 'Ship-to contact', other_ship_to: 'Other ship-to contact' };
+  const head = [
+    `${rule.from.label} record ID`, 'HubSpot link', 'Quote number', 'List', 'Why',
+    'Customer number', 'Ship to', 'Person contact number', 'Date quoted',
+    ...roles.flatMap((role) => [`${names[role]} record ID`, `${names[role]} link`, `${names[role]} name`, ...(role === 'customer_level' ? [] : [`${names[role]} ship to`]), `${names[role]} already on the quote`]),
+    'Cutover date', 'Detail', 'On the list since',
+  ];
+  const join = (values) => values.join('; ');
+  const rows = [head];
+  for (const item of items) {
+    const q = item.context?.quote || {};
+    rows.push([
+      item.id, recordUrl(catalog.portalId, rule.from.objectType, item.id) ?? '', q.quoteNumber ?? '', reasonTitle(status), quoteContactReason(item),
+      q.customerNumber ?? '', q.shipTo ?? '', q.contactNumber ?? '', q.dateQuoted ?? '',
+      ...roles.flatMap((role) => {
+        const list = candidatesOf(item, role);
+        return [
+          join(list.map((c) => c.id)),
+          join(list.map((c) => recordUrl(catalog.portalId, rule.to.objectType, c.id) ?? '')),
+          join(list.map((c) => c.label ?? '')),
+          ...(role === 'customer_level' ? [] : [join(list.map((c) => c.shipTo ?? ''))]),
+          join(list.map((c) => (c.linked === true ? 'yes' : c.linked === false ? 'no' : ''))),
+        ];
+      }),
+      item.context?.cutoverDate ?? '', item.detail, item.firstSeenAt,
+    ]);
+  }
+  return rows;
+}
+
 /** A record ID, as a link that opens the record in HubSpot when the portal ID and the object type are known. */
 function recordLink(catalog, object, id) {
   const url = recordUrl(catalog.portalId, object?.objectType, id);
@@ -137,6 +233,10 @@ export function reviewPage({ csrf, dryRun, catalog, counts, holds, asOf, notice 
   const pairs = catalog.pairs.map((pair) => {
     const elsewhere = pair.rules.some((rule) => of(rule.id, 'associated_elsewhere') > 0);
     const rows = pair.rules.map((rule) => `<tr><td>${esc(rule.label)}<span class="sub">Matched on ${rule.keys.map((key) => `<code>${esc(key)}</code>`).join(' and ')}</span></td>${cell(rule, 'multiple_targets', 'Held for review')}${elsewhere ? cell(rule, 'associated_elsewhere', 'Linked elsewhere') : ''}${cell(rule, 'no_target', 'No match')}${cell(rule, 'missing_key', 'No ID')}${cell(rule, 'failed', 'Failed')}</tr>`).join('\n');
+    const contactRule = pair.rules.find((rule) => rule.quoteContact);
+    const policy = contactRule
+      ? `\n<p class="hint">Add-only: a contact is added to a quote and none is removed. When a contact number exists both at customer level and on the quote's ship-to, quotes dated on or after ${esc(contactRule.quoteContact.cutoverDate)} are linked to the customer-level contact, earlier quotes are ${TIE_POLICY_TEXT[contactRule.quoteContact.tiePolicy] ?? 'held for review'}, and quotes without a usable quote date are held. Quotes whose contact number is blank or 0 name no contact: they are skipped and not listed here.</p>`
+      : '';
     return `<section class="review-pair" id="${esc(pair.id)}">
 <h3>${esc(pair.from.label)} <span class="health-to">to</span> ${esc(pair.to.label)}</h3>
 <div class="table-wrap"><table class="rules">
@@ -144,7 +244,7 @@ export function reviewPage({ csrf, dryRun, catalog, counts, holds, asOf, notice 
 <tbody>
 ${rows}
 </tbody>
-</table></div>
+</table></div>${policy}
 </section>`;
   }).join('\n');
 
@@ -191,21 +291,26 @@ export function recordsPage({ csrf, dryRun, catalog, rule, status, items, total,
     const key = keyValue(rule, item.key);
     return `<tr><td data-label="${esc(rule.from.label)}">${recordLink(catalog, rule.from, item.id)}</td><td data-label="ID on the record">${key === '' ? '<span class="muted">empty</span>' : `<code>${esc(key)}</code>`}</td><td data-label="Detail" class="detail">${linkDetail ? detailWithLinks(catalog, rule, item.detail) : esc(item.detail)}</td><td data-label="On the list since" class="nowrap">${esc(when(item.firstSeenAt))}</td></tr>`;
   }).join('\n');
+  // Held and unmatched quotes of the quote-to-contact rule are shown with the values matched on and their candidate contacts.
+  const withCandidates = Boolean(rule.quoteContact) && (status === 'multiple_targets' || status === 'no_target');
+  const listing = withCandidates
+    ? quoteContactTable(catalog, rule, status, items)
+    : `<div class="table-wrap"><table class="rules records">
+<thead><tr><th>${esc(rule.from.label)}</th><th>${keyHead}</th><th>Detail</th><th>On the list since</th></tr></thead>
+<tbody>
+${rows}
+</tbody>
+</table></div>`;
   const body = `${crumbs([{ href: '/review', label: 'Review' }, { label: `${rule.from.label} to ${rule.to.label}` }, { label: rule.label }])}
 <section class="card">
 <div class="list-head">
 <div>
 <h2>${esc(reason.title)}</h2>
-<p class="muted">${plural(total, `${rule.from.label} record`, `${rule.from.label} records`)}. ${esc(reason.explain(rule))}</p>
+<p class="muted">${plural(total, `${rule.from.label} record`, `${rule.from.label} records`)}. ${esc(explain(rule, status))}</p>
 </div>
 ${total ? `<p class="actions"><a class="button secondary" href="${esc(`/review/records.csv?rule=${encodeURIComponent(rule.id)}&status=${encodeURIComponent(status)}`)}">Download CSV</a></p>` : ''}
 </div>
-${total ? `<div class="table-wrap"><table class="rules records">
-<thead><tr><th>${esc(rule.from.label)}</th><th>${keyHead}</th><th>Detail</th><th>On the list since</th></tr></thead>
-<tbody>
-${rows}
-</tbody>
-</table></div>
+${total ? `${listing}
 ${pager(base, pageNumber, pageCount, total, pageSize)}` : '<p class="lead">Nothing is on this list.</p>'}
 <p class="hint">${catalog.portalId ? 'A record ID opens the record in HubSpot in a new tab.' : 'Record links are off until the mapping has a <code>portalId</code>.'} The list is as the last live run found it.</p>
 </section>`;

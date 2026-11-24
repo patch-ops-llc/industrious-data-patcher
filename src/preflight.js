@@ -1,4 +1,5 @@
 import { enabledRules, isPlaceholder } from './config.js';
+import { displayPropertyNames, resolveDisplay } from './engine/display.js';
 
 const STANDARD_OBJECTS = new Set(['contacts', 'contact', 'companies', 'company', 'deals', 'deal', '0-1', '0-2', '0-3']);
 
@@ -79,6 +80,15 @@ export async function runPreflight(ctx) {
       } else {
         add(`property ${key}.${propKey} (${name})`, false, 'no such property on this object');
       }
+    }
+    // The properties that name a record on the Review page. They are looked up
+    // in HubSpot at every run, so a missing one is reported here, never a failure.
+    if (obj.display) {
+      const display = await resolveDisplay(api, obj);
+      const names = displayPropertyNames(display || null);
+      add(`display properties of ${key}`, true, display === false
+        ? 'could not be read; records are listed by ID only'
+        : names.length ? `using ${names.join(', ')}` : 'none of the listed names exists on this object; records are listed by ID only');
     }
   }
 

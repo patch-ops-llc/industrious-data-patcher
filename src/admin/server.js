@@ -26,7 +26,7 @@ import {
 import { recordUrl, REVIEW_STATUSES, reviewCatalog } from '../review.js';
 import { effectiveSchedule, intervalChoices, intervalLabel } from '../schedule.js';
 import { hashPassword, verifyPassword } from './password.js';
-import { dealAmountsPage, holdReasons, reasonTitle, recordsPage, releaseConfirmPage, reviewPage } from './reviewViews.js';
+import { dealAmountsPage, holdReasons, quoteContactCsvRows, reasonTitle, recordsPage, releaseConfirmPage, reviewPage } from './reviewViews.js';
 import { dashboardPage, loginPage, messagePage } from './views.js';
 
 /**
@@ -165,7 +165,7 @@ function redactor(settings) {
  * service's mapping; without it the page has no Review section.
  */
 export function createAdminServer({ db, settings, alerter, logger, runs = null, mapping = null, now = () => new Date() }) {
-  const catalog = mapping ? reviewCatalog(mapping) : null;
+  const catalog = mapping ? reviewCatalog(mapping, settings) : null;
   const password = settings.adminPassword || '';
   const enabled = password.length >= MIN_PASSWORD_LENGTH;
   const sessionMs = settings.adminSessionHours * 3_600_000;
@@ -363,11 +363,15 @@ export function createAdminServer({ db, settings, alerter, logger, runs = null, 
     if (!list) return notFound(res);
     const { rule, status } = list;
     const items = await reviewItemsList(db, { ruleId: rule.id, status });
+    const name = `review-${rule.id.replace(/[^A-Za-z0-9_-]/g, '')}-${status}`;
+    if (rule.quoteContact && (status === 'multiple_targets' || status === 'no_target')) {
+      return sendCsv(res, name, quoteContactCsvRows(catalog, rule, status, items));
+    }
     const rows = [[`${rule.from.label} record ID`, 'HubSpot link', 'Reason', 'ID on the record', 'Detail', 'On the list since']];
     for (const item of items) {
       rows.push([item.id, recordUrl(catalog.portalId, rule.from.objectType, item.id) ?? '', reasonTitle(status), item.key, item.detail, item.firstSeenAt]);
     }
-    return sendCsv(res, `review-${rule.id.replace(/[^A-Za-z0-9_-]/g, '')}-${status}`, rows);
+    return sendCsv(res, name, rows);
   }
 
   const holdQuery = (extra) => ({ headerKey: catalog.dealAmount.header.key, quoteNumberProperty: catalog.dealAmount.quoteNumberProperty, ...extra });

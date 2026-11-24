@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { ConfigError } from '../config.js';
 import {
   acquireRunLock,
   finishRun,
@@ -14,7 +15,7 @@ import {
 } from '../db/store.js';
 import { chunk, runStamp } from '../util.js';
 import { ingestAll } from './ingest.js';
-import { describeRawKey, matchRule } from './match.js';
+import { describeRawKey, matchRows } from './match.js';
 import { startLockHeartbeat } from './run.js';
 
 const CHUNK = 1000;
@@ -83,6 +84,9 @@ const plainTypes = (types) => (types || []).map((t) => ({ category: t.category, 
  * contact record are kept; a header whose named contact has no standard
  * Contact is left alone.
  *
+ * It only runs when contactCleanup.enabled is true in the mapping file. It is
+ * shipped off: the agreed scope for contacts is add-only.
+ *
  * Every association removed (or, in dry run, that would be removed) is first
  * written, with its association types, to the staging database and to a
  * backup file, so it can be put back with `cleanup-contacts --restore`.
@@ -90,6 +94,10 @@ const plainTypes = (types) => (types || []).map((t) => ({ category: t.category, 
 export async function runContactCleanup(ctx, { limit = null, outputDir } = {}) {
   const { api, db, mapping, settings, logger } = ctx;
   const cfg = mapping.contactCleanup;
+  // The agreed scope is add-only: existing contact associations stay unless the mapping switches the cleanup on.
+  if (cfg.enabled !== true) {
+    throw new ConfigError('The contact cleanup is switched off (contactCleanup.enabled is false in the mapping file): contact associations are only added, never removed.');
+  }
   const rule = mapping.rules.find((r) => r.id === cfg.rule);
   const headerObj = mapping.objects[rule.from];
   const contactObj = mapping.objects[rule.to];
@@ -153,7 +161,7 @@ export async function runContactCleanup(ctx, { limit = null, outputDir } = {}) {
       let skip = null;
       if (row.missingKey) skip = 'missing_quote_contact_number';
       else if (row.targetIds.length === 0 && cfg.requireNamedContactFound) skip = 'named_contact_not_found';
-      else if (row.targetIds.length > 1 && rule.onMultipleTargets === 'skip') skip = 'named_contact_ambiguous';
+      else if (row.held || (row.targetIds.length > 1 && rule.onMultipleTargets === 'skip')) skip = 'named_contact_ambiguous';
       if (skip) {
         summary.headersSkipped[skip] += 1;
         summary.associationsLeftOnSkippedHeaders += associated.length;
@@ -246,7 +254,7 @@ export async function runContactCleanup(ctx, { limit = null, outputDir } = {}) {
     fs.writeFileSync(summary.backupFile, '');
 
     await ingestAll(ctx, [rule.from, rule.to], { full: true, runId: summary.runId, startedAt });
-    const rows = await matchRule(db, mapping, rule);
+    const rows = await matchRows(db, mapping, rule, settings);
     for (const group of chunk(rows, CHUNK)) await processChunk(group);
 
     const failed = summary.associationsFailed + (std ? summary.standardContacts.associationsFailed : 0);

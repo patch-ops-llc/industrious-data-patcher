@@ -20,7 +20,7 @@ function family(fake, { quote, customerUid, customerNumber, deal = true, amount 
   return ids;
 }
 
-test('the shipped mapping is ready for Items B1 and B3, and keeps Item B2 off until its two properties exist', () => {
+test('the shipped mapping is ready for Items B1 and B3, links quotes to Epicor Contacts add-only, and keeps the contact cleanup switched off', () => {
   const mapping = loadMapping(SHIPPED_MAPPING_FILE);
   assert.doesNotThrow(() => assertValidMapping(mapping));
   assert.deepEqual(mapping.rules.map((r) => [r.id, r.enabled]), [
@@ -30,7 +30,7 @@ test('the shipped mapping is ready for Items B1 and B3, and keeps Item B2 off un
     ['header_to_deal_by_quote_number', true],
     ['header_to_company', true],
     ['ic_codes_to_company', true],
-    ['contacts_to_header', false],
+    ['quote_to_epicor_contact', true],
   ]);
   assert.equal(mapping.dealAmount.enabled, true);
   assert.equal(mapping.dealAmount.skipClosedDeals, true);
@@ -46,11 +46,21 @@ test('the shipped mapping is ready for Items B1 and B3, and keeps Item B2 off un
   assert.equal(byQuoteNumber.onMultipleTargets, 'skip');
   assert.equal(byQuoteNumber.ifAssociatedElsewhere, 'add');
   assert.equal(mapping.rules.find((r) => r.id === 'header_to_company').ifAssociatedElsewhere, 'add');
-  const cleanupProblems = mappingProblems(mapping, { forCleanup: true });
-  assert.deepEqual(cleanupProblems.sort(), [
-    'objects.contact.properties.customerContactNumber is not filled in',
-    'objects.quoteHeader.properties.quoteContactNumber is not filled in',
-  ]);
+  // The contact rule: the confirmed property names, association type 148, add-only, and the agreed tie rule.
+  const contacts = mapping.rules.find((r) => r.id === 'quote_to_epicor_contact');
+  assert.equal(contacts.matcher, 'quote_contact');
+  assert.deepEqual(contacts.association, { category: 'USER_DEFINED', typeId: 148 });
+  assert.equal(contacts.ifAssociatedElsewhere, 'add');
+  assert.equal(contacts.onMultipleTargets, 'skip');
+  assert.deepEqual([contacts.quoteContact.cutoverDate, contacts.quoteContact.tiePolicy], ['2025-01-01', 'hold']);
+  const q = mapping.objects.quoteHeader.properties;
+  assert.deepEqual([q.customerNumber, q.shipTo, q.quoteContactNumber, q.dateQuoted], ['shipping_customer_id', 'ship_to', 'person_contact_number', 'date_quoted']);
+  const c = mapping.objects.contact.properties;
+  assert.deepEqual([c.customerNumber, c.shipToNumber, c.contactNumber], ['custnum', 'ship_to_number', 'contact_number']);
+  assert.equal(mapping.objects.contact.objectType, '2-55947981');
+  // Removing contact associations is a separate, manual command, and it is switched off.
+  assert.equal(mapping.contactCleanup.enabled, false);
+  assert.deepEqual(mappingProblems(mapping, { forCleanup: true }), []);
 });
 
 test('portal shape: lines and tasks created before their quote are linked once the quote arrives, with the portal association types', async () => {
@@ -542,15 +552,15 @@ test('portal shape: Item B3 only acts on one quote with one deal: a quote given 
   await h.cleanup();
 });
 
-function withB2(m) {
-  m.objects.quoteHeader.properties.quoteContactNumber = 'quote_contact_number';
-  m.objects.contact.properties.customerContactNumber = 'contact_number';
+/** The one-time contact cleanup is shipped switched off; these tests switch it on to keep it working should the decision change. */
+function withCleanup(m) {
+  m.contactCleanup.enabled = true;
 }
 
 /** A quote as the retired workflow left it: every Epicor Contact of the customer, and their standard Contacts, on the quote. */
 function quoteWithContacts(fake, { quote, customerNumber, namedHasStandardContact = true }) {
   const ids = family(fake, { quote, customerUid: `U${customerNumber}`, customerNumber });
-  fake.updateRecord(P.quote, ids.quote, { quote_contact_number: '2' });
+  fake.updateRecord(P.quote, ids.quote, { person_contact_number: '2' });
   ids.named = fake.addRecord(P.epicorContact, { custnum: customerNumber, contact_number: '2' });
   ids.colleague1 = fake.addRecord(P.epicorContact, { custnum: customerNumber, contact_number: '1' });
   ids.colleague2 = fake.addRecord(P.epicorContact, { custnum: customerNumber, contact_number: '3' });
@@ -564,20 +574,29 @@ function quoteWithContacts(fake, { quote, customerNumber, namedHasStandardContac
   return ids;
 }
 
-test('portal shape: with the two Item B2 properties filled in, the named Epicor Contact is associated and the cleanup removes the rest; standard Contacts are not touched by default', async () => {
-  const h = await makePortalHarness({
-    mutateMapping: (m) => {
-      withB2(m);
-      m.rules.find((r) => r.id === 'contacts_to_header').enabled = true;
-    },
-  });
+test('portal shape: the contact cleanup is switched off in the shipped mapping and refuses to run; nothing is read or removed', async () => {
+  const h = await makePortalHarness();
+  const { fake } = h;
+  const ids = quoteWithContacts(fake, { quote: '399', customerNumber: '94' });
+  fake.advance(10);
+  for (const dryRun of [true, false]) {
+    await assert.rejects(runContactCleanup(h.ctx({ dryRun }), { outputDir: h.outputDir }), /The contact cleanup is switched off/);
+  }
+  assert.equal(fake.requests.length, 0);
+  assert.equal(await h.count('runs'), 0);
+  assert.deepEqual(fake.associated(P.quote, ids.quote, P.epicorContact).sort(), [ids.named, ids.colleague1, ids.colleague2].sort());
+  await h.cleanup();
+});
+
+test('portal shape: the named Epicor Contact is associated by the run; the cleanup, when a mapping switches it on, removes the rest; standard Contacts are not touched by default', async () => {
+  const h = await makePortalHarness({ mutateMapping: withCleanup });
   const { fake } = h;
   const ids = quoteWithContacts(fake, { quote: '400', customerNumber: '95' });
   const sameNumberOtherCustomer = fake.addRecord(P.epicorContact, { custnum: '96', contact_number: '2' });
 
   fake.advance(10);
   const run = await executeRun(h.ctx(), { mode: 'incremental' });
-  assert.equal(h.rule(run, 'contacts_to_header').alreadyAssociated, 1);
+  assert.equal(h.rule(run, 'quote_to_epicor_contact').alreadyAssociated, 1);
   assert.deepEqual(fake.associated(P.quote, ids.quote, P.epicorContact).sort(), [ids.named, ids.colleague1, ids.colleague2].sort());
 
   const requestsBefore = fake.requests.length;
@@ -596,7 +615,7 @@ test('portal shape: with the two Item B2 properties filled in, the named Epicor 
 test('portal shape: the standard Contact part of the cleanup is a separate switch; when on it keeps the standard Contact of the named contact, backs up every removal and can be restored', async () => {
   const h = await makePortalHarness({
     mutateMapping: (m) => {
-      withB2(m);
+      withCleanup(m);
       m.contactCleanup.standardContacts.enabled = true;
     },
   });
@@ -670,7 +689,7 @@ test('portal shape: the standard Contact part of the cleanup is a separate switc
 test('portal shape: with keepLinkedToNamedContact off, every standard Contact association on a cleaned quote is removed', async () => {
   const h = await makePortalHarness({
     mutateMapping: (m) => {
-      withB2(m);
+      withCleanup(m);
       m.contactCleanup.standardContacts.enabled = true;
       m.contactCleanup.standardContacts.keepLinkedToNamedContact = false;
     },
@@ -679,7 +698,7 @@ test('portal shape: with keepLinkedToNamedContact off, every standard Contact as
   const ids = quoteWithContacts(fake, { quote: '420', customerNumber: '99' });
   // A quote with no quote contact number is not eligible: nothing of either kind is removed from it.
   const blank = quoteWithContacts(fake, { quote: '421', customerNumber: '100' });
-  fake.updateRecord(P.quote, blank.quote, { quote_contact_number: '' });
+  fake.updateRecord(P.quote, blank.quote, { person_contact_number: '' });
   fake.advance(10);
   const live = await runContactCleanup(h.ctx(), { outputDir: h.outputDir });
   assert.equal(live.standardContacts.associationsRemoved, 3);

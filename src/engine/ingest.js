@@ -1,5 +1,6 @@
 import { enabledRules, propertiesFor } from '../config.js';
-import { getCursor, markMissing, saveCursor, upsertRecords } from '../db/store.js';
+import { getCursor, getDisplayProperties, markMissing, saveCursor, upsertRecords } from '../db/store.js';
+import { displayPropertyNames, resolveDisplay } from './display.js';
 
 /** Objects that have to be in the staging database: both sides of every enabled rule, plus the deal amount objects. */
 export function objectsToIngest(mapping, { extraRules = [] } = {}) {
@@ -20,7 +21,9 @@ export function objectsToIngest(mapping, { extraRules = [] } = {}) {
  *
  * - The first time (or when full is asked for, or when the last full ingest
  *   is older than FULL_REFRESH_HOURS) every record is read, and staging rows
- *   HubSpot no longer returns are marked as missing.
+ *   HubSpot no longer returns are marked as missing. Every record is also
+ *   read when the mapping asks for a property the last full ingest did not
+ *   read, so that records staged earlier carry it too.
  * - After that only records created or modified since the previous ingest
  *   started are read, with a small overlap because HubSpot's search index
  *   can lag behind.
@@ -31,11 +34,14 @@ export function objectsToIngest(mapping, { extraRules = [] } = {}) {
 export async function ingestObject(ctx, objectKey, { full = false, runId, startedAt }) {
   const { api, db, mapping, settings } = ctx;
   const obj = mapping.objects[objectKey];
-  const properties = propertiesFor(mapping, objectKey);
+  let display = await resolveDisplay(api, obj, ctx.logger);
+  if (display === false) display = await getDisplayProperties(db, objectKey);
+  const properties = [...new Set([...propertiesFor(mapping, objectKey), ...displayPropertyNames(display)])];
   const cursor = await getCursor(db, objectKey);
   const refreshMs = settings.fullRefreshHours > 0 ? settings.fullRefreshHours * 3_600_000 : null;
   const stale = refreshMs !== null && cursor.fullIngestAt && new Date(startedAt).getTime() - new Date(cursor.fullIngestAt).getTime() >= refreshMs;
-  const doFull = full || !cursor.fullIngestAt || !cursor.changesSince || Boolean(stale);
+  const newProperties = !cursor.propertiesRead || properties.some((name) => !cursor.propertiesRead.includes(name));
+  const doFull = full || !cursor.fullIngestAt || !cursor.changesSince || Boolean(stale) || newProperties;
 
   let filterGroups = [];
   let since = null;
@@ -70,7 +76,7 @@ export async function ingestObject(ctx, objectKey, { full = false, runId, starte
 
   let markedMissing = 0;
   if (doFull) markedMissing = await markMissing(db, { objectKey, runId, now: startedAt });
-  await saveCursor(db, objectKey, { changesSince: startedAt, fullIngestAt: doFull ? startedAt : null });
+  await saveCursor(db, objectKey, { changesSince: startedAt, fullIngestAt: doFull ? startedAt : null, propertiesRead: doFull ? properties : null, display });
 
   return {
     objectKey,

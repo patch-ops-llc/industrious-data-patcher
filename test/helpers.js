@@ -121,11 +121,12 @@ export const P = {
 };
 
 export function seedPortalSchema(fake) {
-  fake.defineObject(P.quote, { name: 'epicor_quotes', properties: ['quote_number', 'customer_uid', 'shipping_customer_id', 'hubspot_deal_id', { name: 'amount', type: 'number' }] });
+  fake.defineObject(P.quote, { name: 'epicor_quotes', properties: ['quote_number', 'customer_uid', 'shipping_customer_id', 'hubspot_deal_id', { name: 'amount', type: 'number' }, 'ship_to', 'person_contact_number', { name: 'date_quoted', type: 'date' }] });
   fake.defineObject(P.line, { name: 'epicor_quote_line_items', properties: ['quote_number', 'quote_line', 'line_item_id', { name: 'amount', type: 'number' }] });
   fake.defineObject(P.task, { name: 'epicor_tasks', properties: ['quote_id', 'key1', 'task_id', 'customer_id'] });
   fake.defineObject(P.ic, { name: 'customer_ic_codes', properties: ['customer_uid', 'ic_code_uid'] });
-  fake.defineObject(P.epicorContact, { name: 'epicor_contacts', properties: ['custnum', 'epicor_id', 'email'] });
+  // ship_to_number and contact_number were confirmed on 2026-11-24. Of the properties that name a contact only email is known to exist.
+  fake.defineObject(P.epicorContact, { name: 'epicor_contacts', properties: ['custnum', 'epicor_id', 'email', 'ship_to_number', 'contact_number'] });
   fake.defineObject('companies', { custom: false, properties: ['customer_uid', 'epicor_customer_id', 'epicor_customer_number'] });
   fake.defineObject('deals', { custom: false, properties: [{ name: 'amount', type: 'number' }, 'hs_is_closed', 'quote_num'] });
   fake.defineObject('contacts', { custom: false, properties: ['email'] });

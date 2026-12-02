@@ -26,6 +26,7 @@ import {
 import { compactSummary, renderRunMarkdown } from '../report.js';
 import { newRuleStats, processRule } from './associate.js';
 import { newDealAmountStats, projectLinkedLineAmounts, sameAmount, syncDealAmounts } from './dealAmount.js';
+import { newDealQuoteNumberStats, syncDealQuoteNumbers } from './dealQuoteNumber.js';
 import { linkHealth } from './health.js';
 import { ingestAll, objectsToIngest } from './ingest.js';
 
@@ -68,7 +69,8 @@ function newLinesUntil(cfg, startedAt) {
 function summarizeStatus(summary) {
   const ruleFailures = summary.rules.reduce((n, r) => n + r.failed, 0);
   const dealFailures = summary.dealAmount ? summary.dealAmount.failed : 0;
-  return ruleFailures + dealFailures > 0 ? 'completed_with_errors' : 'ok';
+  const quoteNumberFailures = summary.dealQuoteNumber ? summary.dealQuoteNumber.failed : 0;
+  return ruleFailures + dealFailures + quoteNumberFailures > 0 ? 'completed_with_errors' : 'ok';
 }
 
 /**
@@ -212,14 +214,17 @@ async function runDealAmounts(ctx, run, { touchedHeaderIds, headersWithNewLinks,
  *    header, tasks to header, header to deal, header to company, IC codes to
  *    company, quote to Epicor Contact). Matching happens in the staging database.
  * 3. Deal amounts (Item B3).
+ * 4. Deal quote numbers: the quote number of an Epicor Quote is written onto
+ *    the deal it is associated with, when the deal has exactly one quote and
+ *    no quote number yet (dealQuoteNumber.js).
  *
  * mode "incremental" is the scheduled run. mode "full" (the reconcile
  * command) forces a full ingest and re-reads every association from HubSpot.
  * Both look at every record in staging, so a record that could not be
  * associated earlier is picked up as soon as its counterpart arrives.
  *
- * limit: create at most this many records' associations per rule, and update
- * at most this many deals.
+ * limit: create at most this many records' associations per rule, update at
+ * most this many deal amounts and write at most this many deal quote numbers.
  *
  * dealAmounts: true makes the run set every deal amount that differs from its
  * header amount (a one-off catch-up). Without it, deals are only updated when
@@ -245,6 +250,7 @@ export async function executeRun(ctx, { mode = 'incremental', limit = null, deal
     rules: [],
     health: null,
     dealAmount: null,
+    dealQuoteNumber: null,
     api: null,
     stateSaved: false,
     error: null,
@@ -308,6 +314,8 @@ export async function executeRun(ctx, { mode = 'incremental', limit = null, deal
     }
 
     const plannedDealLinks = [];
+    const quoteNumberCfg = mapping.dealQuoteNumber;
+    const plannedQuoteNumberLinks = [];
     const touchedHeaderIds = new Set();
     const headersWithNewLinks = new Set();
     const headersGainingLines = new Set();
@@ -324,6 +332,9 @@ export async function executeRun(ctx, { mode = 'incremental', limit = null, deal
       stats.linksTruncated = outcome.links.length > MAX_LINK_ROWS;
       if (isDealLinkRule(mapping, rule)) {
         plannedDealLinks.push(...outcome.links.filter((link) => link.planned));
+      }
+      if (quoteNumberCfg.enabled && rule.from === quoteNumberCfg.header && rule.to === quoteNumberCfg.deal) {
+        plannedQuoteNumberLinks.push(...outcome.links.filter((link) => link.planned));
       }
       if (dealCfg.enabled && dealCfg.amountDependsOnRule === rule.id) {
         for (const id of outcome.touchedTargets) touchedHeaderIds.add(id);
@@ -363,7 +374,7 @@ export async function executeRun(ctx, { mode = 'incremental', limit = null, deal
         });
       }
     }
-    summary.health = linkHealth(mapping, enabledRules(mapping), run.outcomes);
+    summary.health = linkHealth(mapping, enabledRules(mapping), run.outcomes, settings);
     for (const { rules, keys, ...counts } of summary.health) log.info('link health', counts);
 
     if (dealCfg.enabled) {
@@ -390,6 +401,14 @@ export async function executeRun(ctx, { mode = 'incremental', limit = null, deal
       counts.releasesLapsed = releasesLapsed.length;
       counts.projected = projection ? { wouldUpdate: projection.wouldUpdate, held: projection.heldCount } : null;
       log.info('deal amounts processed', counts);
+    }
+
+    if (quoteNumberCfg.enabled) {
+      const stats = newDealQuoteNumberStats(mapping);
+      summary.dealQuoteNumber = stats;
+      await syncDealQuoteNumbers(ctx, run, { plannedLinks: plannedQuoteNumberLinks }, stats);
+      const { changes, held, failures, ...counts } = stats;
+      log.info('deal quote numbers processed', counts);
     }
 
     summary.status = summarizeStatus(summary);

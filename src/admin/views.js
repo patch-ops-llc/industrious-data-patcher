@@ -155,7 +155,7 @@ function share(linked, of) {
 
 function healthRow(group, dryRun, review) {
   const n = (value) => Math.max(0, Number(value) || 0);
-  const [records, withKey, linked] = [n(group.records), n(group.withKey), n(group.linked)];
+  const [records, withKey, linked, skipped] = [n(group.records), n(group.withKey), n(group.linked), n(group.skipped)];
   const percent = share(linked, withKey);
   const complete = withKey > 0 && linked >= withKey;
   const width = withKey ? Math.min(100, (linked / withKey) * 100).toFixed(2) : '0';
@@ -172,18 +172,20 @@ function healthRow(group, dryRun, review) {
     [n(group.noMatch), 'warn', `${n(group.noMatch) === 1 ? 'matches' : 'match'} no ${to}`, true],
     // Records without an Epicor ID are on the Review page; quotes that name no contact are skipped, not listed.
     [n(group.noKey), 'quiet', `${n(group.noKey) === 1 ? 'has' : 'have'} no ${noun}`, !group.keyNoun],
+    // Records the rule leaves out without evaluating them (skipBelow, Key1 on Epicor Tasks). Not on the Review page.
+    [group.skip ? skipped : 0, 'quiet', `skipped: <code>${esc(group.skip?.property)}</code> below ${esc(group.skip?.cutoff)}`, false],
   ].filter(([value]) => value > 0).map(([value, tone, text, onReview]) => {
     const inner = `<strong>${count(value)}</strong> ${text}`;
     return `<li class="chip ${tone}">${listed && onReview ? `<a href="${listed}">${inner}</a>` : inner}</li>`;
   });
-  if (complete) rest.unshift(`<li class="chip good">${n(group.noKey) ? `Every record with ${withNoun} is linked` : 'Every record is linked'}</li>`);
+  if (complete) rest.unshift(`<li class="chip good">Every ${skipped ? 'evaluated ' : ''}record${n(group.noKey) ? ` with ${withNoun}` : ''} is linked</li>`);
   if (!records) rest.push('<li class="chip quiet">No records yet</li>');
   const chips = rest.join('\n');
   const keys = (group.keys || []).map((key) => `<code>${esc(key)}</code>`).join(' or ');
   return `<li class="health-row">
 <div class="health-what">
 <p class="health-name">${esc(group.fromLabel)} <span class="health-to">to</span> ${to}</p>
-<p class="hint">${plural(records, 'record', 'records')}${n(group.noKey) ? `, ${count(withKey)} with ${withNoun}` : ''}${keys ? `. Matched on ${keys}.` : '.'}</p>
+<p class="hint">${plural(records, 'record', 'records')}${skipped ? `, ${count(records - skipped)} evaluated` : ''}${n(group.noKey) ? `, ${count(withKey)} with ${withNoun}` : ''}${keys ? `. Matched on ${keys}.` : '.'}</p>
 </div>
 <div class="health-figure">
 <p class="health-share${complete ? ' good' : ''}">${percent ?? '&ndash;'}</p>
@@ -215,7 +217,7 @@ function healthCard(health, review) {
 <ul class="health">
 ${groups.map((group) => healthRow(group, health.dryRun, review)).join('\n')}
 </ul>
-<p class="hint">The percentage is the share of records that carry an ID. Records without an ID cannot be matched and are listed separately.${review ? ' The records that are held, unmatched or without an ID are listed under <a href="/review">Review</a>.' : ''}</p>
+<p class="hint">The percentage is the share of records that carry an ID. Records without an ID cannot be matched and are listed separately.${groups.some((group) => group.skip && Number(group.skipped) > 0) ? ' Skipped records are not evaluated: they are left out of the percentage and are not on any list.' : ''}${review ? ' The records that are held, unmatched or without an ID are listed under <a href="/review">Review</a>.' : ''}</p>
 </section>`;
 }
 
@@ -289,12 +291,24 @@ ${controls}
     return `<p class="deal-line">${esc(rule.label)}: ${count(q.evaluated)} evaluated, ${count(q.skipped)} skipped (contact number blank or 0), ${count(q.alreadyLinked)} already linked, ${count(dry ? q.wouldLink : q.linked)} ${dry ? 'would be linked' : 'linked'}, ${count(q.held)} held for review, ${count(q.unmatched)} unmatched.</p>`;
   }).join('\n');
 
-  const held = totals.held + dealsHeld;
-  const failed = totals.failed + dealsFailed;
+  // Rules that leave records out without evaluating them (skipBelow): how many, and why.
+  const skips = (summary.rules || []).filter((rule) => rule.skip).map((rule) => {
+    const skipped = Number(rule.skipped) || 0;
+    return `<p class="deal-line">${esc(rule.label)}: ${count(skipped)} skipped, not evaluated (<code>${esc(rule.skip.property)}</code> is a number below ${esc(rule.skip.cutoff)}), ${count((Number(rule.sources) || 0) - skipped)} evaluated.</p>`;
+  }).join('\n');
+
+  const quoteNumber = summary.dealQuoteNumber;
+  const quoteNumbersHeld = Number(quoteNumber?.heldCount) || 0;
+  const quoteNumbers = quoteNumber
+    ? `<p class="deal-line">Deal quote numbers (<code>${esc(quoteNumber.dealProperty)}</code>): ${count(dry ? quoteNumber.planned : quoteNumber.written)} ${dry ? 'would be written' : 'written'}, ${count(quoteNumber.inSync)} already there, ${count(quoteNumbersHeld)} held for review, ${count(quoteNumber.failed)} failed.</p>`
+    : '';
+
+  const held = totals.held + dealsHeld + quoteNumbersHeld;
+  const failed = totals.failed + dealsFailed + (Number(quoteNumber?.failed) || 0);
   const stats = summary.rules?.length
     ? `<div class="stats">
 ${stat(fillLabel, totals.filled, totals.filled === 1 ? 'association' : 'associations')}
-${stat('Held for review', held, `${plural(totals.held, 'association', 'associations')}, ${plural(dealsHeld, 'deal amount', 'deal amounts')}`, held ? 'warn' : '')}
+${stat('Held for review', held, `${plural(totals.held, 'association', 'associations')}, ${plural(dealsHeld, 'deal amount', 'deal amounts')}${quoteNumber ? `, ${plural(quoteNumbersHeld, 'deal quote number', 'deal quote numbers')}` : ''}`, held ? 'warn' : '')}
 ${stat('No match', totals.noMatch, totals.noMatch === 1 ? 'record without a match' : 'records without a match')}
 ${stat('Failed', failed, failed ? 'see the service log' : 'nothing failed', failed ? 'bad' : '')}
 </div>`
@@ -324,8 +338,10 @@ ${rules ? `<div class="table-wrap"><table class="rules">
 ${rules}
 </tbody>
 </table></div>` : ''}
+${skips}
 ${contacts}
 ${deal}
+${quoteNumbers}
 ${review && (rules || deal) ? '<p class="hint">The records held for review and the records without a match are listed under <a href="/review">Review</a>.</p>' : ''}
 </section>`;
 }

@@ -2,7 +2,7 @@ import { enabledRules, propertiesFor } from '../config.js';
 import { getCursor, getDisplayProperties, markMissing, saveCursor, upsertRecords } from '../db/store.js';
 import { displayPropertyNames, resolveDisplay } from './display.js';
 
-/** Objects that have to be in the staging database: both sides of every enabled rule, plus the deal amount objects. */
+/** Objects that have to be in the staging database: both sides of every enabled rule, plus the deal amount and deal quote number objects. */
 export function objectsToIngest(mapping, { extraRules = [] } = {}) {
   const used = new Set();
   for (const rule of [...enabledRules(mapping), ...extraRules]) {
@@ -12,6 +12,10 @@ export function objectsToIngest(mapping, { extraRules = [] } = {}) {
   if (mapping.dealAmount.enabled) {
     used.add(mapping.dealAmount.header);
     used.add(mapping.dealAmount.deal);
+  }
+  if (mapping.dealQuoteNumber?.enabled) {
+    used.add(mapping.dealQuoteNumber.header);
+    used.add(mapping.dealQuoteNumber.deal);
   }
   return Object.keys(mapping.objects).filter((key) => used.has(key));
 }

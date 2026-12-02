@@ -1,8 +1,9 @@
-import { QUOTE_CONTACT_MATCHER } from '../config.js';
+import { QUOTE_CONTACT_MATCHER, skipBelowPolicy } from '../config.js';
 import { insertActions, markMissingByIds, replaceAssociations, saveReviewItems } from '../db/store.js';
 import { outcomeRecorder } from './health.js';
 import { describeRawKey, matchRows } from './match.js';
 import { newQuoteContactStats } from './quoteContact.js';
+import { isBlank, plainNumber } from '../util.js';
 
 const MAX_UNRESOLVED_ROWS = 100_000;
 
@@ -47,6 +48,17 @@ function noteUnresolved(stats, id, status, key, detail, context = null) {
   stats.unresolved.push(item);
 }
 
+/** The quote number of a record on a review list, for a rule that lists it (listQuoteNumber). */
+const quoteContext = (row) => (isBlank(row.quoteNumber) ? null : { quote: { quoteNumber: String(row.quoteNumber).trim() } });
+
+/** True for a record the rule's skipBelow option leaves out: the value is a plain number below the cutoff. Blank values and text are not. */
+export function isBelowCutoff(value, cutoff) {
+  const number = plainNumber(value);
+  return number !== null && number < cutoff;
+}
+
+const multiKey = (row) => (row.raw || []).map((v) => String(v ?? '').trim().toLowerCase()).join('\u0000');
+
 const pairKey = (fromType, toType) => `${fromType}>${toType}`;
 
 function setFor(map, key) {
@@ -62,6 +74,10 @@ function setFor(map, key) {
  *    A rule with its own matcher (Epicor Quote to Epicor Contact,
  *    quoteContact.js) decides each record there: link one target, hold, leave
  *    unmatched or skip. From here on it is treated like any other rule.
+ *    A rule with skipBelow (Epicor Task to Epicor Quote, Key1 below 6000)
+ *    first sets aside the records that option names. They are counted as
+ *    skipped and nothing else happens to them: they are not matched, not
+ *    read, not put on the review list, and their associations are left alone.
  * 2. For every record that looks unassociated, was just created or modified,
  *    or (on a refresh run) for every matched record, the associations are
  *    read from HubSpot again. HubSpot is the authority; the staging copy is
@@ -103,11 +119,21 @@ export async function processRule(ctx, rule, run, stats) {
 
   const rows = await matchRows(db, mapping, rule, ctx.settings);
   stats.sources = rows.length;
+  const skip = skipBelowPolicy(mapping, rule, ctx.settings);
+  if (skip) {
+    stats.skip = skip;
+    stats.skipped = 0;
+  }
   // Epicor Quote to Epicor Contact: the matcher has already decided each quote (quoteContact.js).
   if (rule.matcher === QUOTE_CONTACT_MATCHER) stats.quoteContact = newQuoteContactStats(rule, ctx.settings);
 
   const expected = [];
   for (const row of rows) {
+    if (skip && isBelowCutoff(row.skipValue, skip.cutoff)) {
+      stats.skipped += 1;
+      found(row.id, 'skipped');
+      continue;
+    }
     const key = describeRawKey(fromProps, row.raw);
     const resolution = row.resolution || null;
     if (resolution && stats.quoteContact) stats.quoteContact.reasons[resolution.reason] += 1;
@@ -115,7 +141,7 @@ export async function processRule(ctx, rule, run, stats) {
       stats.missingKey += 1;
       found(row.id, 'noKey');
       // A quote without a contact number has no contact to link: skipped and counted, not put on the review list.
-      if (!resolution) noteUnresolved(stats, row.id, 'missing_key', key);
+      if (!resolution) noteUnresolved(stats, row.id, 'missing_key', key, '', quoteContext(row));
     } else if (row.targetIds.length === 0) {
       found(row.id, 'noMatch');
       if (quiet) {
@@ -123,22 +149,23 @@ export async function processRule(ctx, rule, run, stats) {
       } else {
         stats.noTarget += 1;
         if (resolution?.context?.candidates.length) withCandidates.push({ row, key, status: 'no_target' });
-        else noteUnresolved(stats, row.id, 'no_target', key, resolution?.detail || `no ${toLabel} found`, resolution?.context);
+        else noteUnresolved(stats, row.id, 'no_target', key, resolution?.detail || `no ${toLabel} found`, resolution?.context ?? quoteContext(row));
       }
+    } else if (quiet && row.targetIds.length > 1 && rule.onMultipleTargets === 'skip') {
+      // Decided below, once it is known which of the matching records the source already has.
+      undecided.push({ row, key, status: 'multiple_targets' });
     } else if (row.held || (row.targetIds.length > 1 && rule.onMultipleTargets === 'skip')) {
       stats.multipleTargets += 1;
       found(row.id, 'held');
-      multiKeys.add((row.raw || []).map((v) => String(v ?? '').trim().toLowerCase()).join('\u0000'));
-      if (quiet) undecided.push({ row, key, status: 'multiple_targets' });
-      else if (resolution?.context) withCandidates.push({ row, key, status: 'multiple_targets' });
-      else noteUnresolved(stats, row.id, 'multiple_targets', key, `matches ${toLabel} ${row.targetIds.join(', ')}`);
+      multiKeys.add(multiKey(row));
+      if (resolution?.context) withCandidates.push({ row, key, status: 'multiple_targets' });
+      else noteUnresolved(stats, row.id, 'multiple_targets', key, `matches ${toLabel} ${row.targetIds.join(', ')}`, quoteContext(row));
     } else {
       expected.push(row);
       if (changedSources.has(row.id)) for (const id of row.targetIds) touchedTargets.add(id);
       if (arrivedSources.has(row.id)) for (const id of row.targetIds) arrivedTargets.add(id);
     }
   }
-  stats.multipleTargetKeys = multiKeys.size;
 
   const needsLiveRead = (row) => {
     if (run.refresh || changedSources.has(row.id)) return true;
@@ -174,17 +201,28 @@ export async function processRule(ctx, rule, run, stats) {
 
   for (const { row, key, status } of undecided) {
     const have = current(row);
-    if (status === 'multiple_targets') {
+    if (status === 'multiple_targets' && row.targetIds.every((id) => have.has(id))) {
+      // The source already has every record its key matches, so there is nothing left to choose
+      // (a quote on two deals that both carry its quote number). Linked, not held.
+      stats.alreadyAssociated += 1;
+      const real = planned.has(row.id) ? inHubSpot(row) : have;
+      found(row.id, row.targetIds.every((id) => real.has(id)) ? 'linked' : 'pending');
+    } else if (status === 'multiple_targets') {
+      stats.multipleTargets += 1;
+      found(row.id, 'held');
+      multiKeys.add(multiKey(row));
       if (have.size) stats.multipleTargetsAlreadyAssociated += 1;
       noteUnresolved(stats, row.id, 'multiple_targets', key,
-        `matches ${toLabel} ${row.targetIds.join(', ')}${have.size ? `; already has ${toLabel} ${[...have].join(', ')}` : ''}`);
+        `matches ${toLabel} ${row.targetIds.join(', ')}${have.size ? `; already has ${toLabel} ${[...have].join(', ')}` : ''}`, quoteContext(row));
     } else if (have.size) {
       stats.noMatchButAssociated += 1;
     } else {
       stats.noTarget += 1;
-      noteUnresolved(stats, row.id, 'no_target', key, `no ${toLabel} found`);
+      noteUnresolved(stats, row.id, 'no_target', key, `no ${toLabel} found`, quoteContext(row));
     }
   }
+
+  stats.multipleTargetKeys = multiKeys.size;
 
   // Nothing is linked for these; the list only says which candidates the quote already carries in HubSpot.
   for (const { row, key, status } of withCandidates) {
@@ -210,7 +248,7 @@ export async function processRule(ctx, rule, run, stats) {
       stats.associatedElsewhere += 1;
       found(row.id, 'held');
       noteUnresolved(stats, row.id, 'associated_elsewhere', describeRawKey(fromProps, row.raw),
-        `has ${toLabel} ${[...have].join(', ')}; key matches ${row.targetIds.join(', ')}`);
+        `has ${toLabel} ${[...have].join(', ')}; key matches ${row.targetIds.join(', ')}`, quoteContext(row));
     } else if (run.limit && withGaps.length >= run.limit) {
       stats.notAttempted += 1;
       found(row.id, 'pending');
@@ -323,12 +361,12 @@ async function confirmCreated(ctx, rule, run, stats, { withGaps, troubled, links
     } else if (entry.failedTargets.every((id) => !presentTargets.has(id))) {
       stats.noTarget += 1;
       found(entry.row.id, 'noMatch');
-      noteUnresolved(stats, entry.row.id, 'no_target', key, `the matching ${toLabel} no longer exists in HubSpot`);
+      noteUnresolved(stats, entry.row.id, 'no_target', key, `the matching ${toLabel} no longer exists in HubSpot`, quoteContext(entry.row));
     } else {
       stats.failed += 1;
       found(entry.row.id, 'failed');
       stats.associationsFailed += entry.failedTargets.filter((id) => presentTargets.has(id)).length;
-      noteUnresolved(stats, entry.row.id, 'failed', key, entry.error);
+      noteUnresolved(stats, entry.row.id, 'failed', key, entry.error, quoteContext(entry.row));
     }
   }
 }

@@ -20,6 +20,9 @@ function family(fake, { quote, customerUid, customerNumber, deal = true, amount 
   return ids;
 }
 
+// Updates that set a deal amount. The quote number written onto a deal is a separate update (test/deal-quote-number.test.js).
+const amountWrites = (fake) => fake.writes.filter((w) => w.kind === 'update' && w.inputs.some((input) => 'amount' in input.properties));
+
 test('the shipped mapping is ready for Items B1 and B3, links quotes to Epicor Contacts add-only, and keeps the contact cleanup switched off', () => {
   const mapping = loadMapping(SHIPPED_MAPPING_FILE);
   assert.doesNotThrow(() => assertValidMapping(mapping));
@@ -223,7 +226,9 @@ test('portal shape: a quote number typed on more than one deal is not linked; th
 });
 
 test('portal shape: "no match" for the quote number rule means the quote has no deal at all; quotes that have a deal another way are not listed', async () => {
-  const h = await makePortalHarness();
+  // The rule on its own. With dealQuoteNumber on, a live run writes the quote number onto these deals and the
+  // quotes match from the next run on (test/deal-quote-number.test.js).
+  const h = await makePortalHarness({ mutateMapping: (m) => { m.dealQuoteNumber.enabled = false; } });
   const { fake } = h;
   // Linked through the deal ID; its deal carries no quote number.
   const byId = family(fake, { quote: '9001', customerUid: '1', customerNumber: '11' });
@@ -313,15 +318,28 @@ test('portal shape: a quote that already has a different deal also gets the deal
       assert.deepEqual(fake.associated(P.quote, fresh.quote, P.deal).sort(), [fresh.deal, freshOther].sort());
       assert.deepEqual(fake.associationTypes(P.quote, existing.quote, P.deal, existing.deal), [99]);
       assert.deepEqual(fake.associationTypes(P.quote, existing.quote, P.deal, otherDeal), [99]);
-      assert.ok(fake.writes.every((w) => w.kind === 'associate'), 'associations are only ever added');
+      assert.ok(fake.writes.every((w) => w.kind === 'associate' || w.kind === 'update'), 'associations are only ever added');
       assert.deepEqual(await h.review('header_to_deal_by_quote_number'), { [held.quote]: 'multiple_targets' });
+      // The one other thing written: the quote number, onto the three deals that had none and have exactly one quote.
+      const updates = fake.writes.filter((w) => w.kind === 'update').flatMap((w) => w.inputs);
+      assert.deepEqual(updates.map((input) => [input.id, input.properties]).sort(), [
+        [existing.deal, { quote_num: '6001' }], [fresh.deal, { quote_num: '6002' }], [held.deal, { quote_num: '6003' }],
+      ].sort());
 
-      // Nothing more to do on the next run.
+      // Nothing more to do on the next run. A quote whose number is now on both of its deals is linked, not held:
+      // it already has every deal the number matches. The quote with two further deals stays held.
       fake.advance(30);
       const writes = fake.writes.length;
       const again = await executeRun(h.ctx(), { mode: 'incremental' });
-      assert.equal(h.rule(again, 'header_to_deal_by_quote_number').created, 0);
-      assert.equal(h.rule(again, 'header_to_deal_by_quote_number').multipleTargets, 1);
+      const byNumberAgain = h.rule(again, 'header_to_deal_by_quote_number');
+      assert.equal(byNumberAgain.created, 0);
+      assert.equal(byNumberAgain.multipleTargets, 1);
+      assert.equal(byNumberAgain.alreadyAssociated, 2);
+      assert.deepEqual(byNumberAgain.unresolved.map((u) => [u.id, u.status, u.detail]), [
+        [held.quote, 'multiple_targets', `matches Deal ${[held.deal, dupA, dupB].sort((a, b) => a - b).join(', ')}; already has Deal ${held.deal}`],
+      ]);
+      assert.deepEqual(await h.review('header_to_deal_by_quote_number'), { [held.quote]: 'multiple_targets' });
+      assert.deepEqual(fake.associated(P.quote, held.quote, P.deal), [held.deal]);
       assert.equal(fake.writes.length, writes);
     }
     await h.cleanup();
@@ -392,7 +410,7 @@ test('portal shape: B3 follows the rollup amount on the quote after a late line 
   assert.match(md, /Closed deals are never changed \(dealAmount\.skipClosedDeals\)\. 1 deal amount change\(s\) were left alone for that reason; they are in the deal amounts CSV\./);
   const csv = fs.readFileSync(writeRunReport(h.outputDir, second).dealChanges, 'utf8').trim().split('\n');
   assert.ok(csv.includes(`${won.deal},${won.quote},2000,2600,skipped: deal is closed,`));
-  assert.equal(fake.writes.filter((w) => w.kind === 'update').length, 1);
+  assert.equal(amountWrites(fake).length, 1);
 
   // The skipped change is not carried over, and reopening the deal later does not bring it back.
   fake.advance(30);
@@ -468,7 +486,7 @@ test('portal shape: when reconcile links orphaned lines and the quote amount cha
     assert.equal(run.dealAmount.updated, 0);
   }
   assert.equal(fake.record(P.deal, mismatch.deal).properties.amount, '750');
-  assert.equal(fake.writes.filter((w) => w.kind === 'update').length, 1);
+  assert.equal(amountWrites(fake).length, 1);
 
   // Also when its quote changes amount without gaining a line: the new amount is recorded, the deal left alone.
   fake.advance(30);
@@ -551,7 +569,7 @@ test('portal shape: Item B3 only acts on one quote with one deal: a quote given 
   fake.advance(30);
   const later = await executeRun(h.ctx(), { mode: 'incremental' });
   assert.equal(later.dealAmount.headersWithAmountChange, 0);
-  assert.equal(fake.writes.filter((w) => w.kind === 'update').length, 1);
+  assert.equal(amountWrites(fake).length, 1);
   await h.cleanup();
 });
 

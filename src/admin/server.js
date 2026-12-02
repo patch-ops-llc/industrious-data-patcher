@@ -10,6 +10,8 @@ import {
   clearAdminPassword,
   dealAmountHoldCounts,
   dealAmountHoldsList,
+  dealQuoteNumberWriteCount,
+  dealQuoteNumberWrites,
   getAdminPassword,
   getAlertSettings,
   getAlertState,
@@ -18,15 +20,27 @@ import {
   openReviewCounts,
   releaseDealAmountHolds,
   reviewItemsList,
+  reviewItemsOfRule,
   reviewListsAsOf,
   saveAdminPassword,
   saveAlertSettings,
   saveScheduleSettings,
 } from '../db/store.js';
-import { recordUrl, REVIEW_STATUSES, reviewCatalog } from '../review.js';
+import { DEAL_QUOTE_NUMBER_LIST, recordUrl, REVIEW_STATUSES, reviewCatalog } from '../review.js';
 import { effectiveSchedule, intervalChoices, intervalLabel } from '../schedule.js';
 import { hashPassword, verifyPassword } from './password.js';
-import { dealAmountsPage, holdReasons, quoteContactCsvRows, reasonTitle, recordsPage, releaseConfirmPage, reviewPage } from './reviewViews.js';
+import {
+  dealAmountsPage,
+  dealQuoteNumberCsvRows,
+  dealQuoteNumbersPage,
+  dealQuoteNumberWrittenCsvRows,
+  holdReasons,
+  quoteContactCsvRows,
+  recordsCsvRows,
+  recordsPage,
+  releaseConfirmPage,
+  reviewPage,
+} from './reviewViews.js';
 import { dashboardPage, loginPage, messagePage } from './views.js';
 
 /**
@@ -36,8 +50,9 @@ import { dashboardPage, loginPage, messagePage } from './views.js';
  * interval, send a test alert, show the last run's status, change its own
  * password, pause the schedule or pick its interval from a fixed list, and
  * start a run now ("Sync now"). Under Review it lists the records a run held
- * for review or could not match and the deal amount changes the guard holds,
- * read from the staging database, and a held deal amount change can be
+ * for review or could not match, the deal amount changes the guard holds and
+ * the deals whose quote number was not written, read from the staging
+ * database, and a held deal amount change can be
  * released there: that is recorded in the staging database, and the service's
  * next run applies it.
  *
@@ -331,13 +346,46 @@ export function createAdminServer({ db, settings, alerter, logger, runs = null, 
     'content-disposition': `attachment; filename="${name}-${now().toISOString().slice(0, 10)}.csv"`,
   });
 
+  /** The deals held by the deal quote number step, counted by reason. */
+  function quoteNumberHoldCounts(counts) {
+    const byReason = {};
+    let total = 0;
+    for (const c of counts) {
+      if (c.ruleId !== DEAL_QUOTE_NUMBER_LIST) continue;
+      byReason[c.status] = c.count;
+      total += c.count;
+    }
+    return { total, byReason };
+  }
+
+  async function renderDealQuoteNumbers(res, session, url) {
+    const { total, byReason } = quoteNumberHoldCounts(await openReviewCounts(db));
+    const pageCount = Math.ceil(total / REVIEW_PAGE_SIZE);
+    const pageNumber = pageNumberOf(url.searchParams.get('page'), pageCount);
+    const [items, written] = await Promise.all([
+      reviewItemsOfRule(db, { ruleId: DEAL_QUOTE_NUMBER_LIST, limit: REVIEW_PAGE_SIZE, offset: (pageNumber - 1) * REVIEW_PAGE_SIZE }),
+      dealQuoteNumberWriteCount(db),
+    ]);
+    return send(res, 200, dealQuoteNumbersPage({ csrf: session.csrf, dryRun: settings.dryRun, catalog, items, total, written, byReason, pageNumber, pageCount, pageSize: REVIEW_PAGE_SIZE }));
+  }
+
+  async function downloadDealQuoteNumbers(res) {
+    return sendCsv(res, 'held-deal-quote-numbers', dealQuoteNumberCsvRows(catalog, await reviewItemsOfRule(db, { ruleId: DEAL_QUOTE_NUMBER_LIST })));
+  }
+
+  async function downloadDealQuoteNumbersWritten(res) {
+    return sendCsv(res, 'deal-quote-numbers-written', dealQuoteNumberWrittenCsvRows(catalog, await dealQuoteNumberWrites(db)));
+  }
+
   async function renderReview(res, session) {
-    const [counts, holds, asOf] = await Promise.all([
+    const [counts, holds, asOf, written] = await Promise.all([
       openReviewCounts(db),
       catalog.dealAmount ? dealAmountHoldCounts(db) : { open: 0, released: 0 },
       reviewListsAsOf(db),
+      catalog.dealQuoteNumber ? dealQuoteNumberWriteCount(db) : 0,
     ]);
-    return send(res, 200, reviewPage({ csrf: session.csrf, dryRun: settings.dryRun, catalog, counts, holds, asOf }));
+    const quoteNumbers = { held: quoteNumberHoldCounts(counts).total, written };
+    return send(res, 200, reviewPage({ csrf: session.csrf, dryRun: settings.dryRun, catalog, counts, holds, asOf, quoteNumbers }));
   }
 
   /** The rule and reason a list address names, or null when it names none this service has. */
@@ -367,11 +415,7 @@ export function createAdminServer({ db, settings, alerter, logger, runs = null, 
     if (rule.quoteContact && (status === 'multiple_targets' || status === 'no_target')) {
       return sendCsv(res, name, quoteContactCsvRows(catalog, rule, status, items));
     }
-    const rows = [[`${rule.from.label} record ID`, 'HubSpot link', 'Reason', 'ID on the record', 'Detail', 'On the list since']];
-    for (const item of items) {
-      rows.push([item.id, recordUrl(catalog.portalId, rule.from.objectType, item.id) ?? '', reasonTitle(status), item.key, item.detail, item.firstSeenAt]);
-    }
-    return sendCsv(res, name, rows);
+    return sendCsv(res, name, recordsCsvRows(catalog, rule, status, items));
   }
 
   const holdQuery = (extra) => ({ headerKey: catalog.dealAmount.header.key, quoteNumberProperty: catalog.dealAmount.quoteNumberProperty, ...extra });
@@ -468,6 +512,11 @@ export function createAdminServer({ db, settings, alerter, logger, runs = null, 
       if (path === '/review/deal-amounts') return renderDealAmounts(res, session, { url, ...releaseNotice(url) });
       if (path === '/review/deal-amounts.csv') return downloadDealAmounts(res);
       if (path === '/review/deal-amounts/release') return renderReleaseConfirm(res, session, url);
+    }
+    if (catalog.dealQuoteNumber) {
+      if (path === '/review/deal-quote-numbers') return renderDealQuoteNumbers(res, session, url);
+      if (path === '/review/deal-quote-numbers.csv') return downloadDealQuoteNumbers(res);
+      if (path === '/review/deal-quote-numbers/written.csv') return downloadDealQuoteNumbersWritten(res);
     }
     return notFound(res);
   }

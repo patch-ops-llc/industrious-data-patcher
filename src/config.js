@@ -16,6 +16,10 @@ export const QUOTE_CONTACT_MATCHER = 'quote_contact';
 export const TIE_POLICIES = ['hold', 'prefer_ship_to', 'prefer_customer_level'];
 export const DEFAULT_CUTOVER_DATE = '2025-01-01';
 export const DEFAULT_TIE_POLICY = 'hold';
+// Epicor Task to Epicor Quote: tasks whose Key1 is a number below this are not evaluated (rule option skipBelow).
+export const DEFAULT_SKIP_BELOW_CUTOFF = 6000;
+// The name the deals held by the deal quote number step are kept under in review_items.
+export const RESERVED_RULE_ID = 'deal_quote_number';
 const DISPLAY_ROLES = ['name', 'firstName', 'lastName', 'email'];
 
 /** True for a real calendar day written YYYY-MM-DD. */
@@ -96,6 +100,8 @@ export function loadSettings(env = process.env, overrides = {}) {
       cutoverDate: (env.CONTACT_QUOTE_CUTOVER_DATE || '').trim() || null,
       tiePolicy: (env.CONTACT_QUOTE_TIE_POLICY || '').trim().toLowerCase() || null,
     },
+    // When set, takes the place of skipBelow.cutoff on the rule that has one (Epicor Task to Epicor Quote, Key1).
+    taskKey1Cutoff: parseNumber('TASK_KEY1_CUTOFF', (env.TASK_KEY1_CUTOFF || '').trim(), null),
     alerts: {
       slackWebhookUrl: env.ALERT_SLACK_WEBHOOK_URL || '',
       emailTo: recipients.addresses,
@@ -160,6 +166,9 @@ export function normalizeMapping(input) {
     rule.ifAssociatedElsewhere ??= 'add';
     rule.ifNoMatch ??= 'report';
     rule.label ??= rule.id;
+    if (rule.skipBelow && typeof rule.skipBelow === 'object' && !Array.isArray(rule.skipBelow)) {
+      rule.skipBelow = { cutoff: DEFAULT_SKIP_BELOW_CUTOFF, ...rule.skipBelow };
+    }
     if (rule.matcher === QUOTE_CONTACT_MATCHER) {
       rule.quoteContact = {
         customer: { from: 'customerNumber', to: 'customerNumber' },
@@ -202,6 +211,14 @@ export function normalizeMapping(input) {
       lineAmount: 'amount',
       ...(mapping.dealAmount?.projection || {}),
     },
+  };
+  mapping.dealQuoteNumber = {
+    // Off unless the mapping switches it on: it writes a property on deals.
+    enabled: false,
+    header: 'quoteHeader',
+    deal: 'deal',
+    numbersOnly: true,
+    ...(mapping.dealQuoteNumber || {}),
   };
   const cleanup = mapping.contactCleanup || {};
   mapping.contactCleanup = {
@@ -327,7 +344,50 @@ function checkRule(mapping, rule, problems) {
   if (!['report', 'ignore_if_associated'].includes(rule.ifNoMatch)) {
     problems.push(`${where}.ifNoMatch must be "report" or "ignore_if_associated"`);
   }
+  if (rule.skipBelow !== undefined && rule.skipBelow !== null) {
+    const skip = rule.skipBelow;
+    if (typeof skip !== 'object' || Array.isArray(skip) || !skip.property) {
+      problems.push(`${where}.skipBelow must be { property, cutoff }, where property is named under objects.${rule.from}.properties`);
+    } else {
+      checkProperty(mapping, rule.from, skip.property, `${where}.skipBelow`, problems);
+      if (typeof skip.cutoff !== 'number' || !Number.isFinite(skip.cutoff) || skip.cutoff < 0) problems.push(`${where}.skipBelow.cutoff must be a number, 0 or more`);
+    }
+    if (rule.matcher !== undefined) problems.push(`${where}.skipBelow cannot be used together with a matcher`);
+  }
+  if (rule.listQuoteNumber !== undefined && typeof rule.listQuoteNumber !== 'boolean') {
+    problems.push(`${where}.listQuoteNumber must be true or false`);
+  } else if (rule.listQuoteNumber) {
+    checkProperty(mapping, rule.from, 'quoteNumber', `${where}.listQuoteNumber`, problems);
+  }
   if (rule.matcher === QUOTE_CONTACT_MATCHER) checkQuoteContact(mapping, rule, problems);
+}
+
+/**
+ * The records a rule leaves out without evaluating them (rule option
+ * skipBelow): { property, cutoff }, where property is the HubSpot property
+ * name on the rule's source records. A record is skipped when that property
+ * holds a plain number below the cutoff. The cutoff is the environment
+ * variable TASK_KEY1_CUTOFF when it is set, otherwise the rule in the mapping
+ * file. Null for a rule without the option.
+ */
+export function skipBelowPolicy(mapping, rule, settings) {
+  const cfg = rule?.skipBelow;
+  if (!cfg || typeof cfg !== 'object') return null;
+  const property = mapping.objects[rule.from]?.properties?.[cfg.property];
+  if (!property || isPlaceholder(property)) return null;
+  const fromEnv = settings?.taskKey1Cutoff;
+  return { property, cutoff: fromEnv === null || fromEnv === undefined ? cfg.cutoff : fromEnv };
+}
+
+/**
+ * The HubSpot property that holds the quote number on a rule's source
+ * records, when the rule lists it with every record it could not link (rule
+ * option listQuoteNumber). Null otherwise.
+ */
+export function listedQuoteNumberProperty(mapping, rule) {
+  if (!rule?.listQuoteNumber || rule.matcher) return null;
+  const name = mapping.objects[rule.from]?.properties?.quoteNumber;
+  return name && !isPlaceholder(name) ? name : null;
 }
 
 /**
@@ -354,6 +414,7 @@ export function mappingProblems(mapping, { forCleanup = false } = {}) {
   for (const rule of mapping.rules) {
     if (!rule.id) problems.push('every rule needs an id');
     if (ids.has(rule.id)) problems.push(`rule id "${rule.id}" is used more than once`);
+    if (rule.id === RESERVED_RULE_ID) problems.push(`rule id "${RESERVED_RULE_ID}" is kept for the deal quote number list; give the rule another id`);
     ids.add(rule.id);
   }
   if (mapping.portalId !== null && !/^\d{1,15}$/.test(mapping.portalId)) problems.push('portalId must be the HubSpot portal (account) ID: digits only');
@@ -411,6 +472,16 @@ export function mappingProblems(mapping, { forCleanup = false } = {}) {
     if (projection.enabled === true && dep?.enabled) {
       checkProperty(mapping, dep.from, projection.lineAmount, 'dealAmount.projection', problems);
     }
+  }
+
+  const quoteNumber = mapping.dealQuoteNumber;
+  if (typeof quoteNumber.enabled !== 'boolean') problems.push('dealQuoteNumber.enabled must be true or false');
+  if (quoteNumber.enabled === true) {
+    checkObject(mapping, quoteNumber.header, 'dealQuoteNumber', problems);
+    checkObject(mapping, quoteNumber.deal, 'dealQuoteNumber', problems);
+    checkProperty(mapping, quoteNumber.header, 'quoteNumber', 'dealQuoteNumber', problems);
+    checkProperty(mapping, quoteNumber.deal, 'quoteNumber', 'dealQuoteNumber', problems);
+    if (typeof quoteNumber.numbersOnly !== 'boolean') problems.push('dealQuoteNumber.numbersOnly must be true or false');
   }
 
   if (forCleanup) {

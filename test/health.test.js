@@ -120,13 +120,20 @@ test('link health: every run counts, per kind of record, how many are linked to 
     assert.equal(expected[pair].noMatch, rule.noTarget, id);
   }
 
-  // ---- the next scheduled run answers from the staging copy, with the same result ----
+  // The live run also wrote the quote number onto the two deals that had none and have exactly one quote (E and F).
+  assert.equal(live.dealQuoteNumber.written, 2);
+  assert.deepEqual([fake.record(P.deal, dealE).properties.quote_num, fake.record(P.deal, dealF).properties.quote_num], ['9005', '9006']);
+
+  // ---- the next scheduled run answers from the staging copy ----
+  // The same result, but for quote E: its deal now carries its quote number, so the quote number rule finds it linked.
   fake.advance(30);
   const writes = fake.writes.length;
   const next = await executeRun(h.ctx(), { mode: 'incremental' });
   assert.equal(fake.writes.length, writes);
+  expected['quoteHeader>deal'] = { records: 9, withKey: 8, linked: 4, pending: 0, failed: 0, held: 1, noMatch: 3, noKey: 1 };
   assert.deepEqual(byPair(next.health), expected);
-  assert.ok(h.logs.some((l) => l.msg === 'link health' && l.runId === next.runId && l.from === 'quoteHeader' && l.to === 'deal' && l.linked === 3 && l.withKey === 8));
+  assertAddsUp(next.health);
+  assert.ok(h.logs.some((l) => l.msg === 'link health' && l.runId === next.runId && l.from === 'quoteHeader' && l.to === 'deal' && l.linked === 4 && l.withKey === 8));
 
   // ---- stored with the run, for the admin page ----
   let stored = await lastLinkHealth(h.db);

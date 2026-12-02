@@ -28,7 +28,7 @@ The service works only in HubSpot. It does not connect to Epicor or Jitterbit. I
 | Draining time | 120 seconds |
 | Overlap time | 0 seconds |
 | Replicas | 1 |
-| Variables | `DATABASE_URL=${{Postgres.DATABASE_URL}}`, `HUBSPOT_PRIVATE_APP_TOKEN`, `ADMIN_PASSWORD`, `DRY_RUN`, and the alert settings. Optional: `CONTACT_QUOTE_CUTOVER_DATE` and `CONTACT_QUOTE_TIE_POLICY` (see "Epicor Quote to Epicor Contact"). See `.env.example` |
+| Variables | `DATABASE_URL=${{Postgres.DATABASE_URL}}`, `HUBSPOT_PRIVATE_APP_TOKEN`, `ADMIN_PASSWORD`, `DRY_RUN`, and the alert settings. Optional: `CONTACT_QUOTE_CUTOVER_DATE` and `CONTACT_QUOTE_TIE_POLICY` (see "Epicor Quote to Epicor Contact"), `TASK_KEY1_CUTOFF` (see "The client review changes of 2026-12-02"). See `.env.example` |
 | Public domain | Needed for the admin page |
 
 The start command, pre-deploy command, health check, restart policy, draining time and overlap time are settings on the middleware service in Railway, not files in the repository. Railway has deprecated `railway.json` (Config as Code) and ignores it on new services, so the repository has none. If the service is ever recreated, enter these values by hand in the service's settings before the first deploy; without them a deploy runs with no pre-deploy step and no health check.
@@ -39,8 +39,8 @@ On a deploy the old copy is told to stop and is given two minutes to finish its 
 
 ## Where to look
 
-- **Admin page** (the service's public address): link health (how many records of each type are linked to the record their ID matches, with the share as a percentage), status and counts of the last run, "Sync now", the schedule, alert settings, test alert, and changing the page's password. Under **Review**: the records that are held for review, unmatched or without an ID, per kind of record, each with a link that opens it in HubSpot and a CSV download, and the deal amount changes the guard holds, which can be released there. The lists are as the last live run left them.
-- **Service log:** JSON lines in Railway under the service. Each run logs `run started`, one `rule processed` line per association with its counts, a `quote contacts processed` line for Epicor Quote to Epicor Contact (`evaluated`, `skippedBlankOrZero`, `alreadyLinked`, `linked` or `wouldLink`, `heldForReview`, `unmatched`, `cutoverDate`, `tiePolicy`), one `link health` line per kind of record (`records`, `withKey`, `linked`, `pending`, `failed`, `held`, `noMatch`, `noKey`), `deal amounts processed`, and `run finished` with the status.
+- **Admin page** (the service's public address): link health (how many records of each type are linked to the record their ID matches, with the share as a percentage), status and counts of the last run, "Sync now", the schedule, alert settings, test alert, and changing the page's password. Under **Review**: the records that are held for review, unmatched or without an ID, per kind of record, each with a link that opens it in HubSpot and a CSV download, the deal amount changes the guard holds, which can be released there, and the deals whose quote number the service did not write ("Deal quote numbers"), with a download of every quote number it has written. The lists are as the last live run left them.
+- **Service log:** JSON lines in Railway under the service. Each run logs `run started`, one `rule processed` line per association with its counts, a `quote contacts processed` line for Epicor Quote to Epicor Contact (`evaluated`, `skippedBlankOrZero`, `alreadyLinked`, `linked` or `wouldLink`, `heldForReview`, `unmatched`, `cutoverDate`, `tiePolicy`), one `link health` line per kind of record (`records`, `withKey`, `linked`, `pending`, `failed`, `held`, `noMatch`, `noKey`, and for Epicor Task to Epicor Quote `skipped` and `skip`), `deal amounts processed`, `deal quote numbers processed` (`dealsWithQuote`, `inSync`, `written` or `planned`, `heldCount`, `heldByReason`, `failed`), and `run finished` with the status. The `rule processed` line of `tasks_to_header` carries `skipped` and `skip` (the property and the cutoff).
 - **Last report:** `node src/cli.js report` in a shell on the service (`railway ssh`), or `report <run id>` for an earlier run.
 - **Staging database** (Railway's data view, or any Postgres client):
 
@@ -99,6 +99,35 @@ SELECT deal_id, header_id AS quote_id, amount_before, amount_after, resolution, 
        released_at  -- set: it was released on the admin page and applied for released_amount
 FROM deal_amount_holds WHERE resolved_at IS NOT NULL ORDER BY resolved_at DESC;
 
+-- Epicor Tasks skipped because key1 is a number below the cutoff, per run (the last 10 runs)
+SELECT r.started_at, r.dry_run, rule->>'sources' AS tasks_checked, rule->>'skipped' AS skipped, rule->'skip'->>'cutoff' AS cutoff,
+       rule->>'noTarget' AS no_match, rule->>'missingKey' AS no_id
+FROM (SELECT started_at, dry_run, summary FROM runs WHERE finished_at IS NOT NULL AND jsonb_typeof(summary->'rules') = 'array' ORDER BY started_at DESC LIMIT 10) r,
+     jsonb_array_elements(r.summary->'rules') rule
+WHERE rule->>'id' = 'tasks_to_header' ORDER BY r.started_at DESC;
+
+-- which tasks those are, from the staging copy (change 6000 if the cutoff was changed)
+SELECT hubspot_id, properties->>'key1' AS key1, properties->>'quote_id' AS quote_id FROM staging_records
+WHERE object_key = 'quoteTask' AND missing_since IS NULL
+  AND btrim(properties->>'key1') ~ '^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)$' AND btrim(properties->>'key1')::numeric < 6000;
+
+-- quotes the deal ID rule could not match, with their quote number
+SELECT hubspot_id AS quote_id, context->'quote'->>'quoteNumber' AS quote_number, match_key, detail, first_seen_at FROM review_items
+WHERE rule_id = 'header_to_deal' AND status = 'no_target' AND resolved_at IS NULL ORDER BY first_seen_at;
+
+-- deals whose quote number the service did not write, and why
+SELECT hubspot_id AS deal_id, status AS reason, match_key AS quote_num_on_the_deal, detail, context->'quotes' AS quotes, first_seen_at
+FROM review_items WHERE rule_id = 'deal_quote_number' AND resolved_at IS NULL ORDER BY status, first_seen_at;
+
+-- the counts of the deal quote number step in the last finished run
+SELECT started_at, dry_run, summary->'dealQuoteNumber'->>'dealsWithQuote' AS deals_with_a_quote, summary->'dealQuoteNumber'->>'inSync' AS already_there,
+       summary->'dealQuoteNumber'->>'written' AS written, summary->'dealQuoteNumber'->>'planned' AS would_be_written,
+       summary->'dealQuoteNumber'->>'heldCount' AS held, summary->'dealQuoteNumber'->'heldByReason' AS held_by_reason, summary->'dealQuoteNumber'->>'failed' AS failed
+FROM runs WHERE finished_at IS NOT NULL AND summary ? 'dealQuoteNumber' ORDER BY started_at DESC LIMIT 1;
+
+-- every quote number the service wrote onto a deal (the list to undo from)
+SELECT written_at, run_id, deal_id, header_id AS quote_id, property, quote_number FROM deal_quote_number_writes ORDER BY written_at DESC, deal_id;
+
 -- every association the service created in the last day
 SELECT rule_id, from_id, to_id, created_at FROM association_actions
 WHERE result = 'created' AND created_at > now() - interval '1 day';
@@ -123,6 +152,16 @@ Why a record was not associated (`review_items.status`, and the unresolved CSV o
 | `associated_elsewhere` | Already associated to a different record than its ID points to. Only appears for a rule set to `ifAssociatedElsewhere: "skip"`; no shipped rule is, they add the matching record next to the existing one | Held for review; nothing is changed |
 | `failed` | HubSpot rejected the write | Tried again next run |
 
+An Epicor Task whose `key1` is a number below 6000 has no reason here: it is skipped, not evaluated, and is never on the list.
+
+Why a deal's quote number was not written (`review_items` with `rule_id = 'deal_quote_number'`, and the `-deal-quote-numbers.csv` of a report):
+
+| Reason | Meaning | What happens |
+| --- | --- | --- |
+| `multiple_quotes` | The deal has more than one Epicor Quote and `quote_num` is blank | Held; nothing written. Comes off when a number is typed on the deal or the deal is left with one quote |
+| `different_value` | `quote_num` on the deal holds a number that is not the number of any of its Epicor Quotes | Held; the value is never overwritten. Comes off when the value is corrected or cleared in HubSpot |
+| `not_a_number` | The quote's quote number is not a number, and `quote_num` only takes numbers | Held; nothing written |
+
 ## Alerting
 
 Alert settings live on the admin page: on or off, email recipients, repeat interval, and a test button. Email goes through Resend and needs `RESEND_API_KEY` and `ALERT_EMAIL_FROM` (an address on a domain verified in Resend) as service variables. Slack needs `ALERT_SLACK_WEBHOOK_URL`. The page shows which channels are ready.
@@ -144,6 +183,12 @@ After changing a Resend or Slack variable, use "Send test alert" to confirm deli
 **A run failed because the database could not be reached.** The alert still goes out, using `ALERT_EMAIL_TO` from the service variables if the saved recipients cannot be read. Check the Postgres service in Railway. Nothing in HubSpot is affected.
 
 **The review list keeps growing.** Records are arriving whose parent never arrives (for example lines for quotes that are not in HubSpot), or quote numbers are being typed on more than one deal. Use the queries above, or the unresolved CSV from a `reconcile` dry run.
+
+**The task counts dropped.** Expected from 2026-12-02. Epicor Tasks whose `key1` is a number below 6000 are no longer evaluated, so they are gone from "No match found", "Blank Epicor ID" and the Review lists of Epicor Task to Epicor Quote, and from the percentage in Link health. The number left out is shown everywhere the counts are: "skipped" in the run report and under Last run, and the chip "skipped: `key1` below 6000" in Link health. The portal read of 2026-12-02 found 1,828 such tasks. If the skipped count is far from that, look at the tasks with the query above. A task with a blank `key1`, or one that is not a number, is still evaluated and still listed when it has a problem. See "The client review changes of 2026-12-02".
+
+**A deal did not get its quote number.** Open Review, "Deal quote numbers". If the deal is listed, the reason is there: it has more than one Epicor Quote, it already carries a different number, or the quote number is not a number. If it is not listed: the deal has no Epicor Quote associated; or the quote's own `quote_number` is blank or `0`; or the association was made in HubSpot (by hand or by a workflow) since the last full refresh, in which case the deal is picked up by the first run after the next refresh (every `FULL_REFRESH_HOURS`, 24) or by a `reconcile`; or the service is in dry run; or `dealQuoteNumber.enabled` is `false`.
+
+**A deal has the wrong quote number.** The service only writes into a blank `quote_num` and never changes a value, so either the number was typed by hand or it was written when the deal had a different quote. `deal_quote_number_writes` (query above, or the "written" download on the Review page) says whether the service wrote it, when, and from which quote. Correct the number on the deal in HubSpot. If the deal should have no number, clear it and remove the quote association that should not be there; while the deal has exactly one Epicor Quote and a blank `quote_num`, the next run writes that quote's number again.
 
 **A deal amount did not follow its quote.** Check these in order; the run report's "Deal amounts (Item B3)" section has the count for each.
 
@@ -177,9 +222,9 @@ A held change that comes off the list is named in that run's report as applied o
 
 **Running a full pass by hand.** "Sync now" on the admin page is the ordinary incremental run; a full pass is a command. Open a shell on the service (`railway ssh`) so the same variables and database are used, then `node src/cli.js reconcile` for a dry run or add `--apply`. A live manual run and the scheduled run cannot overlap; whichever starts second is skipped. Report files written in the container are lost on the next deploy; `node src/cli.js report` prints the stored report at any time.
 
-**The staging database was lost or replaced.** Nothing in HubSpot is lost. Deploy (the pre-deploy step creates the tables) and the next run copies everything from HubSpot again. What does not come back: the run history, the review list (rebuilt by the next live run), alert settings (start again from `ALERT_EMAIL_TO`), the recorded quote amounts (every quote counts as seen for the first time, so an amount change made while the database was gone is not pushed to the deal), the record of which lines have arrived (no line counts as newly arrived until the first live run on the new database has finished), the list of held deal amount changes (the deals stay as they are; a held change is not listed again until that quote next changes amount, so export the query above before replacing the database), and the contact cleanup backup. Keep the cleanup's backup file somewhere safe for that reason, and turn on backups for the Postgres service in Railway.
+**The staging database was lost or replaced.** Nothing in HubSpot is lost. Deploy (the pre-deploy step creates the tables) and the next run copies everything from HubSpot again. What does not come back: the run history, the review list (rebuilt by the next live run), alert settings (start again from `ALERT_EMAIL_TO`), the recorded quote amounts (every quote counts as seen for the first time, so an amount change made while the database was gone is not pushed to the deal), the record of which lines have arrived (no line counts as newly arrived until the first live run on the new database has finished), the list of held deal amount changes (the deals stay as they are; a held change is not listed again until that quote next changes amount, so export the query above before replacing the database), the record of quote numbers written onto deals (`deal_quote_number_writes`; the numbers stay on the deals, the list of which ones the service wrote is gone, so export it too), and the contact cleanup backup. The list of deals whose quote number is held is rebuilt by the next live run. Keep the cleanup's backup file somewhere safe for that reason, and turn on backups for the Postgres service in Railway.
 
-**Undoing something.** Every association created is in `association_actions` and in the run's `-associations.csv` (for contacts: `rule_id = 'quote_to_epicor_contact'`); every deal amount change is in the run's `-deal-amounts.csv` with the amount before and after (rows marked `held:` or `skipped:` were not applied). The service has no command that removes the associations it created; they are removed in HubSpot. The contact cleanup, if it is ever switched on and run, has `cleanup-contacts --restore <run id> --apply`.
+**Undoing something.** Every association created is in `association_actions` and in the run's `-associations.csv` (for contacts: `rule_id = 'quote_to_epicor_contact'`); every deal amount change is in the run's `-deal-amounts.csv` with the amount before and after (rows marked `held:` or `skipped:` were not applied); every quote number written onto a deal is in `deal_quote_number_writes`, in the "written" download under Review, "Deal quote numbers", and in the run's `-deal-quote-numbers.csv` (rows marked `written`). The property was blank before every one of those writes, so undoing one means clearing `quote_num` on that deal in HubSpot; set `dealQuoteNumber.enabled: false` and deploy first, or the next run fills it in again. The service has no command that removes the associations it created; they are removed in HubSpot. The contact cleanup, if it is ever switched on and run, has `cleanup-contacts --restore <run id> --apply`.
 
 ## Epicor Quote to Epicor Contact (Item B2, add-only)
 
@@ -223,6 +268,48 @@ A value that cannot be read stops the service at start with a message naming the
 **Deploying this change (migration 007).** The pre-deploy step applies `007_quote_contact_matching.sql`, which adds three columns and changes no existing row. The first run after the deploy reads every object from HubSpot in full once, because the quotes in staging do not carry the three new properties yet and the Epicor Contacts were never copied; it takes about as long as the 24-hourly refresh. If the service is live (`DRY_RUN=false`), that first run links contacts. To look before it writes: set `DRY_RUN=true` on the service before approving the deploy, let it make a run, read Last run and the report (`node src/cli.js report`), run `node src/cli.js preflight` to confirm the property names and type 148 against the portal, then set `DRY_RUN=false` again. `preflight` also prints which properties name an Epicor Contact on the Review page: "display properties of contact - using name, firstname, lastname, email", as read from the portal on 2026-11-24 (`name` is the object's primary display property). If it ever lists fewer, a property was renamed or removed in HubSpot; put the new name first in the matching list under `objects.contact.display` in the mapping.
 
 **Switching the rule off.** Set `"enabled": false` on the rule `quote_to_epicor_contact` in `config/mapping.json` and deploy. Links already made stay.
+
+## The client review changes of 2026-12-02
+
+Three changes, described in full in the README section "Changes from the client review of 2026-12-02". This is what an operator needs.
+
+**1. Epicor Tasks with a Key1 below 6000 are not evaluated.** Rule `tasks_to_header`, option `skipBelow`; the property is `key1` on Epicor Task.
+
+| The task's `key1` | Result |
+| --- | --- |
+| A plain number below 6000 (`5999`, `0`, `5999.9`) | Skipped. Not matched, not counted as no match, no ID or held, not on the Review list, its associations left as they are |
+| `6000` or more | Evaluated as before |
+| Blank | Evaluated as before |
+| Not a plain number (`WL-10-8809127`, `5,999`) | Evaluated as before |
+
+- The cutoff is 6000 in `config/mapping.json` (`rules.tasks_to_header.skipBelow.cutoff`). To change it without a code change, set the service variable `TASK_KEY1_CUTOFF` (a number, 0 or more) and redeploy; `0` skips nothing. A value that cannot be read stops the service at start with a message naming the variable.
+- The skipped count is in the run report, the run summary line in the log and in alerts, Last run and Link health on the admin page, and the query above.
+- Nothing is removed. A skipped task that already has a quote keeps it.
+
+**2. The quote number on the deal ID rule's lists.** Review, block "Epicor Quote to Deal", row "Header to deal": each list shows the Epicor quote number under the quote, and its CSV download has "Quote number" as a new last column after the six it always had. The unresolved CSV of a run report carries it in its `quote_number` column. No other list or download changed. Rows that were already on the list get their quote number on the first live run after the deploy.
+
+**3. The quote number is written onto the deal.** Quote `quote_number` into deal `quote_num` (the number property labelled "Quote Num"; the text property `quote_number` on deals is not touched).
+
+| The deal | Result |
+| --- | --- |
+| Exactly one Epicor Quote, `quote_num` blank | Written, whether the association is new or was there already |
+| `quote_num` already holds the number of one of its quotes | Nothing to do |
+| `quote_num` holds a different number (including `0`) | Held for review, `different_value`. Never overwritten |
+| More than one Epicor Quote, `quote_num` blank | Held for review, `multiple_quotes`. The service does not choose |
+| The quote's own number is blank or `0` | Left alone, counted in the report, not held |
+| The quote's number is not a number | Held for review, `not_a_number` |
+| No Epicor Quote on the deal | Not looked at |
+
+- It runs in every run, after the associations and the deal amounts, in the service's mode: a dry run reports what would be written and sends nothing.
+- Before writing, the service reads the deal, its quote associations and the quotes from HubSpot again.
+- Held deals: Review, "Deal quote numbers", with the reason, links to the deal and its quotes, and a CSV. To settle one, type the right number into `quote_num` on the deal in HubSpot, or remove the quote association that should not be there; it leaves the list on the next live run.
+- Where to see it: Last run on the admin page ("Deal quote numbers (`quote_num`): N written, N already there, N held for review, N failed"), the "Deal quote numbers" section and the `-deal-quote-numbers.csv` of every run report, the log line `deal quote numbers processed`, and the queries above.
+- A failed write makes the run `completed_with_errors`, sends an alert, and is tried again next run.
+- **Switching it off:** set `dealQuoteNumber.enabled` to `false` in `config/mapping.json` and deploy. Numbers already written stay.
+
+**Deploying this change (migration 008).** The pre-deploy step applies `008_deal_quote_numbers.sql`, which adds the table `deal_quote_number_writes` and changes no existing row. The first run after the deploy reads every Epicor Task from HubSpot in full once, because the tasks in staging do not carry `key1` yet. If the service is live (`DRY_RUN=false`), that first run also writes the quote number onto every deal that qualifies: the portal read of 2026-12-02 found about 4,487 associated deals with one quote and a blank `quote_num`, and 44 that carry a different number, which will be held. Each write is a modification of the deal in HubSpot, so a HubSpot workflow triggered by `quote_num` would fire for those deals. To look before it writes: set `DRY_RUN=true` on the service before approving the deploy, let it make a run, read Last run and the report (`node src/cli.js report`; the "Deal quote numbers" section gives the number that would be written and lists the deals that would be held), run `node src/cli.js preflight` to confirm `key1` and `quote_num` against the portal, then set `DRY_RUN=false` again.
+
+**What to expect in the numbers.** Epicor Task to Epicor Quote: about 1,828 tasks move out of the unmatched and no-ID counts into "skipped". Epicor Quote to Deal: quotes that have a deal which neither their deal ID nor a typed quote number led to count as linked from the run after their deal gets its number. The quotes on the "no match" list of the quote number rule have no deal at all, so nothing is written for them and that list does not shrink because of this change.
 
 ## The one-time contact cleanup (Item B2): switched off
 

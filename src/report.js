@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { dealQuoteNumberHoldText } from './review.js';
 import { runStamp } from './util.js';
 
 function csvCell(value) {
@@ -208,6 +209,53 @@ function quoteContactSection(rule, dry) {
   return lines;
 }
 
+/** What a rule's skipBelow option leaves out, in words: "key1 is a number below 6000". */
+export function skipReason(skip) {
+  return `${skip.property} is a number below ${skip.cutoff}`;
+}
+
+/** The skipped and evaluated counts of a rule with skipBelow, in the words used everywhere they are shown. */
+export function skipLine(rule) {
+  const skipped = rule.skipped || 0;
+  return `${skipped} skipped, not evaluated (${skipReason(rule.skip)}), ${rule.sources - skipped} evaluated`;
+}
+
+function dealQuoteNumberSection(q, dry) {
+  const lines = ['## Deal quote numbers', ''];
+  lines.push(`The quote number of an ${q.quoteLabel} (${q.quoteProperty}) is written onto the ${q.dealLabel} it is associated with (${q.dealProperty}), for associations this run made and for associations that were there already. It is written only when the ${q.dealLabel} is associated with exactly one ${q.quoteLabel} and ${q.dealProperty} is blank. A value that is already on a ${q.dealLabel} is never overwritten, and no association is changed.`);
+  lines.push('');
+  lines.push(table(
+    [`${q.dealLabel} records with an ${q.quoteLabel}`, 'Already carry the quote number', dry ? 'Would be written' : 'Written', 'Held for review', 'Failed'],
+    [[q.dealsWithQuote, q.inSync, dry ? q.planned : q.written, q.heldCount, q.failed]],
+  ));
+  lines.push('');
+  if (q.heldCount > 0) {
+    const by = q.heldByReason || {};
+    lines.push(`Held for review, nothing written: ${by.multiple_quotes || 0} with more than one ${q.quoteLabel} and no quote number, ${by.different_value || 0} that already carry a different number, ${by.not_a_number || 0} whose quote number is not a number. They are in the deal quote numbers CSV and, after a live run, on the Review page.`);
+    lines.push('');
+    lines.push(table(
+      [`${q.dealLabel} ID`, `${q.dealProperty} now`, `${q.quoteLabel} IDs`, 'Quote numbers', 'Why held'],
+      q.held.slice(0, MAX_REPORT_ROWS).map((h) => [h.dealId, shown(h.dealValue), h.quotes.map((x) => x.id).join(', '), h.quotes.map((x) => shown(x.quoteNumber)).join(', '), dealQuoteNumberHoldText(h, q)]),
+    ));
+    lines.push('');
+    if (q.heldCount > MAX_REPORT_ROWS) {
+      lines.push(`The first ${MAX_REPORT_ROWS} are shown; all of them are in the deal quote numbers CSV.`);
+      lines.push('');
+    }
+  }
+  if (q.notAttempted > 0) {
+    lines.push(`${q.notAttempted} more ${q.dealLabel} record(s) need their quote number and were left for a run without --limit.`);
+    lines.push('');
+  }
+  const skipped = Object.entries(q.skipped || {}).filter(([, n]) => n > 0);
+  if (skipped.length) {
+    lines.push('Left alone:');
+    for (const [reason, n] of skipped) lines.push(`- ${reason}: ${n}`);
+    lines.push('');
+  }
+  return lines;
+}
+
 /** Before and after counts for one rule. In dry run "after" is the projection. */
 export function ruleCounts(rule, dryRun) {
   const createdSources = dryRun ? rule.planned : rule.created + rule.createdUnverified;
@@ -244,6 +292,13 @@ export function compactSummary(summary) {
         releasesLapsed: (releasesLapsed || []).slice(0, 200),
         projection: projection ? (({ changes: rows, ...totals }) => totals)(projection) : null,
       }))(summary.dealAmount)
+      : null,
+    dealQuoteNumber: summary.dealQuoteNumber
+      ? (({ changes, held, failures, ...counts }) => ({
+        ...counts,
+        held: (held || []).slice(0, 200),
+        failures: (failures || []).slice(0, 20),
+      }))(summary.dealQuoteNumber)
       : null,
   };
 }
@@ -300,6 +355,11 @@ export function renderRunMarkdown(summary) {
     lines.push(`${rule.label}: ${rule.notAttempted} more record(s) need this association and were left for a run without --limit.`);
   }
   if (limited.length) lines.push('');
+  const skipRules = summary.rules.filter((r) => r.skip);
+  for (const rule of skipRules) {
+    lines.push(`${rule.label}: ${rule.skipped || 0} of the ${rule.sources} record(s) checked were skipped and not evaluated, because ${skipReason(rule.skip)}; ${rule.sources - (rule.skipped || 0)} were evaluated. Skipped records are not counted under "No match found", "More than one match" or "Blank Epicor ID", are not on the review list, and keep the associations they have. Records where ${rule.skip.property} is blank or not a number are evaluated as usual.`);
+  }
+  if (skipRules.length) lines.push('');
   const contactRules = summary.rules.filter((r) => r.quoteContact);
   for (const rule of contactRules) {
     lines.push(`${rule.label}: "Blank Epicor ID" counts the ${rule.quoteContact.skipped} quote(s) that name no contact (contact number blank or 0); they are skipped, not a problem. Details in the section for this association below.`);
@@ -379,6 +439,7 @@ export function renderRunMarkdown(summary) {
     lines.push(...heldSection(d, dry));
     if (d.projection) lines.push(...projectionSection(d));
   }
+  if (summary.dealQuoteNumber) lines.push(...dealQuoteNumberSection(summary.dealQuoteNumber, dry));
   return lines.join('\n');
 }
 
@@ -396,7 +457,8 @@ export function writeRunReport(dir, summary) {
   fs.writeFileSync(files.markdown, renderRunMarkdown(summary) + '\n');
   fs.writeFileSync(files.json, JSON.stringify(summary, null, 2));
 
-  // The last six columns are filled for Epicor Quote to Epicor Contact only.
+  // quote_number is filled for Epicor Quote to Epicor Contact and for rules that list the quote number (listQuoteNumber);
+  // reason and the four contact columns are filled for Epicor Quote to Epicor Contact only.
   const rows = ['rule,record_id,status,epicor_key,detail,reason,quote_number,customer_level_contact_ids,ship_to_contact_ids,other_ship_to_contact_ids,candidates_already_linked'];
   const ids = (context, pick) => (context?.candidates || []).filter(pick).map((c) => c.id).join('; ');
   for (const rule of summary.rules) {
@@ -436,6 +498,18 @@ export function writeRunReport(dir, summary) {
       fs.writeFileSync(files.projectedDealChanges, rows.join('\n') + '\n');
     }
   }
+  if (summary.dealQuoteNumber) {
+    const q = summary.dealQuoteNumber;
+    files.dealQuoteNumbers = `${base}-deal-quote-numbers.csv`;
+    const rows = ['deal_id,quote_id,quote_number,deal_value_before,result,detail'];
+    const result = summary.dryRun ? 'planned' : 'written';
+    for (const c of q.changes) rows.push([c.dealId, c.headerId, c.quoteNumber, '', result, ''].map(csvCell).join(','));
+    for (const h of q.held) {
+      rows.push([h.dealId, h.quotes.map((x) => x.id).join('; '), h.quotes.map((x) => x.quoteNumber).join('; '), h.dealValue, `held: ${h.reason}`, dealQuoteNumberHoldText(h, q)].map(csvCell).join(','));
+    }
+    for (const f of q.failures) rows.push([f.dealId, f.headerId, f.quoteNumber, '', 'failed', f.error].map(csvCell).join(','));
+    fs.writeFileSync(files.dealQuoteNumbers, rows.join('\n') + '\n');
+  }
   return files;
 }
 
@@ -452,12 +526,16 @@ export function summaryLines(summary) {
       lines.push(`${rule.label}: ${quoteContactLine(rule, summary.dryRun)}, failed ${c.failed}`);
       continue;
     }
-    lines.push(`${rule.label}: checked ${c.checked}, ${summary.dryRun ? 'would fill' : 'filled'} ${c.filled}, no match ${c.noTarget}, held for review ${held}, failed ${c.failed}`);
+    lines.push(`${rule.label}: checked ${c.checked}, ${rule.skip ? `${skipLine(rule)}, ` : ''}${summary.dryRun ? 'would fill' : 'filled'} ${c.filled}, no match ${c.noTarget}, held for review ${held}, failed ${c.failed}`);
   }
   if (summary.dealAmount) {
     const d = summary.dealAmount;
     lines.push(`Deal amounts: ${summary.dryRun ? d.planned : d.updated} ${summary.dryRun ? 'would be updated' : 'updated'}, held for review ${d.heldCount ?? d.held.length}, failed ${d.failed}${d.skipClosedDeals ? `, closed deals left alone ${d.skipped.deal_closed}` : ''}${d.requireNewLines ? `, quote amount changes without a new line ${d.headersChangedWithoutNewLines || 0}` : ''}`);
     if (d.projection) lines.push(`Projected once lines are linked: ${d.projection.wouldUpdate} deal amount(s) would be updated, ${d.projection.heldCount} held for review, ${d.projection.closedSkippedCount || 0} closed deal(s) left alone`);
+  }
+  if (summary.dealQuoteNumber) {
+    const q = summary.dealQuoteNumber;
+    lines.push(`Deal quote numbers (${q.dealProperty}): ${summary.dryRun ? q.planned : q.written} ${summary.dryRun ? 'would be written' : 'written'}, already there ${q.inSync}, held for review ${q.heldCount}, failed ${q.failed}`);
   }
   return lines;
 }

@@ -181,6 +181,67 @@ export async function replaceAssociations(db, { fromType, toType, fromIds, map, 
   }
 }
 
+/** Every association from records of one type to records of another, as last read from HubSpot: [{ fromId, toId }]. */
+export async function stagedAssociationPairs(db, { fromType, toType }) {
+  const { rows } = await db.query(
+    'SELECT from_id, to_id FROM staging_associations WHERE from_object_type = $1 AND to_object_type = $2',
+    [fromType, toType],
+  );
+  return rows.map((row) => ({ fromId: row.from_id, toId: row.to_id }));
+}
+
+/** One property of every record of an object that is in HubSpot, as a Map of record ID to value (null when empty). */
+export async function stagedPropertyValues(db, { objectKey, property }) {
+  const { rows } = await db.query(
+    `SELECT hubspot_id, properties->>$2 AS value FROM staging_records
+     WHERE object_key = $1 AND hubspot_id IS NOT NULL AND missing_since IS NULL`,
+    [objectKey, property],
+  );
+  return new Map(rows.map((row) => [row.hubspot_id, row.value]));
+}
+
+/** Brings the staging copy in line with a property the service has just written in HubSpot. values: [{ id, value }]. */
+export async function setStagedProperty(db, { objectKey, property, values }) {
+  for (const group of chunk(values, BULK)) {
+    await db.query(
+      `UPDATE staging_records AS r SET properties = jsonb_set(r.properties, ARRAY[$2::text], to_jsonb(x.value))
+       FROM jsonb_to_recordset($3::jsonb) AS x(id text, value text)
+       WHERE r.object_key = $1 AND r.hubspot_id = x.id`,
+      [objectKey, property, JSON.stringify(group.map((v) => ({ id: String(v.id), value: String(v.value) })))],
+    );
+  }
+}
+
+// ---- deal quote numbers ----------------------------------------------------
+
+/** Keeps every quote number a live run wrote onto a deal: which deal, from which quote, which value, by which run. */
+export async function insertDealQuoteNumberWrites(db, { runId, property, writes, now }) {
+  for (const group of chunk(writes, BULK)) {
+    const rows = group.map((w) => ({ deal_id: String(w.dealId), header_id: String(w.headerId), quote_number: String(w.quoteNumber) }));
+    await db.query(
+      `INSERT INTO deal_quote_number_writes (run_id, deal_id, header_id, property, quote_number, written_at)
+       SELECT $1, x.deal_id, x.header_id, $2, x.quote_number, $4::timestamptz
+       FROM jsonb_to_recordset($3::jsonb) AS x(deal_id text, header_id text, quote_number text)`,
+      [runId, property, JSON.stringify(rows), iso(now)],
+    );
+  }
+}
+
+export async function dealQuoteNumberWriteCount(db) {
+  const { rows } = await db.query('SELECT count(*)::int AS n FROM deal_quote_number_writes');
+  return rows[0].n;
+}
+
+/** The quote numbers the service wrote onto deals, newest first. */
+export async function dealQuoteNumberWrites(db, { limit = 100_000 } = {}) {
+  const { rows } = await db.query(
+    `SELECT run_id, deal_id, header_id, property, quote_number, written_at FROM deal_quote_number_writes
+     ORDER BY written_at DESC, length(deal_id), deal_id LIMIT $1`,
+    [limit],
+  );
+  return rows.map((row) => ({ runId: row.run_id, dealId: row.deal_id, headerId: row.header_id, property: row.property, quoteNumber: row.quote_number, writtenAt: iso(row.written_at) }));
+}
+
 // ---- runs ------------------------------------------------------------------
 
 export async function insertRun(db, summary) {
@@ -369,6 +430,17 @@ export async function reviewItemsList(db, { ruleId, status, limit = null, offset
      WHERE rule_id = $1 AND status = $2 AND resolved_at IS NULL
      ORDER BY first_seen_at DESC, length(hubspot_id), hubspot_id LIMIT $3 OFFSET $4`,
     [ruleId, status, limit ?? max, offset],
+  );
+  return rows.map(reviewItemRow);
+}
+
+/** Open review items of one list whatever the reason, newest first (the deals held by the deal quote number step). */
+export async function reviewItemsOfRule(db, { ruleId, limit = null, offset = 0, max = 100_000 }) {
+  const { rows } = await db.query(
+    `SELECT hubspot_id, status, match_key, detail, context, first_seen_at FROM review_items
+     WHERE rule_id = $1 AND resolved_at IS NULL
+     ORDER BY first_seen_at DESC, length(hubspot_id), hubspot_id LIMIT $2 OFFSET $3`,
+    [ruleId, limit ?? max, offset],
   );
   return rows.map(reviewItemRow);
 }

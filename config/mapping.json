@@ -1,7 +1,7 @@
 {
   "version": 3,
   "portalId": "44686929",
-  "about": "Object types, property names and association type IDs below were read from HubSpot portal 44686929 on 2026-11-12 (read-only review). The match keys for Item B1 are the ones the portal's existing association workflows use. Run `npm run preflight` to re-check them against the portal. The deal quote_num match and the staging database were added on Zach's decisions of 2026-11-12. The Epicor Quote to Epicor Contact rule was added on 2026-11-24; its property names, the Epicor Contact display properties and association type 148 were re-read from the portal that day (read-only, `npm run preflight` passes). Keys named 'notes' are documentation only.",
+  "about": "Object types, property names and association type IDs below were read from HubSpot portal 44686929 on 2026-11-12 (read-only review). The match keys for Item B1 are the ones the portal's existing association workflows use. Run `npm run preflight` to re-check them against the portal. The deal quote_num match and the staging database were added on Zach's decisions of 2026-11-12. The Epicor Quote to Epicor Contact rule was added on 2026-11-24; its property names, the Epicor Contact display properties and association type 148 were re-read from the portal that day (read-only, `npm run preflight` passes). On 2026-12-02 three changes from the client review were added: Epicor Tasks whose key1 is a number below 6000 are skipped (rules.tasks_to_header.skipBelow), the quote number is listed with the quotes the hubspot_deal_id rule could not link (rules.header_to_deal.listQuoteNumber), and the quote number is written onto the deal a quote is associated with (dealQuoteNumber). The property names key1 (Epicor Task, label 'Key1') and quote_num (Deal, label 'Quote Num', a number) were confirmed against a full read of the portal that day. Keys named 'notes' are documentation only.",
   "keyNormalization": {
     "caseInsensitive": true,
     "treatAsBlank": ["0", "null"]
@@ -40,8 +40,10 @@
       "createdProperty": "hs_createdate",
       "modifiedProperty": "hs_lastmodifieddate",
       "properties": {
-        "quoteNumber": "quote_id"
-      }
+        "quoteNumber": "quote_id",
+        "taskKey": "key1"
+      },
+      "notes": "quote_id is the quote number the task belongs to ('0' when it has none). key1 (label 'Key1') is the Epicor Key1 of the task; it is only used by rules.tasks_to_header.skipBelow and takes no part in matching."
     },
     "icCode": {
       "label": "Customer IC Code",
@@ -92,7 +94,8 @@
         "quoteNumber": "quote_num",
         "amount": "amount",
         "isClosed": "hs_is_closed"
-      }
+      },
+      "notes": "quote_num (label 'Quote Num') is a number property: the quote number typed on the deal by hand, and the property dealQuoteNumber writes when it is blank. The deal also has a text property quote_number (label 'Quote Number'); it is blank on every deal and is neither read nor written."
     },
     "standardContact": {
       "label": "Contact",
@@ -128,7 +131,8 @@
       "association": { "category": "USER_DEFINED", "typeId": 123 },
       "onMultipleTargets": "skip",
       "ifAssociatedElsewhere": "add",
-      "notes": "Same key as the workflow 'Associate Epicor Task to Epicor Quote' (task quote_id = quote quote_number). Tasks carry quote_id '0' when they have no quote; that value is treated as blank."
+      "skipBelow": { "property": "taskKey", "cutoff": 6000 },
+      "notes": "Same key as the workflow 'Associate Epicor Task to Epicor Quote' (task quote_id = quote quote_number). Tasks carry quote_id '0' when they have no quote; that value is treated as blank. skipBelow: a task whose key1 (objects.quoteTask.properties.taskKey) is a plain number below cutoff is not evaluated at all. It is counted as skipped in the run report, on the admin page and in Link health, is not counted as no match, no ID or held, is not put on the review list, and the associations it already has are left alone. 5999 is skipped and 6000 is evaluated; a task whose key1 is blank or not a number is evaluated as usual, so a real problem is not hidden. The environment variable TASK_KEY1_CUTOFF, when set, takes the place of cutoff. Remove skipBelow to evaluate every task again."
     },
     {
       "id": "header_to_deal",
@@ -141,7 +145,8 @@
       "association": { "category": "USER_DEFINED", "typeId": 99 },
       "onMultipleTargets": "skip",
       "ifAssociatedElsewhere": "add",
-      "notes": "Same key as the workflow 'Associate Epicor Quote to Deal' (quote hubspot_deal_id = deal record ID)."
+      "listQuoteNumber": true,
+      "notes": "Same key as the workflow 'Associate Epicor Quote to Deal' (quote hubspot_deal_id = deal record ID). listQuoteNumber true: every quote this rule could not link is listed with its Epicor quote number (objects.quoteHeader.properties.quoteNumber), on the Review page, as the last column 'Quote number' of its CSV download, and in the quote_number column of the unresolved CSV of the run report. The other columns are unchanged."
     },
     {
       "id": "header_to_deal_by_quote_number",
@@ -234,6 +239,13 @@
       "notes": "Dry runs only. For quotes that would have lines linked, the report lists the deal amounts that would change afterwards. The new quote amount is worked out as the sum of the amounts of its lines (lineAmount is the name, under objects.quoteLine.properties, of the line amount)."
     },
     "notes": "The Epicor Quote amount is a HubSpot rollup of its associated line amounts, so it changes when lines are added, changed or newly associated. amountDependsOnRule makes the middleware re-check the header after its lines change. requireOneToOne true: a deal is only updated when the quote has exactly one deal and that deal exactly one quote. skipClosedDeals true: the amount of a closed deal (closed won or closed lost) is never changed; false updates closed deals too. Associations are still added to closed deals either way. requireNewLines true: a deal amount only follows its quote when the quote gained at least one new line, meaning a line the run linked or a line created in HubSpot since the previous run; an amount that changed without a new line is recorded and the deal left alone. false lets every quote amount change reach the deal. newLinesWindowMinutes: HubSpot recalculates a quote's amount some time after a line is linked, so an amount change seen within this many minutes of the quote gaining a line still counts as caused by it. backfillInFullRun false: quote and deal pairs whose amounts already differ are left alone until the quote amount changes; true makes every reconcile set every differing deal amount (the one-off catch-up, also available for a single run as reconcile --deal-amounts). backlogLinkedLines 'update_deals': when linking lines that were sitting unassociated raises a quote's amount, the deal is updated like any other amount change; 'record_only' records the new amount without changing the deal when the lines are linked by the reconcile command or the very first live run, and backlogSettleMinutes is how long after linking that hold lasts (it is only used with 'record_only')."
+  },
+  "dealQuoteNumber": {
+    "enabled": true,
+    "header": "quoteHeader",
+    "deal": "deal",
+    "numbersOnly": true,
+    "notes": "Writes the quote number of an Epicor Quote (objects.quoteHeader.properties.quoteNumber, quote_number) onto the deal the quote is associated with (objects.deal.properties.quoteNumber, quote_num). Every run looks at every deal that has an Epicor Quote, whether the association was made by this run or was there already, so deals linked before this was added are filled in as well. The number is written only when the deal is associated with exactly one Epicor Quote and quote_num is blank. A value that is already on a deal is never overwritten. A deal with more than one Epicor Quote and no quote number is held for review, and so is a deal that carries a number that is not the number of any of its quotes; each is listed with the reason on the Review page and nothing is written to it. numbersOnly true: quote_num is a number property, so a quote number that is not a number is held instead of sent. Before anything is written the deal, its quotes and the associations between them are read from HubSpot again. Nothing else on a deal is written and no association is changed. A dry run writes nothing and reports what a live run would write. Every number written is kept in the table deal_quote_number_writes. enabled false switches this off."
   },
   "contactCleanup": {
     "item": "B2",

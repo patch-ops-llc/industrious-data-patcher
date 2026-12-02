@@ -1,4 +1,4 @@
-import { QUOTE_CONTACT_MATCHER } from '../config.js';
+import { listedQuoteNumberProperty, QUOTE_CONTACT_MATCHER, skipBelowPolicy } from '../config.js';
 import { matchQuoteContacts } from './quoteContact.js';
 
 /**
@@ -11,11 +11,15 @@ import { matchQuoteContacts } from './quoteContact.js';
  *   targetIds   HubSpot IDs of the records whose key equals the source's key
  *   knownIds    records of the target type the source is associated to,
  *               as last read from HubSpot (staging_associations)
+ *   skipValue   the raw value the rule's skipBelow option looks at (Key1 on
+ *               Epicor Tasks); only for a rule with that option
+ *   quoteNumber the source record's quote number; only for a rule that
+ *               lists it with the records it could not link (listQuoteNumber)
  *
  * Keys are compared after trimming and, by default, ignoring case. Values
  * listed under keyNormalization.treatAsBlank count as blank.
  */
-export async function matchRule(db, mapping, rule) {
+export async function matchRule(db, mapping, rule, settings = null) {
   const fromObj = mapping.objects[rule.from];
   const toObj = mapping.objects[rule.to];
   const norm = mapping.keyNormalization;
@@ -37,13 +41,22 @@ export async function matchRule(db, mapping, rule) {
   const toProps = rule.match.map((m) => toObj.properties[m.to]);
   const cols = (props) => props.map((name, i) => `${keyExpr(name)} AS k${i}`).join(', ');
   const rawCols = fromProps.map((name) => `properties->>${p(name)}`).join(', ');
+  // Values carried along for the caller; they take no part in the match.
+  const skip = skipBelowPolicy(mapping, rule, settings);
+  const quoteNumberProperty = listedQuoteNumberProperty(mapping, rule);
+  const carried = [
+    skip ? ['skip_value', skip.property] : null,
+    quoteNumberProperty ? ['quote_number', quoteNumberProperty] : null,
+  ].filter(Boolean);
+  const carriedCols = carried.map(([alias, name]) => `, properties->>${p(name)} AS ${alias}`).join('');
+  const carriedOut = carried.map(([alias]) => `, s.${alias}`).join('');
   const live = 'hubspot_id IS NOT NULL AND missing_since IS NULL';
   const join = Array.from({ length: n }, (_, i) => `s.k${i} = t.k${i}`).join(' AND ');
   const anyBlank = Array.from({ length: n }, (_, i) => `s.k${i} IS NULL`).join(' OR ');
 
   const sql = `
     WITH src AS MATERIALIZED (
-      SELECT hubspot_id, ARRAY[${rawCols}] AS raw, ${cols(fromProps)}
+      SELECT hubspot_id, ARRAY[${rawCols}] AS raw, ${cols(fromProps)}${carriedCols}
       FROM staging_records WHERE object_key = ${p(rule.from)} AND ${live}
     ),
     tgt AS MATERIALIZED (
@@ -63,7 +76,7 @@ export async function matchRule(db, mapping, rule) {
     )
     SELECT s.hubspot_id AS id, s.raw, (${anyBlank}) AS missing_key,
            COALESCE(m.target_ids, ARRAY[]::text[]) AS target_ids,
-           COALESCE(k.to_ids, ARRAY[]::text[]) AS known_ids
+           COALESCE(k.to_ids, ARRAY[]::text[]) AS known_ids${carriedOut}
     FROM src s
     LEFT JOIN matched m ON m.hubspot_id = s.hubspot_id
     LEFT JOIN known k ON k.from_id = s.hubspot_id
@@ -76,6 +89,8 @@ export async function matchRule(db, mapping, rule) {
     missingKey: row.missing_key,
     targetIds: row.target_ids,
     knownIds: row.known_ids,
+    ...(skip ? { skipValue: row.skip_value } : {}),
+    ...(quoteNumberProperty ? { quoteNumber: row.quote_number } : {}),
   }));
 }
 
@@ -90,6 +105,6 @@ export function describeRawKey(propertyNames, raw) {
  */
 export async function matchRows(db, mapping, rule, settings) {
   if (rule.matcher === QUOTE_CONTACT_MATCHER) return matchQuoteContacts(db, mapping, rule, settings);
-  return matchRule(db, mapping, rule);
+  return matchRule(db, mapping, rule, settings);
 }
 

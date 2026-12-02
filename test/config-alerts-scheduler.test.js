@@ -215,8 +215,8 @@ test('staging database: migrations create every table once, are safe to repeat, 
 
   const tables = (await db.query(`SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() ORDER BY 1`)).rows.map((r) => r.table_name);
   assert.deepEqual(tables, [
-    'admin_password', 'alert_settings', 'alert_state', 'association_actions', 'contact_cleanup_removals', 'deal_amount_baselines', 'deal_amount_holds', 'ingest_cursors',
-    'review_items', 'run_lock', 'runs', 'schedule_settings', 'schema_migrations', 'staging_associations', 'staging_records',
+    'admin_password', 'alert_settings', 'alert_state', 'association_actions', 'contact_cleanup_removals', 'deal_amount_baselines', 'deal_amount_holds', 'deal_quote_number_writes',
+    'ingest_cursors', 'review_items', 'run_lock', 'runs', 'schedule_settings', 'schema_migrations', 'staging_associations', 'staging_records',
   ]);
   // The columns behind "only when the quote gained a new line" (migration 003).
   const added = (await db.query(
@@ -254,6 +254,9 @@ test('staging database: migrations create every table once, are safe to repeat, 
   assert.deepEqual((await db.query(`SELECT context FROM review_items`)).rows, []);
   assert.deepEqual((await db.query(`SELECT properties_read, display_properties FROM ingest_cursors`)).rows, []);
   assert.equal((await db.query('SELECT count(*)::int AS n FROM schedule_settings')).rows[0].n, 0);
+  // Migration 008 adds the list of quote numbers written onto deals; it starts empty.
+  assert.ok(applied.includes('008_deal_quote_numbers.sql'));
+  assert.deepEqual((await db.query('SELECT run_id, deal_id, header_id, property, quote_number, written_at FROM deal_quote_number_writes')).rows, []);
   await assert.rejects(db.query(`INSERT INTO schedule_settings (id, enabled, interval_minutes, updated_at) VALUES (2, true, 30, now())`));
   await assert.rejects(db.query(`INSERT INTO schedule_settings (id, enabled, interval_minutes, updated_at) VALUES (1, true, 0, now())`));
 

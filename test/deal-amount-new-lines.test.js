@@ -13,7 +13,8 @@ import { makePortalHarness, P, SHIPPED_MAPPING_FILE, TEST_MAPPING_FILE } from '.
 const PERCENT = 'change_over_percent';
 const ZERO = 'sets_deal_to_zero';
 const LARGE = 'change_over_threshold';
-const amountWrites = (fake) => fake.writes.filter((w) => w.kind === 'update');
+// Updates that set a deal amount. The quote number written onto a deal is a separate update (test/deal-quote-number.test.js).
+const amountWrites = (fake) => fake.writes.filter((w) => w.kind === 'update' && w.inputs.some((input) => 'amount' in input.properties));
 const dealAmount = (fake, ids) => fake.record(P.deal, ids.deal).properties.amount;
 
 let seq = 0;

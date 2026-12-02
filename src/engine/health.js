@@ -6,7 +6,7 @@
 // the deal ID, and by the quote number typed on the deal) count as one: a
 // record is linked when any of them found it linked.
 
-import { QUOTE_CONTACT_MATCHER } from '../config.js';
+import { QUOTE_CONTACT_MATCHER, skipBelowPolicy } from '../config.js';
 
 /** What a rule found for one record, from best to worst. The best one found by any rule counts. */
 const RANK = {
@@ -17,6 +17,8 @@ const RANK = {
   held: 3,
   noMatch: 2,
   noKey: 1,
+  // Left out by the rule's skipBelow option; anything another rule of the pair found counts instead.
+  skipped: 0,
 };
 
 export const pairOf = (rule) => `${rule.from}>${rule.to}`;
@@ -39,7 +41,10 @@ export function outcomeRecorder(outcomes, rule) {
  *   records   records of the "from" object in HubSpot
  *   noKey     the ID the match needs is blank on the record (for Epicor
  *             Quote to Epicor Contact: the quote names no contact)
- *   withKey   records - noKey
+ *   skipped   left out without being evaluated (the rule's skipBelow option:
+ *             Epicor Tasks whose Key1 is a number below the cutoff). Only on
+ *             a pair with such a rule, together with skip: { property, cutoff }
+ *   withKey   records - noKey - skipped
  *   linked    associated with the record the ID matches
  *   pending   not linked yet: a dry run would have linked it, or a run with a limit did not get to it
  *   failed    HubSpot refused the association
@@ -48,7 +53,7 @@ export function outcomeRecorder(outcomes, rule) {
  *
  * linked + pending + failed + held + noMatch = withKey.
  */
-export function linkHealth(mapping, rules, outcomes) {
+export function linkHealth(mapping, rules, outcomes, settings = null) {
   const groups = new Map();
   for (const rule of rules) {
     const key = pairOf(rule);
@@ -74,6 +79,11 @@ export function linkHealth(mapping, rules, outcomes) {
     group.rules.push(rule.id);
     // What "the ID" is called for this pair when it is not an Epicor ID (a quote without a contact number has no contact to link).
     if (rule.matcher === QUOTE_CONTACT_MATCHER) group.keyNoun = 'contact number';
+    const skip = skipBelowPolicy(mapping, rule, settings);
+    if (skip) {
+      group.skip = skip;
+      group.skipped = 0;
+    }
     const matchedOn = rule.match.map((m) => mapping.objects[rule.from].properties[m.from]).join(' + ');
     if (!group.keys.includes(matchedOn)) group.keys.push(matchedOn);
   }
@@ -82,9 +92,9 @@ export function linkHealth(mapping, rules, outcomes) {
       // A record that turned out to be deleted in HubSpot during the run is not a record any more.
       if (outcome === 'gone') continue;
       group.records += 1;
-      group[outcome] += 1;
+      group[outcome] = (group[outcome] || 0) + 1;
     }
-    group.withKey = group.records - group.noKey;
+    group.withKey = group.records - group.noKey - (group.skipped || 0);
   }
   return [...groups.values()];
 }

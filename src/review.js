@@ -1,4 +1,5 @@
-import { enabledRules, QUOTE_CONTACT_MATCHER, quoteContactPolicy } from './config.js';
+import { enabledRules, listedQuoteNumberProperty, QUOTE_CONTACT_MATCHER, quoteContactPolicy, RESERVED_RULE_ID } from './config.js';
+import { isBlank } from './util.js';
 
 /**
  * What the admin page's Review section needs to know about the mapping: which
@@ -26,6 +27,35 @@ export function recordUrl(portalId, objectType, id) {
 // The reasons a record is on the review list (review_items.status), in the order they are shown.
 export const REVIEW_STATUSES = ['multiple_targets', 'associated_elsewhere', 'no_target', 'missing_key', 'failed'];
 
+// ---- deal quote numbers held for review -----------------------------------
+
+/** The name the held deals are kept under in review_items (rule_id). Not an association rule. */
+export const DEAL_QUOTE_NUMBER_LIST = RESERVED_RULE_ID;
+
+export const HOLD_MULTIPLE_QUOTES = 'multiple_quotes';
+export const HOLD_DIFFERENT_VALUE = 'different_value';
+export const HOLD_NOT_A_NUMBER = 'not_a_number';
+export const DEAL_QUOTE_NUMBER_HOLDS = [HOLD_MULTIPLE_QUOTES, HOLD_DIFFERENT_VALUE, HOLD_NOT_A_NUMBER];
+
+/** Why a deal is held, in words. names: { dealLabel, quoteLabel, dealProperty }. */
+export function dealQuoteNumberHoldText(hold, names = {}) {
+  const quote = names.quoteLabel || 'Epicor Quote';
+  const deal = names.dealLabel || 'Deal';
+  const property = names.dealProperty || 'the quote number';
+  const quotes = Array.isArray(hold.quotes) ? hold.quotes : [];
+  const numbers = quotes.map((q) => (isBlank(q.quoteNumber) ? '(blank)' : q.quoteNumber)).join(', ');
+  if (hold.reason === HOLD_MULTIPLE_QUOTES) {
+    return `The ${deal} has ${quotes.length} ${quote} records (quote numbers ${numbers}) and ${property} is blank, so the service does not choose one`;
+  }
+  if (hold.reason === HOLD_DIFFERENT_VALUE) {
+    return `${property} on the ${deal} is already ${hold.dealValue}, which is not the quote number of its ${quote} (${numbers}); it is not overwritten`;
+  }
+  if (hold.reason === HOLD_NOT_A_NUMBER) {
+    return `The quote number ${numbers} is not a number, and ${property} on the ${deal} only takes numbers`;
+  }
+  return String(hold.reason ?? '');
+}
+
 export function reviewCatalog(mapping, settings = null) {
   const object = (key) => {
     const obj = mapping.objects[key] || {};
@@ -37,6 +67,8 @@ export function reviewCatalog(mapping, settings = null) {
     from: object(rule.from),
     to: object(rule.to),
     keys: (rule.match || []).map((pair) => mapping.objects[rule.from]?.properties?.[pair.from]).filter(Boolean),
+    // The property that holds the quote number, for a rule that lists it with every record (listQuoteNumber).
+    quoteNumberProperty: listedQuoteNumberProperty(mapping, rule),
     // Epicor Quote to Epicor Contact: the cutover date and tie policy in force, shown with its lists.
     ...(rule.matcher === QUOTE_CONTACT_MATCHER ? { quoteContact: quoteContactPolicy(rule, settings) } : {}),
   }));
@@ -62,5 +94,15 @@ export function reviewCatalog(mapping, settings = null) {
       },
     }
     : null;
-  return { portalId: mapping.portalId ?? null, rules, pairs, dealAmount };
+  // The quote number written onto deals: the deals held for review are listed on a page of their own.
+  const number = mapping.dealQuoteNumber;
+  const dealQuoteNumber = number?.enabled
+    ? {
+      header: object(number.header),
+      deal: object(number.deal),
+      quoteProperty: mapping.objects[number.header]?.properties?.quoteNumber ?? null,
+      dealProperty: mapping.objects[number.deal]?.properties?.quoteNumber ?? null,
+    }
+    : null;
+  return { portalId: mapping.portalId ?? null, rules, pairs, dealAmount, dealQuoteNumber };
 }

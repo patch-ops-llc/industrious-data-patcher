@@ -1,4 +1,4 @@
-import { recordUrl } from '../review.js';
+import { DEAL_QUOTE_NUMBER_HOLDS, dealQuoteNumberHoldText, recordUrl } from '../review.js';
 import { count, esc, plural, sections, shell, when } from './views.js';
 
 /**
@@ -218,7 +218,7 @@ const page = (options) => shell({ nav: sections('review', true), ...options });
 const listUrl = (ruleId, status) => `/review/records?rule=${encodeURIComponent(ruleId)}&status=${encodeURIComponent(status)}`;
 
 /** The Review overview: what is held and what is unmatched, per kind of record, each count a link to its list. */
-export function reviewPage({ csrf, dryRun, catalog, counts, holds, asOf, notice = null, error = null }) {
+export function reviewPage({ csrf, dryRun, catalog, counts, holds, asOf, quoteNumbers = { held: 0, written: 0 }, notice = null, error = null }) {
   const of = (ruleId, status) => counts.find((c) => c.ruleId === ruleId && c.status === status)?.count ?? 0;
   const cell = (rule, status, label) => {
     const n = of(rule.id, status);
@@ -265,6 +265,18 @@ ${rows}
 </section>`
     : '';
 
+  const number = catalog.dealQuoteNumber;
+  const quoteNumberCard = number
+    ? `<section class="card">
+<h2>Deal quote numbers</h2>
+<p class="muted">The service writes an ${esc(number.header.label)}'s quote number (<code>${esc(number.quoteProperty)}</code>) onto the ${esc(number.deal.label)} it is associated with (<code>${esc(number.dealProperty)}</code>), when the ${esc(number.deal.label)} has exactly one ${esc(number.header.label)} and no quote number yet. A number that is already there is never overwritten.</p>
+<p class="lead">${quoteNumbers.held
+    ? `<strong>${plural(quoteNumbers.held, `${esc(number.deal.label)} is`, `${esc(number.deal.label)} records are`)} held.</strong> Nothing was written to ${quoteNumbers.held === 1 ? 'it' : 'them'}.`
+    : `No ${esc(number.deal.label)} is held.`} ${plural(quoteNumbers.written, 'quote number has', 'quote numbers have')} been written so far.</p>
+<p class="actions"><a class="button${quoteNumbers.held ? '' : ' secondary'}" href="/review/deal-quote-numbers">${quoteNumbers.held ? 'Review the held deals' : 'Open the list'}</a></p>
+</section>`
+    : '';
+
   const body = `${notices(notice, error)}<div class="stats">
 ${stat('Held associations', heldAssociations, 'more than one match, not linked', heldAssociations ? ' warn' : '')}
 ${stat('Held deal amounts', holds.open, holds.released ? `${count(holds.released)} released, waiting for a run` : 'not applied to the deal', holds.open ? ' warn' : '')}
@@ -272,6 +284,7 @@ ${stat('No match', unmatched, 'on the lists below')}
 ${stat('No ID', noId, failed ? `and ${count(failed)} failed` : 'on the lists below', failed ? ' bad' : '')}
 </div>
 ${dealCard}
+${quoteNumberCard}
 <section class="card">
 <h2>Associations</h2>
 <p class="muted">The records the service could not link, by the reason. ${asOf ? `As of the live run finished <span class="nowrap">${esc(when(asOf))}</span>.` : 'No live run has finished yet, so these lists are empty: a dry run does not fill them.'} Every live run brings the lists up to date, and a record leaves its list as soon as the reason is gone.</p>
@@ -289,7 +302,8 @@ export function recordsPage({ csrf, dryRun, catalog, rule, status, items, total,
   const keyHead = rule.keys.length === 1 ? `ID on the record (<code>${esc(rule.keys[0])}</code>)` : 'ID on the record';
   const rows = items.map((item) => {
     const key = keyValue(rule, item.key);
-    return `<tr><td data-label="${esc(rule.from.label)}">${recordLink(catalog, rule.from, item.id)}</td><td data-label="ID on the record">${key === '' ? '<span class="muted">empty</span>' : `<code>${esc(key)}</code>`}</td><td data-label="Detail" class="detail">${linkDetail ? detailWithLinks(catalog, rule, item.detail) : esc(item.detail)}</td><td data-label="On the list since" class="nowrap">${esc(when(item.firstSeenAt))}</td></tr>`;
+    const quoteNumber = rule.quoteNumberProperty ? item.context?.quote?.quoteNumber : null;
+    return `<tr><td data-label="${esc(rule.from.label)}">${recordLink(catalog, rule.from, item.id)}${quoteNumber ? `<span class="sub">Quote ${esc(quoteNumber)}</span>` : ''}</td><td data-label="ID on the record">${key === '' ? '<span class="muted">empty</span>' : `<code>${esc(key)}</code>`}</td><td data-label="Detail" class="detail">${linkDetail ? detailWithLinks(catalog, rule, item.detail) : esc(item.detail)}</td><td data-label="On the list since" class="nowrap">${esc(when(item.firstSeenAt))}</td></tr>`;
   }).join('\n');
   // Held and unmatched quotes of the quote-to-contact rule are shown with the values matched on and their candidate contacts.
   const withCandidates = Boolean(rule.quoteContact) && (status === 'multiple_targets' || status === 'no_target');
@@ -315,6 +329,92 @@ ${pager(base, pageNumber, pageCount, total, pageSize)}` : '<p class="lead">Nothi
 <p class="hint">${catalog.portalId ? 'A record ID opens the record in HubSpot in a new tab.' : 'Record links are off until the mapping has a <code>portalId</code>.'} The list is as the last live run found it.</p>
 </section>`;
   return page({ title: `${reason.title}: ${rule.label}`, heading: 'Review', sub: `${rule.from.label} to ${rule.to.label}`, csrf, dryRun, body });
+}
+
+/** The header row and the rows of the CSV download of one review list. The quote number is the last column, for a rule that lists it. */
+export function recordsCsvRows(catalog, rule, status, items) {
+  const withQuoteNumber = Boolean(rule.quoteNumberProperty);
+  const rows = [[`${rule.from.label} record ID`, 'HubSpot link', 'Reason', 'ID on the record', 'Detail', 'On the list since', ...(withQuoteNumber ? ['Quote number'] : [])]];
+  for (const item of items) {
+    rows.push([
+      item.id, recordUrl(catalog.portalId, rule.from.objectType, item.id) ?? '', reasonTitle(status), item.key, item.detail, item.firstSeenAt,
+      ...(withQuoteNumber ? [item.context?.quote?.quoteNumber ?? ''] : []),
+    ]);
+  }
+  return rows;
+}
+
+const QUOTE_NUMBER_HOLD_TITLES = {
+  multiple_quotes: 'More than one quote',
+  different_value: 'Carries a different number',
+  not_a_number: 'Quote number is not a number',
+};
+
+const quoteNumberNames = (catalog) => ({
+  dealLabel: catalog.dealQuoteNumber.deal.label,
+  quoteLabel: catalog.dealQuoteNumber.header.label,
+  dealProperty: catalog.dealQuoteNumber.dealProperty,
+});
+
+/** A held deal as the run recorded it (review_items), in the shape the hold text is written from. */
+const quoteNumberHold = (item) => ({ reason: item.status, dealValue: item.key, quotes: Array.isArray(item.context?.quotes) ? item.context.quotes : [] });
+
+/** The deals whose quote number the service did not write, with the reason. Nothing can be changed here. */
+export function dealQuoteNumbersPage({ csrf, dryRun, catalog, items, total, written, byReason = {}, pageNumber, pageCount, pageSize }) {
+  const { header, deal, dealProperty, quoteProperty } = catalog.dealQuoteNumber;
+  const names = quoteNumberNames(catalog);
+  const rows = items.map((item) => {
+    const hold = quoteNumberHold(item);
+    const quotes = hold.quotes.length
+      ? hold.quotes.map((q) => `<span class="cand">${recordLink(catalog, header, q.id)}<span class="sub">${q.quoteNumber ? `Quote ${esc(q.quoteNumber)}` : 'No quote number'}</span></span>`).join('')
+      : '<span class="muted">none</span>';
+    return `<tr><td data-label="${esc(deal.label)}">${recordLink(catalog, deal, item.id)}</td><td data-label="${esc(dealProperty)} now">${blank(hold.dealValue)}</td><td data-label="${esc(header.label)}">${quotes}</td><td data-label="Why held" class="detail"><strong>${esc(QUOTE_NUMBER_HOLD_TITLES[hold.reason] ?? hold.reason)}.</strong> ${esc(dealQuoteNumberHoldText(hold, names))}.</td><td data-label="Held since" class="nowrap">${esc(when(item.firstSeenAt))}</td></tr>`;
+  }).join('\n');
+  const reasons = DEAL_QUOTE_NUMBER_HOLDS.filter((reason) => byReason[reason] > 0).map((reason) => `${count(byReason[reason])} ${QUOTE_NUMBER_HOLD_TITLES[reason].toLowerCase()}`).join(', ');
+  const body = `${crumbs([{ href: '/review', label: 'Review' }, { label: 'Deal quote numbers' }])}
+<section class="card">
+<div class="list-head">
+<div>
+<h2>Deal quote numbers held</h2>
+<p class="muted">${total ? `${plural(total, `${deal.label} record`, `${deal.label} records`)}${reasons ? `: ${esc(reasons)}` : ''}. Nothing was written to ${total === 1 ? 'it' : 'them'}.` : `No ${esc(deal.label)} is held.`} The service writes an ${esc(header.label)}'s <code>${esc(quoteProperty)}</code> into <code>${esc(dealProperty)}</code> on its ${esc(deal.label)} only when the ${esc(deal.label)} has exactly one ${esc(header.label)} and <code>${esc(dealProperty)}</code> is blank. It never overwrites a number, and it does not choose between quotes.</p>
+</div>
+<p class="actions">${total ? '<a class="button secondary" href="/review/deal-quote-numbers.csv">Download CSV</a>' : ''}${written ? ' <a class="button secondary" href="/review/deal-quote-numbers/written.csv">Download the numbers written</a>' : ''}</p>
+</div>
+${total ? `<div class="table-wrap"><table class="rules records candidates">
+<thead><tr><th>${esc(deal.label)}</th><th><code>${esc(dealProperty)}</code> now</th><th>${esc(header.label)}</th><th>Why held</th><th>Held since</th></tr></thead>
+<tbody>
+${rows}
+</tbody>
+</table></div>
+${pager('/review/deal-quote-numbers', pageNumber, pageCount, total, pageSize)}` : '<p class="lead">Nothing is on this list.</p>'}
+<p class="hint">To settle a held ${esc(deal.label)}, set <code>${esc(dealProperty)}</code> on it in HubSpot, or leave it as it is; the service will not change it. A ${esc(deal.label)} leaves this list when the reason is gone. ${plural(written, 'quote number has', 'quote numbers have')} been written by the service so far${written ? '; the download lists each one with its deal, quote and run' : ''}. The list is as the last live run found it${dryRun ? '; the service is in dry-run mode, so nothing is written' : ''}.</p>
+</section>`;
+  return page({ title: 'Deal quote numbers held', heading: 'Review', sub: 'Deal quote numbers held', csrf, dryRun, body });
+}
+
+/** The CSV download of the held deals: one row per deal, its quotes side by side. */
+export function dealQuoteNumberCsvRows(catalog, items) {
+  const { header, deal, dealProperty } = catalog.dealQuoteNumber;
+  const names = quoteNumberNames(catalog);
+  const rows = [[`${deal.label} record ID`, `${deal.label} link`, `${dealProperty} now`, 'Reason', 'Why held', `${header.label} record IDs`, `${header.label} links`, 'Quote numbers', 'Held since']];
+  for (const item of items) {
+    const hold = quoteNumberHold(item);
+    rows.push([
+      item.id, recordUrl(catalog.portalId, deal.objectType, item.id) ?? '', hold.dealValue, QUOTE_NUMBER_HOLD_TITLES[hold.reason] ?? hold.reason, dealQuoteNumberHoldText(hold, names),
+      hold.quotes.map((q) => q.id).join('; '), hold.quotes.map((q) => recordUrl(catalog.portalId, header.objectType, q.id) ?? '').join('; '), hold.quotes.map((q) => q.quoteNumber ?? '').join('; '), item.firstSeenAt,
+    ]);
+  }
+  return rows;
+}
+
+/** The CSV download of every quote number the service wrote onto a deal. */
+export function dealQuoteNumberWrittenCsvRows(catalog, writes) {
+  const { header, deal } = catalog.dealQuoteNumber;
+  const rows = [[`${deal.label} record ID`, `${deal.label} link`, 'Property written', 'Quote number written', `${header.label} record ID`, `${header.label} link`, 'Written at', 'Run ID']];
+  for (const w of writes) {
+    rows.push([w.dealId, recordUrl(catalog.portalId, deal.objectType, w.dealId) ?? '', w.property, w.quoteNumber, w.headerId, recordUrl(catalog.portalId, header.objectType, w.headerId) ?? '', w.writtenAt, w.runId]);
+  }
+  return rows;
 }
 
 const releaseEffect = (dryRun) => (dryRun

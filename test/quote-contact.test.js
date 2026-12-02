@@ -1075,7 +1075,7 @@ const newColumns = async (db) => (await db.query(
 )).rows.map((r) => [r.table_name, r.column_name, r.data_type, r.is_nullable]);
 
 test('quote contacts: migration 007 runs on an empty database and on a database at migration 006 that has rows in it, keeps them, and can be run again', async () => {
-  assert.equal(migrationFiles().at(-1), MIGRATION);
+  assert.ok(migrationFiles().includes(MIGRATION));
 
   // An empty database: every migration, in order.
   const fresh = await makeTestDb({ migrated: false });
@@ -1089,7 +1089,7 @@ test('quote contacts: migration 007 runs on an empty database and on a database 
 
   // A database as the service left it at migration 006.
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'migrations-006-'));
-  const before = migrationFiles().filter((name) => name !== MIGRATION);
+  const before = migrationFiles().filter((name) => name < MIGRATION);
   assert.equal(before.length, 6);
   for (const name of before) fs.copyFileSync(path.join(MIGRATIONS_DIR, name), path.join(dir, name));
   const old = await makeTestDb({ migrated: false });
@@ -1101,7 +1101,8 @@ test('quote contacts: migration 007 runs on an empty database and on a database 
   await old.query(`INSERT INTO staging_records (object_key, hubspot_object_type, hubspot_id, source, properties) VALUES ('quoteHeader', '2-45361208', '900', 'hubspot', '{"quote_number":"Q-1","shipping_customer_id":"100"}'::jsonb)`);
   await old.query(`INSERT INTO staging_associations (from_object_type, from_id, to_object_type, to_id, read_at) VALUES ('2-45361208', '900', '2-55947981', '700', '2026-11-24T18:00:00Z')`);
 
-  assert.deepEqual(await migrate(old), [MIGRATION]);
+  // Migration 007 and the ones that came after it.
+  assert.deepEqual(await migrate(old), migrationFiles().filter((name) => name >= MIGRATION));
   assert.deepEqual(await newColumns(old), NEW_COLUMNS);
   const rowsKept = async () => {
     const cursor = await getCursor(old, 'quoteHeader');

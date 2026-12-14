@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { loadMapping, mappingProblems, normalizeMapping } from '../src/config.js';
 import { executeRun } from '../src/engine/run.js';
+import { describeReason, normalizeLinkHealth } from '../src/linkReasons.js';
 import { objectTypeId, recordUrl, reviewCatalog } from '../src/review.js';
 import { startAdmin } from './admin-helpers.js';
 import { addQuoteFamily, makeHarness, SHIPPED_MAPPING_FILE, T } from './helpers.js';
@@ -12,6 +13,11 @@ const browser = (a) => ({ origin: a.base, 'sec-fetch-site': 'same-origin' });
 const link = (type, id) => `<a class="ext" href="https://app.hubspot.com/contacts/${PORTAL}/record/${type}/${id}" target="_blank" rel="noopener noreferrer">${id}</a>`;
 const rowsOf = (text) => text.split('<tbody>')[1].split('</tbody>')[0].trim().split('\n');
 const dealAmount = (h, ids) => h.fake.record(T.deal, ids.deal).properties.amount;
+// The action sentences of the reasons every mapping has, as the lists show them.
+const reasonAction = (code, vars) => describeReason(normalizeLinkHealth(), code, vars).action;
+// A held deal amount change is a decision: the row says so, who makes it, and what to do.
+const heldCells = (dealId, from) => `<td data-label="Reason" class="detail">Deal amount change held<span class="sub">Needs decision</span></td><td data-label="Owner">Industrious, with PatchOps</td><td data-label="Action" class="detail">${reasonAction('deal_amount_held', { dealId, from, to: '0' })}</td>`;
+const NO_MATCH_ACTION = reasonAction('no_match', { fromLabel: 'Quote line', toLabel: 'Quote header', key: 'NOPE' });
 
 async function holdRows(h) {
   const { rows } = await h.db.query('SELECT id, deal_id, amount_after, resolved_at, resolution, released_at, released_amount FROM deal_amount_holds ORDER BY id');
@@ -97,7 +103,7 @@ test('review: the held and unmatched records are listed per kind of record, page
   assert.equal((await executeRun(h.ctx(), { mode: 'incremental' })).status, 'ok');
   const requestsBefore = fake.requests.length;
 
-  // The overview: one block per pair of record types, one row per rule, every count a link to its list.
+  // The overview: one block per pair of record types, one row per reason, every count a link to its list.
   page = await a.request('GET', '/review', { cookie });
   assert.match(page.text, /As of the live run finished <span class="nowrap">2026-11-01 00:40 UTC<\/span>\./);
   assert.deepEqual([...page.text.matchAll(/<section class="review-pair" id="([^"]+)">\n<h3>(.*?)<\/h3>/g)].map((m) => [m[1], m[2].replace(/<[^>]+>/g, '')]), [
@@ -109,10 +115,14 @@ test('review: the held and unmatched records are listed per kind of record, page
     ['quoteHeader-contact', 'Quote header to Contact'],
   ]);
   const pair = (id) => page.text.split('<section class="review-pair"').find((part) => part.startsWith(` id="${id}"`));
-  assert.match(pair('quoteLine-quoteHeader'), /<td>Lines to header<span class="sub">Matched on <code>epicor_quote_num<\/code><\/span><\/td><td class="num" data-label="Held for review">0<\/td><td class="num" data-label="No match"><a href="\/review\/records\?rule=lines_to_header&amp;status=no_target">205<\/a><\/td><td class="num" data-label="No ID"><a href="\/review\/records\?rule=lines_to_header&amp;status=missing_key">1<\/a><\/td><td class="num" data-label="Failed">0<\/td>/);
-  assert.match(pair('quoteHeader-deal'), /data-label="Held for review"><a href="\/review\/records\?rule=header_to_deal&amp;status=multiple_targets">1<\/a>/);
+  assert.match(pair('quoteLine-quoteHeader'), /<p class="hint">Matched on <code>epicor_quote_num<\/code>\.<\/p>/);
+  assert.ok(pair('quoteLine-quoteHeader').includes('<tr><td>The ID matches no record<span class="sub"><code>no_match</code></span></td><td data-label="Bucket">Fix in Epicor</td><td data-label="Owner">Industrious (Epicor)</td><td class="num" data-label="Records"><a href="/review/records?line=quoteLine-quoteHeader&amp;reason=no_match">205</a></td></tr>'));
+  assert.ok(pair('quoteLine-quoteHeader').includes('<td class="num" data-label="Records"><a href="/review/records?line=quoteLine-quoteHeader&amp;reason=no_id">1</a></td>'));
+  assert.ok(pair('quoteLine-quoteHeader').includes('<p class="filters"><span class="filters-label">Show</span> <strong aria-current="true">All 206</strong> <a href="/review/records?line=quoteLine-quoteHeader&amp;bucket=fix_in_epicor">Fix in Epicor 206</a></p>'));
+  assert.ok(pair('quoteHeader-deal').includes('<td data-label="Bucket">Needs decision</td><td data-label="Owner">Industrious, with PatchOps</td><td class="num" data-label="Records"><a href="/review/records?line=quoteHeader-deal&amp;reason=multiple_matches">1</a></td>'));
+  assert.match(pair('quoteTask-quoteHeader'), /<p class="lead">Nothing is on the list for this line\.<\/p>/);
   const stats = [...page.text.matchAll(/<p class="stat-label">(.*?)<\/p>\n<p class="stat-value">(.*?)<\/p>/g)].map((m) => [m[1], m[2]]);
-  assert.deepEqual(stats.slice(0, 3), [['Held associations', '1'], ['Held deal amounts', '0'], ['No match', '205']]);
+  assert.deepEqual(stats, [['Fix in Epicor', '206'], ['Fix in HubSpot', '0'], ['Needs decision', '1'], ['Next run', '0']]);
 
   // The held association: the quote, its number, and the deals it matches, every one a link into HubSpot.
   const held = await a.request('GET', '/review/records?rule=header_to_deal&status=multiple_targets', { cookie });
@@ -120,8 +130,16 @@ test('review: the held and unmatched records are listed per kind of record, page
   assert.match(held.text, /<h2>Held for review: more than one match<\/h2>/);
   assert.match(held.text, /1 Quote header record\. The ID on each of these matches more than one Deal, so the service does not pick one\./);
   assert.deepEqual(rowsOf(held.text), [
-    `<tr><td data-label="Quote header">${link('2-1001', multi)}</td><td data-label="ID on the record"><code>MULTI</code></td><td data-label="Detail" class="detail">matches Deal ${link('0-3', dealA)}, ${link('0-3', dealB)}</td><td data-label="On the list since" class="nowrap">2026-11-01 00:40 UTC</td></tr>`,
+    `<tr><td data-label="Quote header">${link('2-1001', multi)}</td><td data-label="ID on the record"><code>MULTI</code></td><td data-label="Detail" class="detail">matches Deal ${link('0-3', dealA)}, ${link('0-3', dealB)}</td><td data-label="Reason" class="detail">The ID matches more than one record<span class="sub">Needs decision</span></td><td data-label="Owner">Industrious, with PatchOps</td><td data-label="Action" class="detail">More than one Deal carries MULTI (${dealA}, ${dealB}). Decide which one is right, then make the ID unique or link the right one by hand.</td><td data-label="On the list since" class="nowrap">2026-11-01 00:40 UTC</td></tr>`,
   ]);
+  // The same record on the list of its line, and on the list of its bucket: once, with the same reason, owner and action.
+  for (const url of ['/review/records?line=quoteHeader-deal', '/review/records?line=quoteHeader-deal&bucket=needs_decision', '/review/records?line=quoteHeader-deal&reason=multiple_matches']) {
+    const byLine = await a.request('GET', url, { cookie });
+    assert.equal(byLine.status, 200, url);
+    assert.deepEqual(rowsOf(byLine.text), rowsOf(held.text), url);
+  }
+  const otherBucket = await a.request('GET', '/review/records?line=quoteHeader-deal&bucket=fix_in_epicor', { cookie });
+  assert.match(otherBucket.text, /<p class="lead">Nothing is on this list\.<\/p>/);
 
   // The unmatched lines: 100 to a page, the rest on the next pages; a page number out of range shows the nearest page.
   const list = '/review/records?rule=lines_to_header&status=no_target';
@@ -162,8 +180,17 @@ test('review: the held and unmatched records are listed per kind of record, page
   assert.equal(csv.headers.get('cache-control'), 'no-store');
   const csvLines = csv.text.replace(/^\uFEFF/, '').trimEnd().split('\r\n');
   assert.equal(csvLines.length, 206);
-  assert.equal(csvLines[0], 'Quote line record ID,HubSpot link,Reason,ID on the record,Detail,On the list since');
-  assert.ok(csvLines.includes(`${plain},https://app.hubspot.com/contacts/${PORTAL}/record/2-1002/${plain},No match,epicor_quote_num=NOPE,no Quote header found,2026-11-01T00:40:00.000Z`));
+  // The columns the download always had, then why the record is on the list, who acts, and what to do.
+  assert.equal(csvLines[0], 'Quote line record ID,HubSpot link,Reason,ID on the record,Detail,On the list since,Gap reason,Reason code,Bucket,Owner,Action');
+  assert.ok(csvLines.includes(`${plain},https://app.hubspot.com/contacts/${PORTAL}/record/2-1002/${plain},No match,epicor_quote_num=NOPE,no Quote header found,2026-11-01T00:40:00.000Z,The ID matches no record,no_match,Fix in Epicor,Industrious (Epicor),"${NO_MATCH_ACTION}"`));
+  // The download of the whole line has the same columns, for every record of the line.
+  const lineCsv = await a.request('GET', '/review/records.csv?line=quoteLine-quoteHeader&bucket=fix_in_epicor', { cookie });
+  assert.equal(lineCsv.headers.get('content-disposition'), 'attachment; filename="review-quoteLine-quoteHeader-fix_in_epicor-2026-11-01.csv"');
+  const lineCsvLines = lineCsv.text.replace(/^\uFEFF/, '').trimEnd().split('\r\n');
+  assert.equal(lineCsvLines.length, 207);
+  assert.equal(lineCsvLines[0], csvLines[0]);
+  assert.ok(lineCsvLines.includes(csvLines.find((line) => line.startsWith(`${plain},`))));
+  for (const line of lineCsvLines) for (const cell of line.split(',')) assert.doesNotMatch(cell, /^"?[=+@]/, line);
   const formulaRow = csvLines.find((line) => line.startsWith(`${formula},`));
   assert.ok(formulaRow.includes(',"epicor_quote_num==HYPERLINK(""http://evil.example"",""x"")",'), 'quoted, and not at the start of a cell');
   for (const line of csvLines) for (const cell of line.split(',')) assert.doesNotMatch(cell, /^"?[=+@]/, line);
@@ -187,17 +214,18 @@ test('review: the held and unmatched records are listed per kind of record, page
     '/review/records', '/review/records?rule=nope&status=no_target', '/review/records?rule=lines_to_header&status=nope',
     '/review/records?rule=lines_to_header', '/review/records.csv?rule=x&status=no_target', '/review/', '/review/records/1', '/reviews', '/review/mapping',
     '/review/records?rule=contacts_to_header%27%20OR%201=1--&status=no_target',
+    '/review/records?line=nope', '/review/records?line=quoteLine-quoteHeader&bucket=nope', '/review/records?line=quoteLine-quoteHeader&reason=%27%20OR%201=1--',
+    '/review/records.csv?line=quoteLine-deal', '/review/records?line=quoteLine-quoteHeader%27--',
   ]) {
     assert.equal((await a.request('GET', url, { cookie })).status, 404, url);
   }
 
-  // The overview links to Review, and the chips of Link health lead to the block of their pair.
+  // The overview links to Review, and the chips of Link health lead to the records of their line and bucket.
   const home = await a.request('GET', '/', { cookie });
   assert.match(home.text, /<nav class="nav" aria-label="Sections"><a href="\/" class="active" aria-current="page">Overview<\/a><a href="\/review">Review<\/a><\/nav>/);
-  assert.match(home.text, /<li class="chip warn"><a href="\/review#quoteLine-quoteHeader"><strong>205<\/strong> match no Quote header<\/a><\/li>/);
-  assert.match(home.text, /<li class="chip quiet"><a href="\/review#quoteLine-quoteHeader"><strong>1<\/strong> has no ID<\/a><\/li>/);
-  assert.match(home.text, /<li class="chip warn"><a href="\/review#quoteHeader-deal"><strong>1<\/strong> held for review<\/a><\/li>/);
-  assert.match(home.text, /are listed under <a href="\/review">Review<\/a>/);
+  assert.ok(home.text.includes('<li class="chip warn"><a href="/review/records?line=quoteLine-quoteHeader&amp;bucket=fix_in_epicor"><strong>206</strong> Fix in Epicor</a></li>'));
+  assert.ok(home.text.includes('<li class="chip warn"><a href="/review/records?line=quoteHeader-deal&amp;bucket=needs_decision"><strong>1</strong> Needs decision</a></li>'));
+  assert.match(home.text, /or open <a href="\/review">Review<\/a>/);
   assert.match(page.text, /<a href="\/">Overview<\/a><a href="\/review" class="active" aria-current="page">Review<\/a>/);
 
   // All of that was read from the staging database: not one call to HubSpot, and nothing written.
@@ -277,8 +305,8 @@ test('review: a held deal amount change is released on the page after a confirma
   assert.match(page.text, /2 changes not applied\. The deal still carries the amount under Deal amount now\./);
   assert.doesNotMatch(page.text, /Released and applied/);
   assert.deepEqual(rowsOf(page.text), [
-    `<tr><td data-label="Deal">${link('0-3', one.deal)}</td><td data-label="Quote header">${link('2-1001', one.header)}<span class="sub">Quote H1</span></td><td class="num" data-label="Deal amount now">500.00</td><td class="num" data-label="Quote amount, not applied">0.00</td><td class="num" data-label="Difference">&minus;500.00</td><td data-label="Why held" class="detail">Would set the deal amount to 0</td><td data-label="Held since" class="nowrap">2026-11-01 00:50 UTC</td><td data-label="Release" class="act"><label class="check pick"><input type="checkbox" name="hold" value="${holdOne}" form="release"> Select</label></td></tr>`,
-    `<tr><td data-label="Deal">${link('0-3', two.deal)}</td><td data-label="Quote header">${link('2-1001', two.header)}<span class="sub">Quote H2</span></td><td class="num" data-label="Deal amount now">2,500,000.00</td><td class="num" data-label="Quote amount, not applied">0.00</td><td class="num" data-label="Difference">&minus;2,500,000.00</td><td data-label="Why held" class="detail">Would set the deal amount to 0; Moves the deal amount by more than 1,000,000</td><td data-label="Held since" class="nowrap">2026-11-01 00:50 UTC</td><td data-label="Release" class="act"><label class="check pick"><input type="checkbox" name="hold" value="${holdTwo}" form="release"> Select</label></td></tr>`,
+    `<tr><td data-label="Deal">${link('0-3', one.deal)}</td><td data-label="Quote header">${link('2-1001', one.header)}<span class="sub">Quote H1</span></td><td class="num" data-label="Deal amount now">500.00</td><td class="num" data-label="Quote amount, not applied">0.00</td><td class="num" data-label="Difference">&minus;500.00</td><td data-label="Why held" class="detail">Would set the deal amount to 0</td>${heldCells(one.deal, '500')}<td data-label="Held since" class="nowrap">2026-11-01 00:50 UTC</td><td data-label="Release" class="act"><label class="check pick"><input type="checkbox" name="hold" value="${holdOne}" form="release"> Select</label></td></tr>`,
+    `<tr><td data-label="Deal">${link('0-3', two.deal)}</td><td data-label="Quote header">${link('2-1001', two.header)}<span class="sub">Quote H2</span></td><td class="num" data-label="Deal amount now">2,500,000.00</td><td class="num" data-label="Quote amount, not applied">0.00</td><td class="num" data-label="Difference">&minus;2,500,000.00</td><td data-label="Why held" class="detail">Would set the deal amount to 0; Moves the deal amount by more than 1,000,000</td>${heldCells(two.deal, '2500000')}<td data-label="Held since" class="nowrap">2026-11-01 00:50 UTC</td><td data-label="Release" class="act"><label class="check pick"><input type="checkbox" name="hold" value="${holdTwo}" form="release"> Select</label></td></tr>`,
   ]);
   assert.match(page.text, /<form id="release" method="get" action="\/review\/deal-amounts\/release"><\/form>/);
   assert.match(page.text, /The next run, scheduled or started with Sync now, then sets the deal amount in HubSpot\./);
@@ -388,8 +416,8 @@ test('review: a held deal amount change is released on the page after a confirma
   const csv = await a.request('GET', '/review/deal-amounts.csv', { cookie });
   assert.equal(csv.headers.get('content-disposition'), 'attachment; filename="held-deal-amounts-2026-11-01.csv"');
   assert.deepEqual(csv.text.replace(/^\uFEFF/, '').trimEnd().split('\r\n'), [
-    'Deal ID,Deal link,Quote record ID,Quote link,Quote number,Deal amount now,Quote amount (not applied),Why held,Held since,Released',
-    `${two.deal},https://app.hubspot.com/contacts/${PORTAL}/record/0-3/${two.deal},${two.header},https://app.hubspot.com/contacts/${PORTAL}/record/2-1001/${two.header},H2,2500000,0,"Would set the deal amount to 0; Moves the deal amount by more than 1,000,000",2026-11-01T00:50:00.000Z,`,
+    'Deal ID,Deal link,Quote record ID,Quote link,Quote number,Deal amount now,Quote amount (not applied),Why held,Held since,Released,Gap reason,Reason code,Bucket,Owner,Action',
+    `${two.deal},https://app.hubspot.com/contacts/${PORTAL}/record/0-3/${two.deal},${two.header},https://app.hubspot.com/contacts/${PORTAL}/record/2-1001/${two.header},H2,2500000,0,"Would set the deal amount to 0; Moves the deal amount by more than 1,000,000",2026-11-01T00:50:00.000Z,,Deal amount change held,deal_amount_held,Needs decision,"Industrious, with PatchOps","${reasonAction('deal_amount_held', { dealId: two.deal, from: '2500000', to: '0' })}"`,
   ]);
 
   // The only forms on these pages: sign out, the release form and the cancel buttons.

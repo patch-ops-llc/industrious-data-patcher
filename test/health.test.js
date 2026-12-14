@@ -256,6 +256,12 @@ test('link health: when several rules link the same two objects, the best result
     held: 1,
     noMatch: 1,
     noKey: 1,
+    // One reason per record: where two rules say "nothing to go on", the earlier rule speaks.
+    // A hold speaks before anything else a rule found, so record 4 (held, and failed by the other rule) waits for a decision.
+    reasons: { link_pending: 1, linked: 2, multiple_matches: 2, no_id: 2 },
+    buckets: { healthy: 2, expected: 0, fix_in_epicor: 2, fix_in_hubspot: 0, needs_decision: 2, next_run: 1 },
+    healthy: 2,
+    counted: 7,
   }]);
   // Without a collector (a caller that does not ask for link health) recording is a no-op.
   assert.doesNotThrow(() => outcomeRecorder(undefined, rules[0])('1', 'linked'));

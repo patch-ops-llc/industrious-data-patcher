@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { BUCKETS, DEFAULT_RULE_REASONS, LINKED, normalizeLinkHealth, RULE_REASON_KEYS } from './linkReasons.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -21,6 +22,11 @@ export const DEFAULT_SKIP_BELOW_CUTOFF = 6000;
 // The name the deals held by the deal quote number step are kept under in review_items.
 export const RESERVED_RULE_ID = 'deal_quote_number';
 const DISPLAY_ROLES = ['name', 'firstName', 'lastName', 'email'];
+// Merged records: how many IDs that match no staged record a run looks up in HubSpot (rule option resolveMerged).
+export const DEFAULT_MERGED_LOOKUPS = 2000;
+// What the deal amount and deal quote number steps call the reason a deal is held (linkHealth.reasons).
+const DEFAULT_DEAL_AMOUNT_REASONS = { held: 'deal_amount_held', released: 'deal_amount_released' };
+const DEFAULT_DEAL_QUOTE_NUMBER_REASONS = { multiple_quotes: 'deal_has_multiple_quotes', different_value: 'deal_quote_number_differs', not_a_number: 'quote_number_not_numeric' };
 
 /** True for a real calendar day written YYYY-MM-DD. */
 export function isDay(value) {
@@ -154,6 +160,8 @@ export function normalizeMapping(input) {
     // HubSpot's own objects use createdate; custom objects use hs_createdate.
     obj.createdProperty ??= STANDARD_OBJECT_TYPES.test(String(obj.objectType || '')) ? 'createdate' : 'hs_createdate';
     obj.modifiedProperty ??= 'hs_lastmodifieddate';
+    // Property keys that are left out of the read, instead of failing the run, when the portal does not have them.
+    obj.optional = Array.isArray(obj.optional) ? obj.optional : [];
     if (obj.display && typeof obj.display === 'object') {
       const list = (value) => (Array.isArray(value) ? value : value === undefined || value === null ? [] : [value]);
       obj.display = { ...obj.display, fromSchema: obj.display.fromSchema !== false };
@@ -166,6 +174,11 @@ export function normalizeMapping(input) {
     rule.ifAssociatedElsewhere ??= 'add';
     rule.ifNoMatch ??= 'report';
     rule.label ??= rule.id;
+    // Which reason (linkHealth.reasons) each outcome of this rule stands for.
+    rule.reasons = { ...DEFAULT_RULE_REASONS, ...(rule.reasons && typeof rule.reasons === 'object' && !Array.isArray(rule.reasons) ? rule.reasons : {}) };
+    if (rule.resolveMerged && typeof rule.resolveMerged === 'object' && !Array.isArray(rule.resolveMerged)) {
+      rule.resolveMerged = { maxLookups: DEFAULT_MERGED_LOOKUPS, ...rule.resolveMerged };
+    }
     if (rule.skipBelow && typeof rule.skipBelow === 'object' && !Array.isArray(rule.skipBelow)) {
       rule.skipBelow = { cutoff: DEFAULT_SKIP_BELOW_CUTOFF, ...rule.skipBelow };
     }
@@ -183,6 +196,8 @@ export function normalizeMapping(input) {
       rule.match = [rule.quoteContact.customer, rule.quoteContact.shipTo, rule.quoteContact.contactNumber];
     }
   }
+  mapping.linkHealth = normalizeLinkHealth(mapping.linkHealth);
+  const reasonMap = (given, defaults) => ({ ...defaults, ...(given && typeof given === 'object' && !Array.isArray(given) ? given : {}) });
   mapping.dealAmount = {
     enabled: false,
     header: 'quoteHeader',
@@ -211,6 +226,7 @@ export function normalizeMapping(input) {
       lineAmount: 'amount',
       ...(mapping.dealAmount?.projection || {}),
     },
+    reasons: reasonMap(mapping.dealAmount?.reasons, DEFAULT_DEAL_AMOUNT_REASONS),
   };
   mapping.dealQuoteNumber = {
     // Off unless the mapping switches it on: it writes a property on deals.
@@ -219,6 +235,7 @@ export function normalizeMapping(input) {
     deal: 'deal',
     numbersOnly: true,
     ...(mapping.dealQuoteNumber || {}),
+    reasons: reasonMap(mapping.dealQuoteNumber?.reasons, DEFAULT_DEAL_QUOTE_NUMBER_REASONS),
   };
   const cleanup = mapping.contactCleanup || {};
   mapping.contactCleanup = {
@@ -360,6 +377,91 @@ function checkRule(mapping, rule, problems) {
     checkProperty(mapping, rule.from, 'quoteNumber', `${where}.listQuoteNumber`, problems);
   }
   if (rule.matcher === QUOTE_CONTACT_MATCHER) checkQuoteContact(mapping, rule, problems);
+  if (rule.resolveMerged !== undefined && rule.resolveMerged !== null && rule.resolveMerged !== false) {
+    const merged = rule.resolveMerged;
+    if (typeof merged !== 'object' || Array.isArray(merged) || !merged.property) {
+      problems.push(`${where}.resolveMerged must be { property }, where property is named under objects.${rule.to}.properties and holds the IDs of the records merged into a record`);
+    } else {
+      checkProperty(mapping, rule.to, merged.property, `${where}.resolveMerged`, problems);
+      if (!Number.isInteger(merged.maxLookups) || merged.maxLookups < 0) problems.push(`${where}.resolveMerged.maxLookups must be a whole number, 0 or more`);
+    }
+    if (!matchesRecordId(mapping, rule)) problems.push(`${where}.resolveMerged needs a rule that matches one property onto the record ID (hs_object_id) of the ${rule.to} records`);
+  }
+  checkReasonMap(mapping, rule.reasons, `${where}.reasons`, RULE_REASON_KEYS, problems);
+}
+
+/** True for a rule whose one match key is the HubSpot record ID of the target (a quote's hubspot_deal_id onto the deal). */
+export function matchesRecordId(mapping, rule) {
+  if (rule?.matcher || !Array.isArray(rule?.match) || rule.match.length !== 1) return false;
+  return mapping.objects[rule.to]?.properties?.[rule.match[0]?.to] === 'hs_object_id';
+}
+
+/**
+ * The property that lists the IDs merged into a target record, for a rule
+ * that follows merges (rule option resolveMerged): { property, maxLookups }.
+ * Null for a rule without the option.
+ */
+export function mergedPolicy(mapping, rule) {
+  const cfg = rule?.resolveMerged;
+  if (!cfg || typeof cfg !== 'object' || !matchesRecordId(mapping, rule)) return null;
+  const property = mapping.objects[rule.to]?.properties?.[cfg.property];
+  if (!property || isPlaceholder(property)) return null;
+  return { property, maxLookups: Number.isInteger(cfg.maxLookups) ? cfg.maxLookups : DEFAULT_MERGED_LOOKUPS };
+}
+
+function checkReasonMap(mapping, map, where, keys, problems) {
+  if (!map || typeof map !== 'object' || Array.isArray(map)) {
+    problems.push(`${where} must be an object of reason codes`);
+    return;
+  }
+  for (const [key, code] of Object.entries(map)) {
+    if (key === 'notes') continue;
+    if (keys && !keys.includes(key)) problems.push(`${where}.${key} is not an outcome this rule can report; use one of ${keys.join(', ')}`);
+    else if (typeof code !== 'string' || !mapping.linkHealth.reasons[code] || typeof mapping.linkHealth.reasons[code] !== 'object') {
+      problems.push(`${where}.${key} names the reason "${code}", which is not defined under linkHealth.reasons`);
+    }
+  }
+}
+
+function checkLinkHealth(mapping, problems) {
+  const cfg = mapping.linkHealth;
+  for (const [name, bucket] of Object.entries(cfg.buckets)) {
+    if (!BUCKETS.includes(name)) problems.push(`linkHealth.buckets.${name} is not a bucket; the buckets are ${BUCKETS.join(', ')}`);
+    else if (!bucket || typeof bucket !== 'object' || typeof bucket.label !== 'string' || bucket.label.trim() === '' || typeof bucket.owner !== 'string') {
+      problems.push(`linkHealth.buckets.${name} must be { label, owner }`);
+    }
+  }
+  for (const [code, reason] of Object.entries(cfg.reasons)) {
+    if (code === 'notes') continue;
+    const where = `linkHealth.reasons.${code}`;
+    if (!/^[a-z][a-z0-9_]*$/.test(code)) problems.push(`${where}: a reason code is written in lower case with underscores`);
+    if (!reason || typeof reason !== 'object' || Array.isArray(reason)) {
+      problems.push(`${where} must be { bucket, title, action }`);
+      continue;
+    }
+    if (!BUCKETS.includes(reason.bucket)) problems.push(`${where}.bucket must be one of ${BUCKETS.join(', ')}`);
+    if (typeof reason.title !== 'string' || reason.title.trim() === '') problems.push(`${where}.title must say what the reason is`);
+    if (typeof reason.action !== 'string' || reason.action.trim() === '') problems.push(`${where}.action must say what to do`);
+    if (reason.owner !== undefined && typeof reason.owner !== 'string') problems.push(`${where}.owner must be text`);
+  }
+  if (cfg.reasons[LINKED]?.bucket !== 'healthy') problems.push(`linkHealth.reasons.${LINKED}.bucket must be healthy: a linked record is healthy`);
+  for (const [objectKey, columns] of Object.entries(cfg.columns)) {
+    if (objectKey === 'notes') continue;
+    if (!mapping.objects[objectKey]) {
+      problems.push(`linkHealth.columns: object "${objectKey}" is not defined under objects`);
+      continue;
+    }
+    if (!Array.isArray(columns) || columns.some((c) => !c || typeof c !== 'object' || !c.property)) {
+      problems.push(`linkHealth.columns.${objectKey} must be a list of { property, label }`);
+      continue;
+    }
+    for (const column of columns) checkProperty(mapping, objectKey, column.property, `linkHealth.columns.${objectKey}`, problems);
+  }
+  for (const [key, obj] of Object.entries(mapping.objects)) {
+    for (const propKey of obj.optional) {
+      if (typeof propKey !== 'string' || !obj.properties[propKey]) problems.push(`objects.${key}.optional: "${propKey}" is not defined under objects.${key}.properties`);
+    }
+  }
 }
 
 /**
@@ -421,6 +523,10 @@ export function mappingProblems(mapping, { forCleanup = false } = {}) {
   const active = enabledRules(mapping);
   if (active.length === 0 && !forCleanup) problems.push('no rules are enabled');
   for (const rule of active) checkRule(mapping, rule, problems);
+  checkLinkHealth(mapping, problems);
+  if (active.some((rule) => rule.match?.some((pair) => (mapping.objects[rule.from]?.optional || []).includes(pair.from) || (mapping.objects[rule.to]?.optional || []).includes(pair.to)))) {
+    problems.push('a property a rule matches on cannot be listed as optional');
+  }
 
 
   const deal = mapping.dealAmount;
@@ -439,6 +545,7 @@ export function mappingProblems(mapping, { forCleanup = false } = {}) {
     if (!BACKLOG_MODES.has(deal.backlogLinkedLines)) {
       problems.push(`dealAmount.backlogLinkedLines must be one of ${[...BACKLOG_MODES].join(', ')}`);
     }
+    checkReasonMap(mapping, deal.reasons, 'dealAmount.reasons', ['held', 'released'], problems);
     if (!Number.isFinite(deal.backlogSettleMinutes) || deal.backlogSettleMinutes < 0) {
       problems.push('dealAmount.backlogSettleMinutes must be a number of minutes, 0 or more');
     }
@@ -482,6 +589,7 @@ export function mappingProblems(mapping, { forCleanup = false } = {}) {
     checkProperty(mapping, quoteNumber.header, 'quoteNumber', 'dealQuoteNumber', problems);
     checkProperty(mapping, quoteNumber.deal, 'quoteNumber', 'dealQuoteNumber', problems);
     if (typeof quoteNumber.numbersOnly !== 'boolean') problems.push('dealQuoteNumber.numbersOnly must be true or false');
+    checkReasonMap(mapping, quoteNumber.reasons, 'dealQuoteNumber.reasons', ['multiple_quotes', 'different_value', 'not_a_number'], problems);
   }
 
   if (forCleanup) {

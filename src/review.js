@@ -1,4 +1,5 @@
-import { enabledRules, listedQuoteNumberProperty, QUOTE_CONTACT_MATCHER, quoteContactPolicy, RESERVED_RULE_ID } from './config.js';
+import { enabledRules, isPlaceholder, listedQuoteNumberProperty, QUOTE_CONTACT_MATCHER, quoteContactPolicy, RESERVED_RULE_ID, skipBelowPolicy } from './config.js';
+import { extraColumns, normalizeLinkHealth } from './linkReasons.js';
 import { isBlank } from './util.js';
 
 /**
@@ -24,8 +25,9 @@ export function recordUrl(portalId, objectType, id) {
   return `https://app.hubspot.com/contacts/${portalId}/record/${typeId}/${id}`;
 }
 
-// The reasons a record is on the review list (review_items.status), in the order they are shown.
-export const REVIEW_STATUSES = ['multiple_targets', 'associated_elsewhere', 'no_target', 'missing_key', 'failed'];
+// What a rule found for a record on the review list (review_items.status), in the order they are shown.
+// Why the record is there, and who acts, is its Link Health reason (review_items.reason, linkReasons.js).
+export const REVIEW_STATUSES = ['multiple_targets', 'associated_elsewhere', 'no_target', 'missing_key', 'failed', 'pending', 'skipped'];
 
 // ---- deal quote numbers held for review -----------------------------------
 
@@ -57,9 +59,11 @@ export function dealQuoteNumberHoldText(hold, names = {}) {
 }
 
 export function reviewCatalog(mapping, settings = null) {
+  const linkHealth = mapping.linkHealth?.buckets ? mapping.linkHealth : normalizeLinkHealth(mapping.linkHealth);
   const object = (key) => {
     const obj = mapping.objects[key] || {};
-    return { key, label: obj.label || key, objectType: obj.objectType ?? null };
+    const quoteNumber = obj.properties?.quoteNumber;
+    return { key, label: obj.label || key, objectType: obj.objectType ?? null, hasQuoteNumber: Boolean(quoteNumber) && !isPlaceholder(quoteNumber) };
   };
   const rules = enabledRules(mapping).map((rule) => ({
     id: rule.id,
@@ -69,6 +73,8 @@ export function reviewCatalog(mapping, settings = null) {
     keys: (rule.match || []).map((pair) => mapping.objects[rule.from]?.properties?.[pair.from]).filter(Boolean),
     // The property that holds the quote number, for a rule that lists it with every record (listQuoteNumber).
     quoteNumberProperty: listedQuoteNumberProperty(mapping, rule),
+    // The records the rule leaves out (skipBelow): { property, cutoff }, or null.
+    skip: skipBelowPolicy(mapping, rule, settings),
     // Epicor Quote to Epicor Contact: the cutover date and tie policy in force, shown with its lists.
     ...(rule.matcher === QUOTE_CONTACT_MATCHER ? { quoteContact: quoteContactPolicy(rule, settings) } : {}),
   }));
@@ -77,10 +83,16 @@ export function reviewCatalog(mapping, settings = null) {
   for (const rule of rules) {
     let pair = pairs.find((p) => p.from.key === rule.from.key && p.to.key === rule.to.key);
     if (!pair) {
-      pair = { id: `${rule.from.key}-${rule.to.key}`.replace(/[^A-Za-z0-9_-]/g, ''), from: rule.from, to: rule.to, rules: [] };
+      // columns: what the lists of this line show besides the usual, such as whether a quote is a parts inquiry.
+      pair = { id: `${rule.from.key}-${rule.to.key}`.replace(/[^A-Za-z0-9_-]/g, ''), from: rule.from, to: rule.to, rules: [], columns: extraColumns(linkHealth, rule.from.key) };
       pairs.push(pair);
     }
     pair.rules.push(rule);
+  }
+  // The lists of a line show the quote number of a record that has one, unless the number is the ID every rule of the line matches on.
+  for (const pair of pairs) {
+    const property = mapping.objects[pair.from.key]?.properties?.quoteNumber;
+    pair.quoteNumber = pair.from.hasQuoteNumber && !pair.rules.every((rule) => rule.keys.length === 1 && rule.keys[0] === property);
   }
   const cfg = mapping.dealAmount;
   const dealAmount = cfg?.enabled
@@ -92,6 +104,7 @@ export function reviewCatalog(mapping, settings = null) {
         largeChangeThreshold: cfg.guard?.largeChangeThreshold ?? null,
         percentChangeThreshold: cfg.guard?.percentChangeThreshold ?? null,
       },
+      reasons: cfg.reasons || {},
     }
     : null;
   // The quote number written onto deals: the deals held for review are listed on a page of their own.
@@ -102,7 +115,8 @@ export function reviewCatalog(mapping, settings = null) {
       deal: object(number.deal),
       quoteProperty: mapping.objects[number.header]?.properties?.quoteNumber ?? null,
       dealProperty: mapping.objects[number.deal]?.properties?.quoteNumber ?? null,
+      reasons: number.reasons || {},
     }
     : null;
-  return { portalId: mapping.portalId ?? null, rules, pairs, dealAmount, dealQuoteNumber };
+  return { portalId: mapping.portalId ?? null, rules, pairs, dealAmount, dealQuoteNumber, linkHealth };
 }

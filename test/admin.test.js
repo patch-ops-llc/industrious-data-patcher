@@ -383,7 +383,7 @@ test('admin: the page shows the last run status and never contains a secret, eve
   await h.cleanup();
 });
 
-test('admin: link health shows, for each kind of record, how many are linked to the record their ID matches, as of the last finished run', async () => {
+test('admin: link health shows, for each kind of record, how many are healthy and how many are in each bucket, as of the last finished run', async () => {
   const h = await makeHarness();
   const { fake } = h;
   addQuoteFamily(fake, { quote: 'Q1', customer: 'C1', contactNumber: '1' });
@@ -407,13 +407,13 @@ test('admin: link health shows, for each kind of record, how many are linked to 
   await executeRun(h.ctx({ dryRun: true }), { mode: 'incremental' });
   page = await a.request('GET', '/', { cookie });
   assert.match(card(page.text), /As of the sync finished <span class="nowrap">2026-11-01 00:10 UTC<\/span>\. That was a dry run, so nothing was linked by it\./);
-  assert.match(row(page.text, lines), /<p class="hint">4 records, 3 with an ID\. Matched on <code>epicor_quote_num<\/code>\.<\/p>/);
-  assert.match(row(page.text, lines), /<p class="health-share">0%<\/p>\n<p class="health-count"><strong>0<\/strong> of 3 linked<\/p>/);
+  // Every record counts: the line without an ID is a gap like the one that matches nothing.
+  assert.match(row(page.text, lines), /<p class="hint">4 records\. Matched on <code>epicor_quote_num<\/code>\.<\/p>/);
+  assert.match(row(page.text, lines), /<p class="health-share">0%<\/p>\n<p class="health-count"><strong>0<\/strong> of 4 healthy<\/p>/);
   assert.match(row(page.text, lines), /<rect class="fill" width="0\.00%" height="8"><\/rect>/);
   assert.deepEqual([...row(page.text, lines).matchAll(/<li class="chip (\w+)">(.*?)<\/li>/g)].map((m) => [m[1], m[2]]), [
-    ['warn', '<strong>2</strong> would be linked by a live run'],
-    ['warn', '<strong>1</strong> matches no Quote header'],
-    ['quiet', '<strong>1</strong> has no ID'],
+    ['warn', '<strong>2</strong> Fix in Epicor'],
+    ['quiet', '<strong>2</strong> Next run'],
   ]);
   assert.match(row(page.text, 'IC code <span class="health-to">to</span> Company'), /<p class="health-share">&ndash;<\/p>[\s\S]*No records yet/);
 
@@ -423,15 +423,15 @@ test('admin: link health shows, for each kind of record, how many are linked to 
   page = await a.request('GET', '/', { cookie });
   assert.match(card(page.text), /As of the reconciliation finished <span class="nowrap">2026-11-01 00:40 UTC<\/span>\.<\/p>/);
   assert.doesNotMatch(card(page.text), /dry run|would be linked/);
-  assert.match(row(page.text, lines), /<p class="health-share">66\.6%<\/p>\n<p class="health-count"><strong>2<\/strong> of 3 linked<\/p>/);
-  assert.match(row(page.text, lines), /<svg class="health-bar" role="img" aria-label="66\.6% linked" width="100%" height="8" focusable="false"><rect class="track" width="100%" height="8"><\/rect><rect class="fill" width="66\.67%" height="8"><\/rect><\/svg>/);
+  assert.match(row(page.text, lines), /<p class="health-share">50\.0%<\/p>\n<p class="health-count"><strong>2<\/strong> of 4 healthy<\/p>/);
+  assert.match(row(page.text, lines), /<svg class="health-bar" role="img" aria-label="50\.0% healthy" width="100%" height="8" focusable="false"><rect class="track" width="100%" height="8"><\/rect><rect class="fill" width="50\.00%" height="8"><\/rect><\/svg>/);
   assert.deepEqual([...row(page.text, lines).matchAll(/<li class="chip (\w+)">(.*?)<\/li>/g)].map((m) => [m[1], m[2]]), [
-    ['warn', '<strong>1</strong> matches no Quote header'],
-    ['quiet', '<strong>1</strong> has no ID'],
+    ['warn', '<strong>2</strong> Fix in Epicor'],
   ]);
-  assert.match(row(page.text, tasks), /<p class="health-share good">100%<\/p>\n<p class="health-count"><strong>1<\/strong> of 1 linked<\/p>/);
+  assert.match(row(page.text, tasks), /<p class="health-share good">100%<\/p>\n<p class="health-count"><strong>1<\/strong> of 1 healthy<\/p>/);
   assert.match(row(page.text, tasks), /<rect class="fill good" width="100\.00%" height="8"><\/rect>/);
-  assert.deepEqual([...row(page.text, tasks).matchAll(/<li class="chip (\w+)">(.*?)<\/li>/g)].map((m) => [m[1], m[2]]), [['good', 'Every record is linked']]);
+  assert.deepEqual([...row(page.text, tasks).matchAll(/<li class="chip (\w+)">(.*?)<\/li>/g)].map((m) => [m[1], m[2]]), [['good', 'Every record is healthy']]);
+  assert.match(card(page.text), /The percentage is healthy records over all records except the expected ones\./);
   // The figures are the run's own: linked is what it found in place plus what it created.
   const rule = h.rule(live, 'lines_to_header');
   assert.equal(rule.alreadyAssociated + rule.created, 2);
@@ -450,6 +450,7 @@ test('admin: link health shows, for each kind of record, how many are linked to 
   assert.match(page.text, /<span class="badge info">Running<\/span>/);
   assert.equal(card(page.text), liveCard);
 
+  // A run stored before the buckets existed is shown as it was counted then.
   // Large numbers, a record without an ID next to a full score, a limited run, and text that must be escaped.
   fake.advance(30);
   const crafted = {
@@ -480,6 +481,32 @@ test('admin: link health shows, for each kind of record, how many are linked to 
   assert.match(text, /<p class="hint">12,873 records, 11,058 with an ID\. Matched on <code>quote_id<\/code>\.<\/p>/);
   assert.match(text, /<p class="health-share good">100%<\/p>\n<p class="health-count"><strong>11,058<\/strong> of 11,058 linked<\/p>/);
   assert.match(text, /<li class="chip good">Every record with an ID is linked<\/li>\n<li class="chip quiet"><strong>1,815<\/strong> have no ID<\/li>/);
+
+  // By bucket: expected records are left out of the percentage, the percentage is rounded down, and 100% needs every counted record.
+  fake.advance(30);
+  const bucketed = {
+    ...crafted,
+    runId: 'bucketed',
+    limit: null,
+    startedAt: new Date(fake.clock).toISOString(),
+    finishedAt: new Date(fake.clock + 60_000).toISOString(),
+    health: [
+      { from: 'x', to: 'y', fromLabel: 'Line <b>item</b>', toLabel: 'Quote', rules: ['r'], keys: ['a<i>'], records: 29838, reasons: { linked: 29837, no_match: 1 }, buckets: { healthy: 29837, expected: 0, fix_in_epicor: 1, fix_in_hubspot: 0, needs_decision: 0, next_run: 0 } },
+      { from: 'p', to: 'q', fromLabel: 'Task', toLabel: 'Quote', rules: ['s'], keys: ['quote_id'], records: 12873, reasons: { linked: 11045, skipped: 1828 }, buckets: { healthy: 11045, expected: 1828, fix_in_epicor: 0, fix_in_hubspot: 0, needs_decision: 0, next_run: 0 } },
+      { from: 'm', to: 'n', fromLabel: 'Quote', toLabel: 'Deal', rules: ['t'], keys: ['deal_id'], records: 10, reasons: { linked: 4, link_pending: 3, some_new_code: 3 }, buckets: { healthy: 4, expected: 0, fix_in_epicor: 0, fix_in_hubspot: 3, needs_decision: 0, next_run: 3 } },
+    ],
+  };
+  await insertRun(h.db, bucketed);
+  await finishRun(h.db, bucketed, { compact: bucketed });
+  const byBucket = card((await a.request('GET', '/', { cookie })).text);
+  assert.match(byBucket, /<p class="health-share">99\.9%<\/p>\n<p class="health-count"><strong>29,837<\/strong> of 29,838 healthy<\/p>/);
+  assert.match(byBucket, /<p class="hint">12,873 records, 1,828 expected and left out of the percentage\. Matched on <code>quote_id<\/code>\.<\/p>/);
+  assert.match(byBucket, /<p class="health-share good">100%<\/p>\n<p class="health-count"><strong>11,045<\/strong> of 11,045 healthy<\/p>/);
+  assert.match(byBucket, /<li class="chip good">Every counted record is healthy<\/li>\n<li class="chip quiet"><strong>1,828<\/strong> Expected<\/li>/);
+  // This page has no mapping, so it shows the buckets the run counted.
+  assert.match(byBucket, /<p class="health-share">40\.0%<\/p>\n<p class="health-count"><strong>4<\/strong> of 10 healthy<\/p>/);
+  assert.match(byBucket, /<li class="chip warn"><strong>3<\/strong> Fix in HubSpot<\/li>\n<li class="chip quiet"><strong>3<\/strong> Next run<\/li>/);
+  assert.doesNotMatch(byBucket, /<b>|<i>/);
 
   // The bars are drawn without inline styles or scripts, which the page's security policy does not allow.
   const everything = a.bodies.join('\n');

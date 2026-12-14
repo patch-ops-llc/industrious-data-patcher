@@ -316,6 +316,9 @@ button.quiet:hover { border-color: var(--ink); background: var(--ink); color: #f
 .chip.quiet { color: var(--muted); }
 .chip a { color: inherit; font-weight: inherit; text-decoration-color: currentColor; text-decoration-thickness: 1px; }
 .chip a:hover { text-decoration-thickness: 2px; }
+.filters { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; margin: 10px 0; font-size: 13.5px; }
+.filters-label { color: var(--muted); }
+.filters strong { color: var(--ink); }
 .health + .hint { margin-top: 14px; }
 
 /* ---- review ---------------------------------------------------------------- */

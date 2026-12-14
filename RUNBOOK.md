@@ -14,6 +14,7 @@ The service works only in HubSpot. It does not connect to Epicor or Jitterbit. I
 - A run copies the records created or modified in HubSpot since the previous run (minus a five-minute overlap) into the staging database, then matches every record in staging. A record that misses an association on one run is picked up on the next.
 - Once every `FULL_REFRESH_HOURS` (default 24) a run copies everything again and re-reads every association from HubSpot. This is what notices records deleted or merged in HubSpot and associations removed by hand.
 - A run also copies an object in full when the mapping names a property its last full copy did not read (the first run after a deploy that adds a property, for example). That happens once per added property; the run after it is incremental again.
+- After the copy, every run reads by ID the deal IDs on quotes that the staging copy cannot place, to follow merged deals (at most 2000 a run; an ID HubSpot does not return is read again once a day). See "Link Health: reasons, buckets and who acts".
 
 ## Railway setup
 
@@ -39,8 +40,8 @@ On a deploy the old copy is told to stop and is given two minutes to finish its 
 
 ## Where to look
 
-- **Admin page** (the service's public address): link health (how many records of each type are linked to the record their ID matches, with the share as a percentage), status and counts of the last run, "Sync now", the schedule, alert settings, test alert, and changing the page's password. Under **Review**: the records that are held for review, unmatched or without an ID, per kind of record, each with a link that opens it in HubSpot and a CSV download, the deal amount changes the guard holds, which can be released there, and the deals whose quote number the service did not write ("Deal quote numbers"), with a download of every quote number it has written. The lists are as the last live run left them.
-- **Service log:** JSON lines in Railway under the service. Each run logs `run started`, one `rule processed` line per association with its counts, a `quote contacts processed` line for Epicor Quote to Epicor Contact (`evaluated`, `skippedBlankOrZero`, `alreadyLinked`, `linked` or `wouldLink`, `heldForReview`, `unmatched`, `cutoverDate`, `tiePolicy`), one `link health` line per kind of record (`records`, `withKey`, `linked`, `pending`, `failed`, `held`, `noMatch`, `noKey`, and for Epicor Task to Epicor Quote `skipped` and `skip`), `deal amounts processed`, `deal quote numbers processed` (`dealsWithQuote`, `inSync`, `written` or `planned`, `heldCount`, `heldByReason`, `failed`), and `run finished` with the status. The `rule processed` line of `tasks_to_header` carries `skipped` and `skip` (the property and the cutoff).
+- **Admin page** (the service's public address): link health (per kind of record, the percentage that is healthy and the number of records in each bucket: Expected, Fix in Epicor, Fix in HubSpot, Needs decision, Next run), status and counts of the last run, "Sync now", the schedule, alert settings, test alert, and changing the page's password. Under **Review**: every record that is not linked, per kind of record, with its reason, its owner and what to do, a filter per bucket, a link that opens the record in HubSpot and a CSV download, the deal amount changes the guard holds, which can be released there, and the deals whose quote number the service did not write ("Deal quote numbers"), with a download of every quote number it has written. The lists are as the last live run left them.
+- **Service log:** JSON lines in Railway under the service. Each run logs `run started`, one `rule processed` line per association with its counts, a `quote contacts processed` line for Epicor Quote to Epicor Contact (`evaluated`, `skippedBlankOrZero`, `alreadyLinked`, `linked` or `wouldLink`, `heldForReview`, `unmatched`, `cutoverDate`, `tiePolicy`), one `link health` line per kind of record (`records`, `withKey`, `linked`, `pending`, `failed`, `held`, `noMatch`, `noKey`, `healthy`, `counted`, `buckets`, and for Epicor Task to Epicor Quote `skipped` and `skip`), a `merged records looked up` line when deal IDs were read by ID (`lookedUp`, `survivors`, `foundAsIs`, `notFound`, `notLookedUp`), `deal amounts processed`, `deal quote numbers processed` (`dealsWithQuote`, `inSync`, `written` or `planned`, `heldCount`, `heldByReason`, `failed`), and `run finished` with the status. The `rule processed` line of `tasks_to_header` carries `skipped` and `skip` (the property and the cutoff).
 - **Last report:** `node src/cli.js report` in a shell on the service (`railway ssh`), or `report <run id>` for an earlier run.
 - **Staging database** (Railway's data view, or any Postgres client):
 
@@ -54,8 +55,23 @@ SELECT h->>'fromLabel' AS records_of, h->>'toLabel' AS linked_to, h->>'records' 
 FROM (SELECT summary FROM runs WHERE finished_at IS NOT NULL AND jsonb_typeof(summary->'health') = 'array' ORDER BY started_at DESC LIMIT 1) r,
      jsonb_array_elements(r.summary->'health') h;
 
+-- link health per line and bucket, as the last finished run found it
+SELECT h->>'fromLabel' AS records_of, h->>'toLabel' AS linked_to, h->>'records' AS records, h->'buckets' AS buckets, h->'reasons' AS reasons
+FROM (SELECT summary FROM runs WHERE finished_at IS NOT NULL AND jsonb_typeof(summary->'health') = 'array' ORDER BY started_at DESC LIMIT 1) r,
+     jsonb_array_elements(r.summary->'health') h;
+
 -- what is waiting for a person, by association and reason
 SELECT rule_id, status, count(*) FROM review_items WHERE resolved_at IS NULL GROUP BY 1, 2 ORDER BY 1, 2;
+
+-- the same by Link Health reason code (the bucket, owner and action of a code are in config/mapping.json, linkHealth.reasons)
+SELECT rule_id, reason, count(*) FROM review_items WHERE resolved_at IS NULL AND rule_id <> 'deal_quote_number' GROUP BY 1, 2 ORDER BY 1, 3 DESC;
+
+-- the records of one reason, with the values its action sentence is filled in with
+SELECT hubspot_id, match_key, detail, vars->>'quoteNumber' AS quote_number, vars->>'partsInquiry' AS parts_inquiry, first_seen_at
+FROM review_items WHERE reason = 'quote_without_deal' AND resolved_at IS NULL ORDER BY first_seen_at;
+
+-- deal IDs on quotes that HubSpot did not return when read by ID (deleted, or never a deal), and when each was last read
+SELECT hubspot_id AS deal_id, looked_up_at FROM merged_lookups WHERE object_key = 'deal' ORDER BY looked_up_at DESC;
 
 -- quotes held because their quote number is on more than one deal
 SELECT hubspot_id, match_key, detail FROM review_items
@@ -147,12 +163,14 @@ Why a record was not associated (`review_items.status`, and the unresolved CSV o
 | Reason | Meaning | What happens |
 | --- | --- | --- |
 | `no_target` | No record with that Epicor ID exists in HubSpot. For the quote number rule: the quote has no deal at all. For Epicor Quote to Epicor Contact: no Epicor Contact carries the quote's contact number for its customer at customer level or on its ship-to (`context.reason` says whether the number exists on another ship-to, is not on that customer, or the customer has no contacts) | Matched again every run; linked when the other record arrives |
-| `missing_key` | The Epicor ID on the record is blank (or `0`). Not used for Epicor Quote to Epicor Contact: a quote whose contact number is blank or `0` names no contact, is counted as skipped and is not listed | Picked up when the record gets its ID |
+| `missing_key` | The Epicor ID on the record is blank (or `0`). For Epicor Quote to Epicor Contact: the quote's contact number is blank or `0`, or it has no customer number, so it names no contact | Picked up when the record gets its ID |
 | `multiple_targets` | The ID matches more than one record (for example a quote number typed on two deals). For Epicor Quote to Epicor Contact: more than one contact fits the quote (`context.reason`: `both_before_cutover`, `both_no_quote_date`, `duplicate_contacts`) | Held for review. Fix the duplicate in HubSpot and the next run links it. For contacts see "Epicor Quote to Epicor Contact" below |
 | `associated_elsewhere` | Already associated to a different record than its ID points to. Only appears for a rule set to `ifAssociatedElsewhere: "skip"`; no shipped rule is, they add the matching record next to the existing one | Held for review; nothing is changed |
 | `failed` | HubSpot rejected the write | Tried again next run |
+| `pending` | Not linked yet, and it can be: the run was limited (`--limit`), or the record is waiting for a write of this run to show (a deal getting its quote number) | Linked by the next live run |
+| `skipped` | Left out by the rule: an Epicor Task whose `key1` is a number below 6000 | Nothing. Listed under the bucket Expected so the number can be checked; not in the percentage |
 
-An Epicor Task whose `key1` is a number below 6000 has no reason here: it is skipped, not evaluated, and is never on the list.
+The status says what the rule found. Who acts and what to do is the **reason code** next to it (`review_items.reason`): see "Link Health: reasons, buckets and who acts". A record is on the list once per line (pair of record types), under the rule that gives its primary reason.
 
 Why a deal's quote number was not written (`review_items` with `rule_id = 'deal_quote_number'`, and the `-deal-quote-numbers.csv` of a report):
 
@@ -184,7 +202,15 @@ After changing a Resend or Slack variable, use "Send test alert" to confirm deli
 
 **The review list keeps growing.** Records are arriving whose parent never arrives (for example lines for quotes that are not in HubSpot), or quote numbers are being typed on more than one deal. Use the queries above, or the unresolved CSV from a `reconcile` dry run.
 
-**The task counts dropped.** Expected from 2026-12-02. Epicor Tasks whose `key1` is a number below 6000 are no longer evaluated, so they are gone from "No match found", "Blank Epicor ID" and the Review lists of Epicor Task to Epicor Quote, and from the percentage in Link health. The number left out is shown everywhere the counts are: "skipped" in the run report and under Last run, and the chip "skipped: `key1` below 6000" in Link health. The portal read of 2026-12-02 found 1,828 such tasks. If the skipped count is far from that, look at the tasks with the query above. A task with a blank `key1`, or one that is not a number, is still evaluated and still listed when it has a problem. See "The client review changes of 2026-12-02".
+**The task counts dropped.** Expected from 2026-12-02. Epicor Tasks whose `key1` is a number below 6000 are no longer evaluated, so they are gone from "No match found" and "Blank Epicor ID", and from the percentage in Link health. The number left out is shown everywhere the counts are: "skipped" in the run report and under Last run, and the chip "Expected" in Link health, which opens the list of those tasks. The portal read of 2026-12-02 found 1,828 such tasks. If the skipped count is far from that, look at the tasks with the query above. A task with a blank `key1`, or one that is not a number, is still evaluated and still listed when it has a problem. See "The client review changes of 2026-12-02".
+
+**A Link Health line is below 100%.** Choose the chip of a bucket on the line, or open Review. Every record there has a reason, an owner and an action. Fix in Epicor and Fix in HubSpot are for Industrious to correct at the source; the record leaves the list on the first live run after the correction has reached HubSpot. Needs decision waits for a person to choose. Next run needs nothing: if a record is still in Next run after two live runs, look at the run report for a failed write (`link_failed`) or a limit. The table of reasons is under "Link Health: reasons, buckets and who acts".
+
+**A Link Health percentage went down after the deploy of 2026-12-14.** Expected. Records without an ID (a quote with no deal ID, a quote that names no contact, a line without a quote number) used to be left out of the percentage and now count, each in the bucket of its reason. Only the bucket Expected is left out. Nothing changed in HubSpot.
+
+**A reason is in the wrong bucket, or has the wrong owner or wording.** Change it under `linkHealth` in `config/mapping.json` and deploy; see "Changing a bucket, an owner or an action" below. No code change.
+
+**A record shows "Not classified yet" or "No reason is mapped".** "Not classified yet": the row was on the list before the deploy of 2026-12-14 and gets its reason on the first live run. "No reason is mapped" (`unclassified`), or a reason code followed by "(not in the mapping)": the row carries a reason code that `linkHealth.reasons` no longer has, usually after a reason was renamed or removed in the mapping. Put the reason back, or wait for the next live run to give the record its current one.
 
 **A deal did not get its quote number.** Open Review, "Deal quote numbers". If the deal is listed, the reason is there: it has more than one Epicor Quote, it already carries a different number, or the quote number is not a number. If it is not listed: the deal has no Epicor Quote associated; or the quote's own `quote_number` is blank or `0`; or the association was made in HubSpot (by hand or by a workflow) since the last full refresh, in which case the deal is picked up by the first run after the next refresh (every `FULL_REFRESH_HOURS`, 24) or by a `reconcile`; or the service is in dry run; or `dealQuoteNumber.enabled` is `false`.
 
@@ -236,7 +262,7 @@ The rule `quote_to_epicor_contact` links each Epicor Quote to the one Epicor Con
 
 | The quote | Result |
 | --- | --- |
-| Contact number blank or `0`, or no customer number | Skipped and counted. Not a problem, not on the Review list |
+| Contact number blank or `0`, or no customer number | Skipped and counted: nothing is matched or linked. In Link Health it is a gap, bucket Fix in Epicor (`quote_contact_number_blank`: "Add the contact to the quote in Epicor."; `quote_customer_number_blank`), and on the Review list |
 | Only a customer-level contact has that number (no ship-to number on the contact) | Linked to it, also when the quote has a ship-to |
 | Only a contact on the quote's ship-to has that number | Linked to it |
 | Both exist, quote dated on or after the cutover date (2025-01-01) | Linked to the customer-level contact |
@@ -277,7 +303,7 @@ Three changes, described in full in the README section "Changes from the client 
 
 | The task's `key1` | Result |
 | --- | --- |
-| A plain number below 6000 (`5999`, `0`, `5999.9`) | Skipped. Not matched, not counted as no match, no ID or held, not on the Review list, its associations left as they are |
+| A plain number below 6000 (`5999`, `0`, `5999.9`) | Skipped. Not matched, not counted as no match, no ID or held, its associations left as they are. In Link Health: bucket Expected (`task_key1_below_cutoff`), left out of the percentage, listed on the Review page under Expected |
 | `6000` or more | Evaluated as before |
 | Blank | Evaluated as before |
 | Not a plain number (`WL-10-8809127`, `5,999`) | Evaluated as before |
@@ -310,6 +336,100 @@ Three changes, described in full in the README section "Changes from the client 
 **Deploying this change (migration 008).** The pre-deploy step applies `008_deal_quote_numbers.sql`, which adds the table `deal_quote_number_writes` and changes no existing row. The first run after the deploy reads every Epicor Task from HubSpot in full once, because the tasks in staging do not carry `key1` yet. If the service is live (`DRY_RUN=false`), that first run also writes the quote number onto every deal that qualifies: the portal read of 2026-12-02 found about 4,487 associated deals with one quote and a blank `quote_num`, and 44 that carry a different number, which will be held. Each write is a modification of the deal in HubSpot, so a HubSpot workflow triggered by `quote_num` would fire for those deals. To look before it writes: set `DRY_RUN=true` on the service before approving the deploy, let it make a run, read Last run and the report (`node src/cli.js report`; the "Deal quote numbers" section gives the number that would be written and lists the deals that would be held), run `node src/cli.js preflight` to confirm `key1` and `quote_num` against the portal, then set `DRY_RUN=false` again.
 
 **What to expect in the numbers.** Epicor Task to Epicor Quote: about 1,828 tasks move out of the unmatched and no-ID counts into "skipped". Epicor Quote to Deal: quotes that have a deal which neither their deal ID nor a typed quote number led to count as linked from the run after their deal gets its number. The quotes on the "no match" list of the quote number rule have no deal at all, so nothing is written for them and that list does not shrink because of this change.
+
+## Link Health: reasons, buckets and who acts
+
+Added 2026-12-14; described in full in the README section "Link Health reasons". The aim is that every Link Health line reads 100% healthy, or every gap says why and who acts.
+
+**How to read it.** Every record is in exactly one bucket per line. The percentage is healthy records over all records except the ones in Expected.
+
+| Bucket | Who acts (as shipped) | What it means for the operator |
+| --- | --- | --- |
+| Healthy | No one | Linked |
+| Expected | No one | Left out by agreement (tasks with `key1` below 6000). Not in the percentage |
+| Fix in Epicor | Industrious (Epicor) | The value on the record is wrong or missing in Epicor. Send the list (CSV download) to whoever maintains Epicor |
+| Fix in HubSpot | Industrious (HubSpot) | A record is missing or duplicated in HubSpot (a quote with no deal, a customer with no company) |
+| Needs decision | Industrious, with PatchOps | The service will not choose: a quote number on two deals, a contact tie, a held deal amount |
+| Next run | The service | Nothing to do. The next live run links it |
+
+The owners are roles as shipped. Put the names of the people who act in `linkHealth.buckets.<bucket>.owner`.
+
+**Where to see it.** Link health on the admin page (a chip per bucket on each line; a chip opens the records). Review (totals per bucket, and per line a filter per bucket and a row per reason). Every list and CSV has the columns Reason, Owner and Action; the CSVs keep their earlier columns and add `Gap reason, Reason code, Bucket, Owner, Action`, and for Epicor Quotes `Parts inquiry`. Every run report, dry or live, has a "Link health" section with the same counts, and a `-gaps.csv` with one row per record that is not healthy. After a dry run the Review lists are as the last live run left them; use the report and the gaps CSV of the dry run.
+
+**Reason, bucket, owner and action** (as shipped, from `linkHealth.reasons` in `config/mapping.json`; `{...}` is filled in from the record):
+
+| Reason code | Means | Bucket | Owner | Action |
+| --- | --- | --- | --- | --- |
+| `linked` | Linked | Healthy | No one | No action. |
+| `skipped` | Left out by the rule | Expected | No one | No action. |
+| `task_key1_below_cutoff` | Task Key1 is below the cutoff | Expected | No one | No action. Tasks whose Key1 is below {cutoff} are left out by agreement. |
+| `no_id` | No ID on the record | Fix in Epicor | Industrious (Epicor) | Add the missing ID ({key}) to this {fromLabel} in Epicor. |
+| `no_match` | The ID matches no record | Fix in Epicor | Industrious (Epicor) | No {toLabel} carries {key}. Check the ID on this {fromLabel} in Epicor, and that the {toLabel} reached HubSpot. |
+| `deal_id_not_a_record_id` | HubSpot deal id is not a record id | Fix in Epicor | Industrious (Epicor) | Correct or clear the HubSpot deal id on quote {quoteNumber} in Epicor. |
+| `deal_id_not_found` | HubSpot deal id points at no deal (deleted, or never a deal) | Fix in Epicor | Industrious (Epicor) | Correct or clear the HubSpot deal id on quote {quoteNumber} in Epicor. |
+| `quote_contact_number_blank` | Quote names no contact (contact number blank or 0) | Fix in Epicor | Industrious (Epicor) | Add the contact to the quote in Epicor. |
+| `quote_customer_number_blank` | Quote has no customer number | Fix in Epicor | Industrious (Epicor) | Add the customer to quote {quoteNumber} in Epicor. |
+| `contact_not_in_hubspot` | Contact number not found for the customer | Fix in Epicor | Industrious (Epicor) | Quote {quoteNumber} names contact {quoteContactNumber} of customer {customerNumber}, and no Epicor Contact carries that number. Correct the contact on the quote in Epicor, or check that the contact syncs to HubSpot. |
+| `contact_on_other_ship_to` | Contact exists only on another ship-to | Fix in Epicor | Industrious (Epicor) | Contact {quoteContactNumber} of customer {customerNumber} exists only on another ship-to than the one on quote {quoteNumber} ({shipTo}). Correct the contact or the ship-to on the quote in Epicor. |
+| `customer_has_no_epicor_contacts` | Customer has no Epicor Contact in HubSpot | Fix in Epicor | Industrious (Epicor) | Customer {customerNumber} has no Epicor Contact in HubSpot. Check that the customer's contacts exist in Epicor and sync to HubSpot. |
+| `line_quote_missing` | Line's quote is missing in HubSpot | Fix in Epicor | Industrious (Epicor) | Quote {quoteNumber} is not in HubSpot. Check the quote in Epicor so that it syncs to HubSpot. |
+| `line_quote_number_blank` | Line has no quote number | Fix in Epicor | Industrious (Epicor) | Add the quote number to this quote line in Epicor. |
+| `task_quote_missing` | Task's quote is missing in HubSpot | Fix in Epicor | Industrious (Epicor) | Quote {quoteNumber} is not in HubSpot. Check the quote in Epicor so that it syncs to HubSpot. |
+| `ic_code_customer_id_blank` | IC code has no customer ID | Fix in Epicor | Industrious (Epicor) | Add the customer to this IC code in Epicor. |
+| `quote_without_deal` | Quote has no deal | Fix in HubSpot | Industrious (HubSpot) | Create the deal for this quote. |
+| `quote_company_missing` | Quote's customer has no company | Fix in HubSpot | Industrious (HubSpot) | Create or sync the company for customer number {customerNumber} in HubSpot: no company carries customer ID {customerId} (quote {quoteNumber}). It usually means the customer never reached HubSpot. |
+| `quote_customer_id_blank` | Quote has no customer ID, so no company | Fix in HubSpot | Industrious (HubSpot) | Quote {quoteNumber} carries no customer ID, so it has no company. Check that customer number {customerNumber} reached HubSpot and that the quote carries its customer ID. |
+| `ic_code_company_missing` | IC code's customer has no company | Fix in HubSpot | Industrious (HubSpot) | Create or sync the company for customer {customerId} in HubSpot: no company carries that Epicor customer ID. It usually means the customer never reached HubSpot. |
+| `quote_number_on_multiple_quotes` | Quote number is on more than one Epicor Quote | Fix in HubSpot | Industrious (HubSpot) | Quote number {quoteNumber} is on more than one Epicor Quote record ({targets}). Remove or merge the duplicate in HubSpot. |
+| `customer_on_multiple_companies` | Customer ID is on more than one company | Fix in HubSpot | Industrious (HubSpot) | Customer ID {customerId} is on more than one company ({targets}). Merge the duplicate companies in HubSpot. |
+| `contact_duplicate` | Duplicate Epicor Contact records | Fix in HubSpot | Industrious (HubSpot) | More than one Epicor Contact carries contact {quoteContactNumber} of customer {customerNumber} ({targets}). Remove the duplicate in HubSpot. |
+| `multiple_matches` | The ID matches more than one record | Needs decision | Industrious, with PatchOps | More than one {toLabel} carries {key} ({targets}). Decide which one is right, then make the ID unique or link the right one by hand. |
+| `linked_elsewhere` | Linked to a different record | Needs decision | Industrious, with PatchOps | This {fromLabel} is linked to {toLabel} {parents}, not to the one its ID matches ({targets}). Decide which one is right. |
+| `deal_amount_held` | Deal amount change held | Needs decision | Industrious, with PatchOps | Decide whether deal {dealId} should take the quote amount {to} (it carries {from} now). Release the change on the Review page, or leave it held. |
+| `deal_has_multiple_quotes` | Deal has more than one quote and no quote number | Needs decision | Industrious, with PatchOps | Deal {dealId} has more than one quote (quote numbers {quoteNumbers}). Decide which quote number the deal should carry and set quote_num on the deal in HubSpot. |
+| `deal_quote_number_differs` | Deal carries a different quote number | Needs decision | Industrious, with PatchOps | Deal {dealId} carries quote_num {dealValue}, which is not the number of its quote ({quoteNumbers}). Decide which is right, then correct quote_num on the deal or the association. |
+| `quote_number_not_numeric` | Quote number is not a number | Needs decision | Industrious, with PatchOps | Quote number {quoteNumbers} is not a number, so it cannot be written to quote_num on deal {dealId}. Decide whether the quote number is right in Epicor. |
+| `unclassified` | No reason is mapped for this record | Needs decision | PatchOps | PatchOps adds a reason for this case to the mapping. |
+| `quote_number_on_multiple_deals` | Quote number is on more than one deal | Needs decision | Industrious, with PatchOps | Quote number {quoteNumber} is on more than one deal ({targets}). Decide which deal the quote belongs to, then clear the quote number on the other deals or link the quote by hand. |
+| `deal_link_unconfirmed` | Quote is on a deal that neither ID confirms | Needs decision | Industrious, with PatchOps | Quote {quoteNumber} is on deal {parents}, but the quote carries no HubSpot deal id and the deal does not carry its quote number. Decide whether it is the right deal, then set the quote number on the deal or the HubSpot deal id on the quote in Epicor. |
+| `contact_tie_before_cutover` | Contact exists at customer level and on the ship-to; quote is before the cutover | Needs decision | Industrious, with PatchOps | Decide which Epicor Contact quote {quoteNumber} should carry, the customer-level one or the ship-to one ({targets}), then link it to the quote in HubSpot. |
+| `contact_tie_no_quote_date` | Contact exists at customer level and on the ship-to; quote has no usable date | Needs decision | Industrious, with PatchOps | Decide which Epicor Contact quote {quoteNumber} should carry, the customer-level one or the ship-to one ({targets}), then link it to the quote in HubSpot. |
+| `task_quote_number_blank` | Task has no quote number | Needs decision | Industrious, with PatchOps | Decide whether this task belongs to a quote. If it does, add the quote number to the task in Epicor; if it does not, nothing is needed. |
+| `link_pending` | Not linked yet, and it can be | Next run | The service | No action. The service links it on its next live run. |
+| `link_failed` | HubSpot refused the link | Next run | PatchOps | No action for Industrious. The service tries again on its next run; PatchOps looks at the error if it stays. |
+| `deal_amount_released` | Deal amount change released | Next run | The service | No action. The next live run sets deal {dealId} to {to}. |
+| `merged_deal_link_pending` | HubSpot deal id points at a merged deal; the surviving deal is not linked yet | Next run | The service | No action. The HubSpot deal id on quote {quoteNumber} is a deal that was merged; the service links the surviving deal ({targets}) on its next live run. |
+| `deal_quote_number_pending` | Deal is getting the quote number written | Next run | The service | No action. The service writes quote number {quoteNumber} onto deal {parents}; the run after that counts the quote as linked. |
+
+**The deal ID on a quote.**
+
+| `hubspot_deal_id` on the quote | Result |
+| --- | --- |
+| Blank, and the quote has no deal | `quote_without_deal`, Fix in HubSpot: "Create the deal for this quote." Parts inquiries included; the column "Parts inquiry" (`parts_inquiry_y_n`) is there to filter them |
+| Blank, and the quote has a deal that does not carry its quote number | `deal_link_unconfirmed`, Needs decision. `deal_quote_number_pending` (Next run) when the service is writing the number onto that deal |
+| Not a number | `deal_id_not_a_record_id`, Fix in Epicor |
+| A number that is no deal (deleted, or never one) | `deal_id_not_found`, Fix in Epicor |
+| A deal that was merged into another, and the quote is on the surviving deal | Healthy |
+| A deal that was merged into another, and the quote is not on the surviving deal | `merged_deal_link_pending`, Next run. A live run adds the association to the surviving deal; nothing is removed |
+| The quote number is typed on more than one deal | `quote_number_on_multiple_deals`, Needs decision, also when the deal ID links the quote to one of them |
+
+**Merged deals.** The surviving deal lists the IDs merged into it (`hs_merged_object_ids`), and the deal ID rule matches those too. Deal IDs that the staging copy cannot place are read from HubSpot by ID in every run, dry or live, before the rules run, at most 2000 a run (`rules.header_to_deal.resolveMerged.maxLookups`); the run report says how many were read, how many were merged, and how many do not exist. The ones that do not exist are kept in `merged_lookups` and read again once per `FULL_REFRESH_HOURS` (24). A deleted deal and a number that never was a deal cannot be told apart; both are `deal_id_not_found`.
+
+**Changing a bucket, an owner or an action.** Edit `linkHealth` in `config/mapping.json` and deploy. No code change and no database change.
+
+- Another bucket for a reason: `linkHealth.reasons.<code>.bucket`, one of `healthy`, `expected`, `fix_in_epicor`, `fix_in_hubspot`, `needs_decision`, `next_run`. A reason moved to `expected` leaves the percentage.
+- Another owner: `linkHealth.buckets.<bucket>.owner` for the whole bucket, or `owner` on one reason.
+- Another sentence: `linkHealth.reasons.<code>.action`.
+- The admin page uses the new mapping for the records already listed, from the moment the deploy is up. Reports use it from the next run.
+- The service refuses to start, with a message naming the entry, when a reason names a bucket that does not exist, a rule names a reason that is not under `linkHealth.reasons`, or `linked` is moved out of `healthy`.
+
+**Deploying this change (migration 009).** The pre-deploy step applies `009_link_health_reasons.sql`: two columns on `review_items` (`reason`, `vars`), an index, and the table `merged_lookups`. No existing row is changed. On the first run after the deploy:
+
+- Every Epicor Quote and every Deal is read in full once, because `parts_inquiry_y_n` and `hs_merged_object_ids` were not copied before. About as long as the 24-hourly refresh.
+- The deal IDs on quotes that match no deal are read by ID (one batch request per 100 IDs, at most 2000 IDs).
+- If the service is live (`DRY_RUN=false`), that run adds the association to the surviving deal for quotes that carry a merged deal's ID, and rewrites the Review list: one row per record and line, with the reason. Tasks with `key1` below 6000 and quotes that name no contact appear on it, under Expected and Fix in Epicor.
+- Percentages drop on lines that have records without an ID; see "Common situations".
+- Neither new property has been checked against the portal. Both are optional: if `parts_inquiry_y_n` is not the property's name the column is empty, and if `hs_merged_object_ids` cannot be read, merged deals are not followed and such quotes read `deal_id_not_found`. Run `node src/cli.js preflight`; it reports each optional property as present or "left out of the read". To look before the service writes, set `DRY_RUN=true` before approving the deploy, let it make a run, and read the "Link health" section of the report (`node src/cli.js report`).
 
 ## The one-time contact cleanup (Item B2): switched off
 

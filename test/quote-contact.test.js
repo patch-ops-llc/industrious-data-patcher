@@ -9,6 +9,7 @@ import { runContactCleanup } from '../src/engine/contactCleanup.js';
 import { displayLabel, resolveDisplay } from '../src/engine/display.js';
 import { clean, contactIndex, contactNumberKey, customerKey, quoteDay, resolveQuoteContact, shipToKey } from '../src/engine/quoteContact.js';
 import { executeRun } from '../src/engine/run.js';
+import { describeReason } from '../src/linkReasons.js';
 import { migrate, migrationFiles } from '../src/db/index.js';
 import { getCursor, getDisplayProperties, openReviewItems, saveCursor, saveReviewItems } from '../src/db/store.js';
 import { runPreflight } from '../src/preflight.js';
@@ -371,13 +372,33 @@ test('quote contacts: a run links each quote to the one contact it names, adds n
   assert.deepEqual(await h.review(RULE), {}, 'a dry run does not touch the review list');
   for (const [name, id] of Object.entries(quotes)) assert.deepEqual(contactsOf(fake, id), before[name], name);
   assert.match(summaryLines(dry).join('\n'), /Epicor Quote to Epicor Contact: 15 evaluated, 4 skipped \(contact number blank or 0\), 1 already linked, 6 would be linked, 5 held for review, 3 unmatched, failed 0/);
-  // Link health: the skipped quotes are the ones without a contact number, not broken records.
+  // Link health: every quote once, under one reason. The quotes that name no contact are to be corrected in Epicor,
+  // the pre-cutover and undated ties wait for a decision, and what a live run would link is under Next run.
   const health = (summary) => summary.health.find((g) => g.from === 'quoteHeader' && g.to === 'contact');
+  const GAP_REASONS = {
+    contact_duplicate: 1, contact_not_in_hubspot: 1, contact_on_other_ship_to: 1, contact_tie_before_cutover: 2, contact_tie_no_quote_date: 2,
+    customer_has_no_epicor_contacts: 1, quote_contact_number_blank: 3, quote_customer_number_blank: 1,
+  };
   assert.deepEqual(health(dry), {
     from: 'quoteHeader', to: 'contact', fromLabel: 'Epicor Quote', toLabel: 'Epicor Contact', rules: [RULE],
     keys: ['shipping_customer_id + ship_to + person_contact_number'], keyNoun: 'contact number',
     records: 19, withKey: 15, linked: 1, pending: 6, failed: 0, held: 5, noMatch: 3, noKey: 4,
+    reasons: { ...GAP_REASONS, link_pending: 6, linked: 1 },
+    buckets: { healthy: 1, expected: 0, fix_in_epicor: 7, fix_in_hubspot: 1, needs_decision: 4, next_run: 6 },
+    healthy: 1,
+    counted: 19,
   });
+  // Every gap carries its reason and the values its action names; a dry run reports them and stores nothing.
+  const gapOf = (summary, id) => summary.gaps.find((g) => g.line === 'quoteHeader-contact' && g.id === id);
+  assert.equal(dry.gaps.filter((g) => g.line === 'quoteHeader-contact').length, 18);
+  assert.deepEqual([gapOf(dry, quotes.skipZero).reason, gapOf(dry, quotes.skipZero).bucket], ['quote_contact_number_blank', 'fix_in_epicor']);
+  assert.deepEqual([gapOf(dry, quotes.skipNoCustomer).reason, gapOf(dry, quotes.skipNoCustomer).bucket], ['quote_customer_number_blank', 'fix_in_epicor']);
+  assert.deepEqual([gapOf(dry, quotes.tieBefore).reason, gapOf(dry, quotes.tieBefore).bucket], ['contact_tie_before_cutover', 'needs_decision']);
+  assert.deepEqual([gapOf(dry, quotes.tieNoDate).reason, gapOf(dry, quotes.tieNoDate).bucket], ['contact_tie_no_quote_date', 'needs_decision']);
+  assert.deepEqual([gapOf(dry, quotes.duplicates).reason, gapOf(dry, quotes.duplicates).bucket], ['contact_duplicate', 'fix_in_hubspot']);
+  assert.deepEqual([gapOf(dry, quotes.cOnly).reason, gapOf(dry, quotes.cOnly).bucket], ['link_pending', 'next_run']);
+  assert.equal(gapOf(dry, quotes.already), undefined);
+  assert.equal(gapOf(dry, quotes.skipZero).vars.quoteNumber, 'S1');
 
   // ---- live run ----
   fake.advance(30);
@@ -389,6 +410,10 @@ test('quote contacts: a run links each quote to the one contact it names, adds n
   assert.deepEqual({ ...health(live), keys: null, rules: null }, {
     from: 'quoteHeader', to: 'contact', fromLabel: 'Epicor Quote', toLabel: 'Epicor Contact', rules: null, keys: null, keyNoun: 'contact number',
     records: 19, withKey: 15, linked: 7, pending: 0, failed: 0, held: 5, noMatch: 3, noKey: 4,
+    reasons: { ...GAP_REASONS, linked: 7 },
+    buckets: { healthy: 7, expected: 0, fix_in_epicor: 7, fix_in_hubspot: 1, needs_decision: 4, next_run: 0 },
+    healthy: 7,
+    counted: 19,
   });
 
   // Each quote got exactly the contact it names, with the portal's association type.
@@ -420,8 +445,13 @@ test('quote contacts: a run links each quote to the one contact it names, adds n
   assert.equal(fake.writes.filter((w) => w.kind === 'archive').length, 0, 'no association is ever removed');
   assert.deepEqual((await h.db.query(`SELECT result, count(*)::int AS n FROM association_actions WHERE rule_id = $1 AND run_id = $2 GROUP BY 1`, [RULE, live.runId])).rows, [{ result: 'created', n: 6 }]);
 
-  // ---- the review list: held and unmatched quotes only, with the reason and the candidate contacts ----
+  // ---- the review list: every quote that is not linked, once. Held and unmatched quotes carry the candidate
+  // contacts; the quotes that name no contact are listed as such, so someone can add the contact in Epicor ----
   assert.deepEqual(await h.review(RULE), {
+    [quotes.skipZero]: 'missing_key',
+    [quotes.skipBlank]: 'missing_key',
+    [quotes.skipSpace]: 'missing_key',
+    [quotes.skipNoCustomer]: 'missing_key',
     [quotes.tieBefore]: 'multiple_targets',
     [quotes.tieNoDate]: 'multiple_targets',
     [quotes.tieBadDate]: 'multiple_targets',
@@ -432,6 +462,20 @@ test('quote contacts: a run links each quote to the one contact it names, adds n
     [quotes.noContacts]: 'no_target',
   });
   const items = Object.fromEntries((await openReviewItems(h.db, RULE)).map((item) => [item.id, item]));
+  assert.deepEqual(Object.fromEntries(Object.values(items).map((item) => [item.id, item.reason])), {
+    [quotes.skipZero]: 'quote_contact_number_blank',
+    [quotes.skipBlank]: 'quote_contact_number_blank',
+    [quotes.skipSpace]: 'quote_contact_number_blank',
+    [quotes.skipNoCustomer]: 'quote_customer_number_blank',
+    [quotes.tieBefore]: 'contact_tie_before_cutover',
+    [quotes.zeroShipTo]: 'contact_tie_before_cutover',
+    [quotes.tieNoDate]: 'contact_tie_no_quote_date',
+    [quotes.tieBadDate]: 'contact_tie_no_quote_date',
+    [quotes.duplicates]: 'contact_duplicate',
+    [quotes.otherShipTo]: 'contact_on_other_ship_to',
+    [quotes.notFound]: 'contact_not_in_hubspot',
+    [quotes.noContacts]: 'customer_has_no_epicor_contacts',
+  });
   assert.deepEqual(items[quotes.tieBefore].context, {
     reason: 'both_before_cutover',
     cutoverDate: '2025-01-01',
@@ -460,8 +504,14 @@ test('quote contacts: a run links each quote to the one contact it names, adds n
   assert.equal(items[quotes.otherShipTo].detail, `no Epicor Contact with contact number 5 at customer level or on ship to "1" for customer 100; the number exists on ship to "2" (Epicor Contact ${c.e5})`);
   assert.deepEqual([items[quotes.notFound].context.reason, items[quotes.notFound].context.candidates, items[quotes.notFound].detail], ['contact_number_not_found', [], 'customer 100 has no Epicor Contact with contact number 99']);
   assert.deepEqual([items[quotes.noContacts].context.reason, items[quotes.noContacts].detail], ['customer_has_no_contacts', 'no Epicor Contact in HubSpot for customer 300']);
-  // The skipped quotes are nowhere on the list.
-  for (const name of ['skipZero', 'skipBlank', 'skipSpace', 'skipNoCustomer']) assert.equal(items[quotes[name]], undefined, name);
+  // The quotes that name no contact: listed with what is missing and the values the action names, without candidates.
+  assert.deepEqual({ ...items[quotes.skipZero], firstSeenAt: null }, {
+    id: quotes.skipZero, ruleId: RULE, status: 'missing_key', key: 'shipping_customer_id=100, ship_to=1, person_contact_number=0',
+    detail: 'the quote names no contact: its contact number is blank or 0', context: null, reason: 'quote_contact_number_blank',
+    vars: { amount: '100', customerNumber: '100', dateQuoted: '2025-05-05', quoteContactNumber: '0', quoteNumber: 'S1', shipTo: '1' },
+    firstSeenAt: null,
+  });
+  assert.equal(items[quotes.skipNoCustomer].detail, 'the quote has no customer number, so the contact it names cannot be found');
 
   // ---- the report ----
   const markdown = renderRunMarkdown(live);
@@ -493,7 +543,7 @@ test('quote contacts: a run links each quote to the one contact it names, adds n
   assert.equal(fake.writes.length, writesBefore);
   assert.deepEqual(h.rule(full, RULE).quoteContact, { ...rule.quoteContact, alreadyLinked: 7, linked: 0 });
   assert.equal(health(full).linked, 7);
-  assert.deepEqual(Object.keys(await h.review(RULE)).length, 8);
+  assert.deepEqual(Object.keys(await h.review(RULE)).length, 12);
   assert.ok(h.logs.some((l) => l.msg === 'quote contacts processed' && l.runId === live.runId && l.evaluated === 15 && l.skippedBlankOrZero === 4 && l.alreadyLinked === 1 && l.linked === 6 && l.heldForReview === 5 && l.unmatched === 3 && l.tiePolicy === 'hold' && l.cutoverDate === '2025-01-01'));
   await h.cleanup();
 });
@@ -510,7 +560,8 @@ test('quote contacts: a quote that starts naming a contact, or whose contact arr
   fake.associate(P.quote, later, P.epicorContact, existing, 148);
   fake.advance(10);
   await executeRun(h.ctx(), { mode: 'incremental' });
-  assert.deepEqual(await h.review(RULE), { [waiting]: 'no_target', [held]: 'multiple_targets' });
+  // The quote that names no contact is listed with that reason; the contact it already carries stays.
+  assert.deepEqual(await h.review(RULE), { [later]: 'missing_key', [waiting]: 'no_target', [held]: 'multiple_targets' });
   assert.deepEqual(contactsOf(fake, later), [existing]);
 
   // Jitterbit fills in the contact number; the contact for the waiting quote arrives; the ship-to duplicate of contact 1 is removed.
@@ -731,7 +782,7 @@ test('quote contacts: quotes staged before the new properties were mapped are re
   const first = await executeRun(h.ctx({ dryRun: true }), { mode: 'incremental' });
   assert.equal(first.ingest.quoteHeader.mode, 'full');
   const cursor = async (key) => (await h.db.query('SELECT properties_read, display_properties FROM ingest_cursors WHERE object_key = $1', [key])).rows[0];
-  assert.deepEqual((await cursor('quoteHeader')).properties_read, ['quote_number', 'customer_uid', 'shipping_customer_id', 'hubspot_deal_id', 'amount', 'ship_to', 'person_contact_number', 'date_quoted']);
+  assert.deepEqual((await cursor('quoteHeader')).properties_read, ['quote_number', 'customer_uid', 'shipping_customer_id', 'hubspot_deal_id', 'amount', 'ship_to', 'person_contact_number', 'date_quoted', 'parts_inquiry_y_n']);
   assert.deepEqual((await cursor('contact')).properties_read, ['custnum', 'ship_to_number', 'contact_number', 'name', 'firstname', 'lastname', 'email']);
 
   // A staging database as it was before this change: no record of what was read, and quotes staged without the three properties.
@@ -929,14 +980,16 @@ test('quote contacts: the admin page shows the counts of the last run, link heal
   let home = await a.request('GET', '/', { cookie });
   assert.equal(home.status, 200);
   assert.match(home.text, /<p class="deal-line">Epicor Quote to Epicor Contact: 16 evaluated, 4 skipped \(contact number blank or 0\), 1 already linked, 6 would be linked, 6 held for review, 3 unmatched\.<\/p>/);
-  assert.match(healthRow(home.text), /<p class="hint">20 records, 16 with a contact number\. Matched on <code>shipping_customer_id \+ ship_to \+ person_contact_number<\/code>\.<\/p>/);
-  assert.match(healthRow(home.text), /<p class="health-share">6\.2%<\/p>\n<p class="health-count"><strong>1<\/strong> of 16 linked<\/p>/);
+  assert.match(healthRow(home.text), /<p class="hint">20 records\. Matched on <code>shipping_customer_id \+ ship_to \+ person_contact_number<\/code>\.<\/p>/);
+  assert.match(healthRow(home.text), /<p class="health-share">5\.0%<\/p>\n<p class="health-count"><strong>1<\/strong> of 20 healthy<\/p>/);
+  // Every quote that is not linked is in one bucket: the 4 that name no contact and the 3 unmatched are to be
+  // corrected in Epicor, the duplicate in HubSpot, the 5 ties wait for a decision, and 6 are linked by a live run.
+  const bucketChip = (tone, bucket, n, label) => [tone, `<a href="/review/records?line=quoteHeader-contact&amp;bucket=${bucket}"><strong>${n}</strong> ${label}</a>`];
   assert.deepEqual(chips(home.text), [
-    ['warn', '<strong>6</strong> would be linked by a live run'],
-    ['warn', '<a href="/review#quoteHeader-contact"><strong>6</strong> held for review</a>'],
-    ['warn', '<a href="/review#quoteHeader-contact"><strong>3</strong> match no Epicor Contact</a>'],
-    // Quotes that name no contact are skipped, not something to review: the figure is not a link.
-    ['quiet', '<strong>4</strong> have no contact number'],
+    bucketChip('warn', 'fix_in_epicor', 7, 'Fix in Epicor'),
+    bucketChip('warn', 'fix_in_hubspot', 1, 'Fix in HubSpot'),
+    bucketChip('warn', 'needs_decision', 5, 'Needs decision'),
+    bucketChip('quiet', 'next_run', 6, 'Next run'),
   ]);
   let overview = await a.request('GET', '/review', { cookie });
   assert.doesNotMatch(overview.text, /href="\/review\/records/);
@@ -947,33 +1000,70 @@ test('quote contacts: the admin page shows the counts of the last run, link heal
   const requestsBefore = fake.requests.length;
   home = await a.request('GET', '/', { cookie });
   assert.match(home.text, /<p class="deal-line">Epicor Quote to Epicor Contact: 16 evaluated, 4 skipped \(contact number blank or 0\), 1 already linked, 6 linked, 6 held for review, 3 unmatched\.<\/p>/);
-  assert.match(healthRow(home.text), /<p class="health-share">43\.7%<\/p>\n<p class="health-count"><strong>7<\/strong> of 16 linked<\/p>/);
+  assert.match(healthRow(home.text), /<p class="health-share">35\.0%<\/p>\n<p class="health-count"><strong>7<\/strong> of 20 healthy<\/p>/);
   assert.deepEqual(chips(home.text), [
-    ['warn', '<a href="/review#quoteHeader-contact"><strong>6</strong> held for review</a>'],
-    ['warn', '<a href="/review#quoteHeader-contact"><strong>3</strong> match no Epicor Contact</a>'],
-    ['quiet', '<strong>4</strong> have no contact number'],
+    bucketChip('warn', 'fix_in_epicor', 7, 'Fix in Epicor'),
+    bucketChip('warn', 'fix_in_hubspot', 1, 'Fix in HubSpot'),
+    bucketChip('warn', 'needs_decision', 5, 'Needs decision'),
   ]);
 
-  // The Review overview: the pair has its own block, with the counts as links and the rule in a sentence.
+  // The Review overview: the pair has its own block, one row per reason with its bucket and owner, the counts as links, and the rule in a sentence.
   overview = await a.request('GET', '/review', { cookie });
   const block = overview.text.split('<section class="review-pair"').find((part) => part.startsWith(' id="quoteHeader-contact"'));
   assert.match(block, /<h3>Epicor Quote <span class="health-to">to<\/span> Epicor Contact<\/h3>/);
-  assert.match(block, new RegExp(`<td>Epicor Quote to Epicor Contact<span class="sub">Matched on <code>shipping_customer_id</code> and <code>ship_to</code> and <code>person_contact_number</code></span></td><td class="num" data-label="Held for review"><a href="/review/records\\?rule=${RULE}&amp;status=multiple_targets">6</a></td><td class="num" data-label="No match"><a href="/review/records\\?rule=${RULE}&amp;status=no_target">3</a></td><td class="num" data-label="No ID">0</td><td class="num" data-label="Failed">0</td>`));
-  assert.match(block, /<p class="hint">Add-only: a contact is added to a quote and none is removed\. When a contact number exists both at customer level and on the quote's ship-to, quotes dated on or after 2025-01-01 are linked to the customer-level contact, and earlier quotes and quotes without a usable quote date are held for review\. Quotes whose contact number is blank or 0 name no contact: they are skipped and not listed here\.<\/p>/);
+  assert.match(block, /<p class="hint">Matched on <code>shipping_customer_id<\/code> and <code>ship_to<\/code> and <code>person_contact_number<\/code>\.<\/p>/);
+  const reasonRows = [...block.matchAll(/<tr><td>(.*?)<span class="sub"><code>(\w+)<\/code><\/span><\/td><td data-label="Bucket">(.*?)<\/td><td data-label="Owner">(.*?)<\/td><td class="num" data-label="Records"><a href="\/review\/records\?line=quoteHeader-contact&amp;reason=(\w+)">(\d+)<\/a><\/td><\/tr>/g)].map((m) => [m[2], m[3], m[4], m[6], m[2] === m[5]]);
+  assert.deepEqual(reasonRows, [
+    ['quote_contact_number_blank', 'Fix in Epicor', 'Industrious (Epicor)', '3', true],
+    ['contact_not_in_hubspot', 'Fix in Epicor', 'Industrious (Epicor)', '1', true],
+    ['contact_on_other_ship_to', 'Fix in Epicor', 'Industrious (Epicor)', '1', true],
+    ['customer_has_no_epicor_contacts', 'Fix in Epicor', 'Industrious (Epicor)', '1', true],
+    ['quote_customer_number_blank', 'Fix in Epicor', 'Industrious (Epicor)', '1', true],
+    ['contact_duplicate', 'Fix in HubSpot', 'Industrious (HubSpot)', '1', true],
+    ['contact_tie_before_cutover', 'Needs decision', 'Industrious, with PatchOps', '3', true],
+    ['contact_tie_no_quote_date', 'Needs decision', 'Industrious, with PatchOps', '2', true],
+  ]);
+  assert.ok(block.includes('<p class="filters"><span class="filters-label">Show</span> <strong aria-current="true">All 13</strong> <a href="/review/records?line=quoteHeader-contact&amp;bucket=fix_in_epicor">Fix in Epicor 7</a> <a href="/review/records?line=quoteHeader-contact&amp;bucket=fix_in_hubspot">Fix in HubSpot 1</a> <a href="/review/records?line=quoteHeader-contact&amp;bucket=needs_decision">Needs decision 5</a></p>'));
+  assert.ok(block.includes(`<p class="hint">Add-only: a contact is added to a quote and none is removed. When a contact number exists both at customer level and on the quote's ship-to, quotes dated on or after 2025-01-01 are linked to the customer-level contact, and earlier quotes and quotes without a usable quote date are held for review. Quotes whose contact number is blank or 0 name no contact: nothing is linked for them, and they are listed with that reason. The held and unmatched quotes are also listed with their candidate contacts side by side: <a href="/review/records?rule=${RULE}&amp;status=multiple_targets">held</a>, <a href="/review/records?rule=${RULE}&amp;status=no_target">no match</a>.</p>`));
+
+  // ---- the list of a bucket: the pre-cutover and undated ties, each with what to decide ----
+  const decisions = await a.request('GET', '/review/records?line=quoteHeader-contact&bucket=needs_decision', { cookie });
+  assert.equal(decisions.status, 200);
+  assert.match(decisions.text, /<h2>Needs decision<\/h2>\n<p class="muted">5 Epicor Quote records\. Owner unless a reason names another: Industrious, with PatchOps\.<\/p>/);
+  assert.match(decisions.text, /<thead><tr><th>Epicor Quote<\/th><th>ID on the record \(<code>shipping_customer_id<\/code>\)<\/th><th>Detail<\/th><th>Parts inquiry<\/th><th>Reason<\/th><th>Owner<\/th><th>Action<\/th><th>On the list since<\/th><\/tr><\/thead>|<thead><tr><th>Epicor Quote<\/th><th>ID on the record<\/th><th>Detail<\/th><th>Parts inquiry<\/th><th>Reason<\/th><th>Owner<\/th><th>Action<\/th><th>On the list since<\/th><\/tr><\/thead>/);
+  const decisionRows = rowsOf(decisions.text);
+  assert.equal(decisionRows.length, 5);
+  const tieRow = decisionRows.find((row) => row.includes(`/record/${P.quote}/${quotes.tieBefore}"`));
+  assert.ok(tieRow.startsWith(`<tr><td data-label="Epicor Quote">${link(P.quote, quotes.tieBefore)}<span class="sub">Quote H1</span></td>`));
+  assert.ok(tieRow.includes(`<td data-label="Parts inquiry"><span class="muted">blank</span></td><td data-label="Reason" class="detail">Contact exists at customer level and on the ship-to; quote is before the cutover<span class="sub">Needs decision</span></td><td data-label="Owner">Industrious, with PatchOps</td><td data-label="Action" class="detail">Decide which Epicor Contact quote H1 should carry, the customer-level one or the ship-to one (${c.c1}, ${c.e1}), then link it to the quote in HubSpot.</td>`), tieRow);
+  // The candidates in the detail are links into HubSpot here too.
+  assert.ok(tieRow.includes(`(Epicor Contact ${link(P.epicorContact, c.c1)})`), tieRow);
+  // The quotes that name no contact: to be corrected in Epicor, with the action Zach asked for.
+  const blanks = await a.request('GET', '/review/records?line=quoteHeader-contact&reason=quote_contact_number_blank', { cookie });
+  assert.match(blanks.text, /<h2>Quote names no contact \(contact number blank or 0\)<\/h2>\n<p class="muted">3 Epicor Quote records\. Fix in Epicor\. Owner: Industrious \(Epicor\)\.<\/p>/);
+  assert.equal(rowsOf(blanks.text).length, 3);
+  for (const row of rowsOf(blanks.text)) assert.ok(row.includes('<td data-label="Owner">Industrious (Epicor)</td><td data-label="Action" class="detail">Add the contact to the quote in Epicor.</td>'), row);
+  assert.ok(rowsOf(blanks.text).some((row) => row.startsWith(`<tr><td data-label="Epicor Quote">${link(P.quote, quotes.skipZero)}<span class="sub">Quote S1</span></td>`)));
 
   // ---- held quotes: both candidates, each a link into HubSpot, with its name and whether the quote carries it ----
   const held = await a.request('GET', `${LIST}multiple_targets`, { cookie });
   assert.equal(held.status, 200);
   assert.match(held.text, /<h2>Held for review: more than one match<\/h2>/);
   assert.match(held.text, /6 Epicor Quote records\. Each of these quotes names a contact number that fits more than one Epicor Contact, so the service did not choose\./);
-  assert.match(held.text, /<thead><tr><th>Epicor Quote<\/th><th>Customer<\/th><th>Ship to<\/th><th>Contact number<\/th><th>Date quoted<\/th><th>Why<\/th><th>Customer-level contact<\/th><th>Ship-to contact<\/th><th>On the list since<\/th><\/tr><\/thead>/);
+  assert.match(held.text, /<thead><tr><th>Epicor Quote<\/th><th>Customer<\/th><th>Ship to<\/th><th>Contact number<\/th><th>Date quoted<\/th><th>Why<\/th><th>Customer-level contact<\/th><th>Ship-to contact<\/th><th>Parts inquiry<\/th><th>Reason<\/th><th>Owner<\/th><th>Action<\/th><th>On the list since<\/th><\/tr><\/thead>/);
   const heldRows = rowsOf(held.text);
   assert.equal(heldRows.length, 6);
   const rowOf = (rows, id, type = P.quote) => rows.find((row) => row.includes(`/record/${type}/${id}"`) && row.startsWith(`<tr><td data-label="Epicor Quote">${link(P.quote, id)}`));
   const since = '2026-11-01 00:40 UTC';
-  assert.equal(rowOf(heldRows, quotes.tieBefore), `<tr><td data-label="Epicor Quote">${link(P.quote, quotes.tieBefore)}<span class="sub">Quote H1</span></td><td data-label="Customer">100</td><td data-label="Ship to">1</td><td data-label="Contact number">1</td><td data-label="Date quoted" class="nowrap">2024-12-31</td><td data-label="Why" class="detail">The contact number exists at customer level and on the quote&#39;s ship-to, and the quote is dated before 2025-01-01</td><td data-label="Customer-level contact"><span class="cand">${link(P.epicorContact, c.c1)}<span class="sub">Jane Doe (jane@example.com) &middot; On the quote already</span></span></td><td data-label="Ship-to contact"><span class="cand">${link(P.epicorContact, c.e1)}<span class="sub">Receiving Dock (dock@example.com) &middot; Ship to 1 &middot; On the quote already</span></span></td><td data-label="On the list since" class="nowrap">${since}</td></tr>`);
+  // What every row ends with: the line's extra column, then why, who and what to do, then since when.
+  const reasonOf = (code, vars) => describeReason(h.mapping.linkHealth, code, vars);
+  const tail = (code, vars) => {
+    const reason = reasonOf(code, vars);
+    return `<td data-label="Parts inquiry"><span class="muted">blank</span></td><td data-label="Reason" class="detail">${reason.title}<span class="sub">${reason.bucketLabel}</span></td><td data-label="Owner">${reason.owner}</td><td data-label="Action" class="detail">${reason.action}</td><td data-label="On the list since" class="nowrap">${since}</td></tr>`;
+  };
+  assert.equal(rowOf(heldRows, quotes.tieBefore), `<tr><td data-label="Epicor Quote">${link(P.quote, quotes.tieBefore)}<span class="sub">Quote H1</span></td><td data-label="Customer">100</td><td data-label="Ship to">1</td><td data-label="Contact number">1</td><td data-label="Date quoted" class="nowrap">2024-12-31</td><td data-label="Why" class="detail">The contact number exists at customer level and on the quote&#39;s ship-to, and the quote is dated before 2025-01-01</td><td data-label="Customer-level contact"><span class="cand">${link(P.epicorContact, c.c1)}<span class="sub">Jane Doe (jane@example.com) &middot; On the quote already</span></span></td><td data-label="Ship-to contact"><span class="cand">${link(P.epicorContact, c.e1)}<span class="sub">Receiving Dock (dock@example.com) &middot; Ship to 1 &middot; On the quote already</span></span></td>${tail('contact_tie_before_cutover', { quoteNumber: 'H1', targets: [c.c1, c.e1] })}`);
   // No quote date: said so, and neither candidate is on the quote.
-  assert.equal(rowOf(heldRows, quotes.tieNoDate), `<tr><td data-label="Epicor Quote">${link(P.quote, quotes.tieNoDate)}<span class="sub">Quote H2</span></td><td data-label="Customer">100</td><td data-label="Ship to">1</td><td data-label="Contact number">1</td><td data-label="Date quoted" class="nowrap"><span class="muted">blank</span></td><td data-label="Why" class="detail">The contact number exists at customer level and on the quote&#39;s ship-to, and the quote has no usable quote date</td><td data-label="Customer-level contact"><span class="cand">${link(P.epicorContact, c.c1)}<span class="sub">Jane Doe (jane@example.com) &middot; Not on the quote</span></span></td><td data-label="Ship-to contact"><span class="cand">${link(P.epicorContact, c.e1)}<span class="sub">Receiving Dock (dock@example.com) &middot; Ship to 1 &middot; Not on the quote</span></span></td><td data-label="On the list since" class="nowrap">${since}</td></tr>`);
+  assert.equal(rowOf(heldRows, quotes.tieNoDate), `<tr><td data-label="Epicor Quote">${link(P.quote, quotes.tieNoDate)}<span class="sub">Quote H2</span></td><td data-label="Customer">100</td><td data-label="Ship to">1</td><td data-label="Contact number">1</td><td data-label="Date quoted" class="nowrap"><span class="muted">blank</span></td><td data-label="Why" class="detail">The contact number exists at customer level and on the quote&#39;s ship-to, and the quote has no usable quote date</td><td data-label="Customer-level contact"><span class="cand">${link(P.epicorContact, c.c1)}<span class="sub">Jane Doe (jane@example.com) &middot; Not on the quote</span></span></td><td data-label="Ship-to contact"><span class="cand">${link(P.epicorContact, c.e1)}<span class="sub">Receiving Dock (dock@example.com) &middot; Ship to 1 &middot; Not on the quote</span></span></td>${tail('contact_tie_no_quote_date', { quoteNumber: 'H2', targets: [c.c1, c.e1] })}`);
   // A date that cannot be read is shown as it is written on the quote.
   assert.match(rowOf(heldRows, quotes.tieBadDate), /<td data-label="Date quoted" class="nowrap">not a date<\/td>/);
   // Duplicate contacts: both records in the same column.
@@ -984,23 +1074,25 @@ test('quote contacts: the admin page shows the counts of the last run, link heal
   assert.ok(rowOf(heldRows, odd).includes('<span class="sub">Quote &lt;b&gt;Q&lt;/b&gt;</span>'));
   assert.ok(rowOf(heldRows, odd).includes(`${link(P.epicorContact, markup)}<span class="sub">&lt;img src=x onerror=alert(1)&gt;@example.com &middot; Not on the quote</span>`));
   assert.doesNotMatch(held.text, /<img src=x|<b>Q/);
-  // Skipped, linked and unmatched quotes are not on this list.
+  // Quotes that name no contact, linked quotes and unmatched quotes are not on this list.
   for (const name of ['skipZero', 'skipBlank', 'cOnly', 'already', 'overLinked', 'otherShipTo']) assert.equal(rowOf(heldRows, quotes[name]), undefined, name);
 
   // ---- unmatched quotes: the reason, and where else the number exists ----
   const unmatched = await a.request('GET', `${LIST}no_target`, { cookie });
   assert.match(unmatched.text, /<h2>No match<\/h2>/);
-  assert.match(unmatched.text, /3 Epicor Quote records\. Each of these quotes names a contact number that no Epicor Contact carries for its customer at customer level or on the quote&#39;s ship-to\..*Quotes whose contact number is blank or 0 name no contact and are not listed\./);
-  assert.match(unmatched.text, /<th>Why<\/th><th>Same number on another ship-to<\/th><th>On the list since<\/th>/);
+  assert.match(unmatched.text, /3 Epicor Quote records\. Each of these quotes names a contact number that no Epicor Contact carries for its customer at customer level or on the quote&#39;s ship-to\..*Quotes whose contact number is blank or 0 name no contact; they are listed under their own reason\./);
+  assert.match(unmatched.text, /<th>Why<\/th><th>Same number on another ship-to<\/th><th>Parts inquiry<\/th><th>Reason<\/th><th>Owner<\/th><th>Action<\/th><th>On the list since<\/th>/);
   const unmatchedRows = rowsOf(unmatched.text);
   assert.equal(unmatchedRows.length, 3);
-  assert.equal(rowOf(unmatchedRows, quotes.otherShipTo), `<tr><td data-label="Epicor Quote">${link(P.quote, quotes.otherShipTo)}<span class="sub">Quote U1</span></td><td data-label="Customer">100</td><td data-label="Ship to">1</td><td data-label="Contact number">5</td><td data-label="Date quoted" class="nowrap">2025-08-08</td><td data-label="Why" class="detail">The contact number exists for this customer, but only on another ship-to</td><td data-label="Same number on another ship-to"><span class="cand">${link(P.epicorContact, c.e5)}<span class="sub">Ship to 2 &middot; Not on the quote</span></span></td><td data-label="On the list since" class="nowrap">${since}</td></tr>`);
+  assert.equal(rowOf(unmatchedRows, quotes.otherShipTo), `<tr><td data-label="Epicor Quote">${link(P.quote, quotes.otherShipTo)}<span class="sub">Quote U1</span></td><td data-label="Customer">100</td><td data-label="Ship to">1</td><td data-label="Contact number">5</td><td data-label="Date quoted" class="nowrap">2025-08-08</td><td data-label="Why" class="detail">The contact number exists for this customer, but only on another ship-to</td><td data-label="Same number on another ship-to"><span class="cand">${link(P.epicorContact, c.e5)}<span class="sub">Ship to 2 &middot; Not on the quote</span></span></td>${tail('contact_on_other_ship_to', { quoteNumber: 'U1', quoteContactNumber: '5', customerNumber: '100', shipTo: '1' })}`);
   assert.ok(rowOf(unmatchedRows, quotes.notFound).includes('<td data-label="Why" class="detail">This customer has no Epicor Contact with this contact number</td><td data-label="Same number on another ship-to"><span class="muted">none</span></td>'));
   assert.ok(rowOf(unmatchedRows, quotes.noContacts).includes('<td data-label="Customer">300</td><td data-label="Ship to"><span class="muted">blank</span></td><td data-label="Contact number">1</td>'));
   assert.ok(rowOf(unmatchedRows, quotes.noContacts).includes('<td data-label="Why" class="detail">This customer has no Epicor Contact in HubSpot</td>'));
-  // Nothing is listed under "No ID" for this pair: a quote without a contact number is not a record to fix.
+  // Under "No ID" for this pair: the quotes that name no contact, with what is missing.
   const noId = await a.request('GET', `${LIST}missing_key`, { cookie });
-  assert.match(noId.text, /Nothing is on this list\./);
+  assert.match(noId.text, /4 Epicor Quote records\. Each of these quotes names no contact: its contact number is blank or 0, or its customer number is blank\./);
+  assert.equal(rowsOf(noId.text).length, 4);
+  assert.ok(rowsOf(noId.text).find((row) => row.includes(`/record/${P.quote}/${quotes.skipNoCustomer}"`)).includes('<td data-label="Action" class="detail">Add the customer to quote S4 in Epicor.</td>'));
 
   // ---- the CSV downloads ----
   const csvOf = (response) => {
@@ -1015,10 +1107,16 @@ test('quote contacts: the admin page shows the counts of the last run, link heal
     'Ship-to contact record ID', 'Ship-to contact link', 'Ship-to contact name', 'Ship-to contact ship to', 'Ship-to contact already on the quote',
     'Other ship-to contact record ID', 'Other ship-to contact link', 'Other ship-to contact name', 'Other ship-to contact ship to', 'Other ship-to contact already on the quote',
     'Cutover date', 'Detail', 'On the list since',
+    // New: why the quote is on the list, who acts, what to do, and whether it is a parts inquiry.
+    'Gap reason', 'Reason code', 'Bucket', 'Owner', 'Action', 'Parts inquiry',
   ].join(','));
   assert.equal(heldCsv.length, 7);
   const csvRow = (lines, id) => lines.find((line) => line.startsWith(`${id},`));
-  const listedAt = (line) => line.slice(line.lastIndexOf(',') + 1);
+  const listedAt = (line) => line.match(/,(2026-11-01T00:40:00[^,]*),/)[1];
+  const csvTail = (code, vars) => {
+    const reason = reasonOf(code, vars);
+    return [reason.title, reason.code, reason.bucketLabel, reason.owner, reason.action, ''].map((cell) => (/[",]/.test(cell) ? `"${cell.replace(/"/g, '""')}"` : cell));
+  };
   assert.equal(csvRow(heldCsv, quotes.tieBefore), [
     quotes.tieBefore, url(P.quote, quotes.tieBefore), 'H1', 'Held for review: more than one match',
     `"The contact number exists at customer level and on the quote's ship-to, and the quote is dated before 2025-01-01"`,
@@ -1028,7 +1126,10 @@ test('quote contacts: the admin page shows the counts of the last run, link heal
     '', '', '', '', '',
     '2025-01-01', `"contact number 1 exists at customer level (Epicor Contact ${c.c1}) and on ship to ""1"" (Epicor Contact ${c.e1}); the quote is dated 2024-12-31, before 2025-01-01"`,
     listedAt(csvRow(heldCsv, quotes.tieBefore)),
+    ...csvTail('contact_tie_before_cutover', { quoteNumber: 'H1', targets: [c.c1, c.e1] }),
   ].join(','));
+  assert.ok(csvRow(heldCsv, quotes.tieBefore).includes(`,contact_tie_before_cutover,Needs decision,"Industrious, with PatchOps","Decide which Epicor Contact quote H1 should carry, the customer-level one or the ship-to one (${c.c1}, ${c.e1}), then link it to the quote in HubSpot.",`));
+  assert.ok(csvRow(heldCsv, quotes.duplicates).includes(',contact_duplicate,Fix in HubSpot,Industrious (HubSpot),'));
   assert.match(listedAt(csvRow(heldCsv, quotes.tieBefore)), /^2026-11-01T00:40:00/);
   // Two records in one cell are separated by "; ".
   assert.ok(csvRow(heldCsv, quotes.duplicates).includes(`,,,,,${c.dupA}; ${c.dupB},${url(P.epicorContact, c.dupA)}; ${url(P.epicorContact, c.dupB)},; ,Pershing; pershing,yes; no,`), csvRow(heldCsv, quotes.duplicates));

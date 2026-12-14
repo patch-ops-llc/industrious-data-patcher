@@ -520,12 +520,16 @@ test('--limit caps how many records are changed per rule; the rest stay for the 
   assert.equal(stats.created, 2);
   assert.equal(stats.notAttempted, 3);
   assert.equal(fake.associated(T.header, header, T.line).length, 2);
-  assert.deepEqual(await h.review('lines_to_header'), { [orphan]: 'no_target' });
+  // The lines the limit left for later are listed as such (the next run links them), next to the one that matches nothing.
+  const waiting = lines.filter((id) => !fake.associated(T.line, id, T.header).length);
+  assert.deepEqual(await h.review('lines_to_header'), { [orphan]: 'no_target', ...Object.fromEntries(waiting.map((id) => [id, 'pending'])) });
+  assert.deepEqual(limited.health.find((g) => g.from === 'quoteLine').buckets, { healthy: 2, expected: 0, fix_in_epicor: 1, fix_in_hubspot: 0, needs_decision: 0, next_run: 3 });
 
   fake.advance(30);
   const rest = await executeRun(h.ctx(), { mode: 'incremental' });
   assert.equal(h.rule(rest, 'lines_to_header').created, 3);
   assert.deepEqual(fake.associated(T.header, header, T.line).sort(), [...lines].sort());
+  assert.deepEqual(await h.review('lines_to_header'), { [orphan]: 'no_target' });
   await h.cleanup();
 });
 

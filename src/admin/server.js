@@ -18,23 +18,30 @@ import {
   lastLinkHealth,
   lastRun,
   openReviewCounts,
+  openReviewReasonCounts,
   releaseDealAmountHolds,
   reviewItemsList,
+  reviewItemsOfLine,
   reviewItemsOfRule,
   reviewListsAsOf,
   saveAdminPassword,
   saveAlertSettings,
   saveScheduleSettings,
 } from '../db/store.js';
+import { bucketOf, BUCKETS } from '../linkReasons.js';
 import { DEAL_QUOTE_NUMBER_LIST, recordUrl, REVIEW_STATUSES, reviewCatalog } from '../review.js';
 import { effectiveSchedule, intervalChoices, intervalLabel } from '../schedule.js';
 import { hashPassword, verifyPassword } from './password.js';
 import {
+  DEAL_AMOUNT_REASON_CSV_HEAD,
+  dealAmountReasonCsv,
   dealAmountsPage,
   dealQuoteNumberCsvRows,
   dealQuoteNumbersPage,
   dealQuoteNumberWrittenCsvRows,
   holdReasons,
+  lineCsvRows,
+  linePage,
   quoteContactCsvRows,
   recordsCsvRows,
   recordsPage,
@@ -314,6 +321,13 @@ export function createAdminServer({ db, settings, alerter, logger, runs = null, 
       await lastLinkHealth(db),
       await storedPassword(),
     ];
+    // What waits besides the links: held deal amount changes and deals whose quote number was not written.
+    const waiting = catalog
+      ? {
+        dealAmounts: catalog.dealAmount ? (await dealAmountHoldCounts(db)).open : 0,
+        dealQuoteNumbers: catalog.dealQuoteNumber ? quoteNumberHoldCounts(await openReviewCounts(db)).total : 0,
+      }
+      : null;
     const sync = await syncView(watching);
     if (run?.error) run.error = redact(run.error);
     if (alertState.lastResult) {
@@ -323,6 +337,8 @@ export function createAdminServer({ db, settings, alerter, logger, runs = null, 
       csrf: session.csrf,
       run,
       health,
+      linkHealth: catalog?.linkHealth ?? null,
+      waiting,
       alertSettings,
       alertState,
       channels: alerter.status(alertSettings.emailRecipients),
@@ -378,24 +394,70 @@ export function createAdminServer({ db, settings, alerter, logger, runs = null, 
   }
 
   async function renderReview(res, session) {
-    const [counts, holds, asOf, written] = await Promise.all([
+    const [counts, reasonCounts, holds, asOf, written] = await Promise.all([
       openReviewCounts(db),
+      openReviewReasonCounts(db),
       catalog.dealAmount ? dealAmountHoldCounts(db) : { open: 0, released: 0 },
       reviewListsAsOf(db),
       catalog.dealQuoteNumber ? dealQuoteNumberWriteCount(db) : 0,
     ]);
     const quoteNumbers = { held: quoteNumberHoldCounts(counts).total, written };
-    return send(res, 200, reviewPage({ csrf: session.csrf, dryRun: settings.dryRun, catalog, counts, holds, asOf, quoteNumbers }));
+    return send(res, 200, reviewPage({ csrf: session.csrf, dryRun: settings.dryRun, catalog, reasonCounts, holds, asOf, quoteNumbers }));
   }
 
-  /** The rule and reason a list address names, or null when it names none this service has. */
+  /** The rule and status a list address names, or null when it names none this service has. */
   function listOf(url) {
     const rule = catalog.rules.find((r) => r.id === url.searchParams.get('rule'));
     const status = url.searchParams.get('status');
     return rule && REVIEW_STATUSES.includes(status) ? { rule, status } : null;
   }
 
+  /**
+   * The line a list address names (the rules that link the same two kinds of
+   * record), with the bucket or the reason it is narrowed to; null when it
+   * names none this service has. The reasons on the line are counted first,
+   * so the bucket filter follows the mapping as it is now.
+   */
+  async function lineOf(url) {
+    const pair = catalog.pairs.find((p) => p.id === url.searchParams.get('line'));
+    if (!pair) return null;
+    const bucket = url.searchParams.get('bucket');
+    const reason = url.searchParams.has('reason') ? url.searchParams.get('reason') : null;
+    if (bucket !== null && !BUCKETS.includes(bucket)) return null;
+    if (reason !== null && !/^[a-z0-9_]{0,80}$/.test(reason)) return null;
+    const ruleIds = pair.rules.map((rule) => rule.id);
+    const reasons = new Map();
+    for (const c of await openReviewReasonCounts(db)) {
+      if (ruleIds.includes(c.ruleId)) reasons.set(c.reason, (reasons.get(c.reason) || 0) + c.count);
+    }
+    const totals = Object.fromEntries(BUCKETS.map((name) => [name, 0]));
+    for (const [code, n] of reasons) totals[bucketOf(catalog.linkHealth, code)] += n;
+    let codes = null;
+    if (reason !== null) codes = [reason];
+    else if (bucket !== null) codes = [...reasons.keys()].filter((code) => bucketOf(catalog.linkHealth, code) === bucket);
+    const total = codes ? codes.reduce((sum, code) => sum + (reasons.get(code) || 0), 0) : [...reasons.values()].reduce((sum, n) => sum + n, 0);
+    return { pair, bucket: reason !== null ? null : bucket, reason, ruleIds, codes, totals, total };
+  }
+
+  async function renderLine(res, session, url) {
+    const line = await lineOf(url);
+    if (!line) return notFound(res);
+    const pageCount = Math.ceil(line.total / REVIEW_PAGE_SIZE);
+    const pageNumber = pageNumberOf(url.searchParams.get('page'), pageCount);
+    const items = await reviewItemsOfLine(db, { ruleIds: line.ruleIds, reasons: line.codes, limit: REVIEW_PAGE_SIZE, offset: (pageNumber - 1) * REVIEW_PAGE_SIZE });
+    return send(res, 200, linePage({ csrf: session.csrf, dryRun: settings.dryRun, catalog, pair: line.pair, bucket: line.bucket, reason: line.reason, totals: line.totals, items, total: line.total, pageNumber, pageCount, pageSize: REVIEW_PAGE_SIZE }));
+  }
+
+  async function downloadLine(res, url) {
+    const line = await lineOf(url);
+    if (!line) return notFound(res);
+    const items = await reviewItemsOfLine(db, { ruleIds: line.ruleIds, reasons: line.codes });
+    const name = `review-${line.pair.id}${line.reason ? `-${line.reason}` : line.bucket ? `-${line.bucket}` : ''}`;
+    return sendCsv(res, name, lineCsvRows(catalog, line.pair, items));
+  }
+
   async function renderRecords(res, session, url) {
+    if (url.searchParams.has('line')) return renderLine(res, session, url);
     const list = listOf(url);
     if (!list) return notFound(res);
     const { rule, status } = list;
@@ -407,6 +469,7 @@ export function createAdminServer({ db, settings, alerter, logger, runs = null, 
   }
 
   async function downloadRecords(res, url) {
+    if (url.searchParams.has('line')) return downloadLine(res, url);
     const list = listOf(url);
     if (!list) return notFound(res);
     const { rule, status } = list;
@@ -432,12 +495,13 @@ export function createAdminServer({ db, settings, alerter, logger, runs = null, 
   async function downloadDealAmounts(res) {
     const { header, deal } = catalog.dealAmount;
     const holds = await dealAmountHoldsList(db, holdQuery());
-    const rows = [['Deal ID', 'Deal link', 'Quote record ID', 'Quote link', 'Quote number', 'Deal amount now', 'Quote amount (not applied)', 'Why held', 'Held since', 'Released']];
+    const rows = [['Deal ID', 'Deal link', 'Quote record ID', 'Quote link', 'Quote number', 'Deal amount now', 'Quote amount (not applied)', 'Why held', 'Held since', 'Released', ...DEAL_AMOUNT_REASON_CSV_HEAD]];
     for (const hold of holds) {
       rows.push([
         hold.dealId, recordUrl(catalog.portalId, deal.objectType, hold.dealId) ?? '',
         hold.headerId, recordUrl(catalog.portalId, header.objectType, hold.headerId) ?? '',
         hold.quoteNumber, hold.from, hold.to, holdReasons(catalog, hold.reasons), hold.firstHeldAt, hold.releasedAt ?? '',
+        ...dealAmountReasonCsv(catalog, hold),
       ]);
     }
     return sendCsv(res, 'held-deal-amounts', rows);

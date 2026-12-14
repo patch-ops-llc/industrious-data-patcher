@@ -328,7 +328,7 @@ test('CLI: the service answers the health check and the admin page, runs straigh
       for (const name of ['Epicor Quote Line Item <span class="health-to">to</span> Epicor Quote', 'Epicor Task <span class="health-to">to</span> Epicor Quote', 'Epicor Quote <span class="health-to">to</span> Deal', 'Epicor Quote <span class="health-to">to</span> Company']) {
         assert.ok(health.includes(`<p class="health-name">${name}</p>`), name);
       }
-      assert.equal((health.match(/<p class="health-share good">100%<\/p>\n<p class="health-count"><strong>1<\/strong> of 1 linked<\/p>/g) || []).length, 4);
+      assert.equal((health.match(/<p class="health-share good">100%<\/p>\n<p class="health-count"><strong>1<\/strong> of 1 healthy<\/p>/g) || []).length, 4);
       assert.match(health, /Matched on <code>hubspot_deal_id<\/code> or <code>quote_number<\/code>\./);
       assert.ok(!page.includes(TOKEN) && !page.includes(password));
       // The service hands the page its mapping, so the Review section is there, with the portal's record types.

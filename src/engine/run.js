@@ -20,15 +20,18 @@ import {
   releaseRunLock,
   saveBaselines,
   saveDealAmountHolds,
+  saveReviewItems,
+  stagedProperties,
   touchRunLock,
   upsertRecords,
 } from '../db/store.js';
+import { BUCKETS, describeReason, extraColumns } from '../linkReasons.js';
 import { compactSummary, renderRunMarkdown } from '../report.js';
 import { newRuleStats, processRule } from './associate.js';
 import { newDealAmountStats, projectLinkedLineAmounts, sameAmount, syncDealAmounts } from './dealAmount.js';
 import { newDealQuoteNumberStats, syncDealQuoteNumbers } from './dealQuoteNumber.js';
-import { linkHealth } from './health.js';
-import { ingestAll, objectsToIngest } from './ingest.js';
+import { classifyLinks } from './health.js';
+import { ingestAll, objectsToIngest, resolveMergedTargets } from './ingest.js';
 
 const MAX_LINK_ROWS = 200_000;
 const MS_PER_DAY = 86_400_000;
@@ -203,13 +206,81 @@ async function runDealAmounts(ctx, run, { touchedHeaderIds, headersWithNewLinks,
   }
 }
 
+const MAX_VALUE_CHARS = 200;
+
+/**
+ * Link Health for the run: every record under its one reason (health.js),
+ * the gaps with the values their action sentences use, and, on a live run,
+ * the review list brought in line with them. Called once the rules have run,
+ * and again when the deal quote number step changed what a reason is.
+ */
+async function recordLinkHealth(ctx, run, summary, { stamped = null, values }) {
+  const { db, mapping, settings } = ctx;
+  const rules = enabledRules(mapping);
+  const { groups, gaps } = classifyLinks(mapping, rules, run.outcomes, { settings, stamped });
+
+  // The mapped values of each record with a gap, read from staging once per run.
+  const wanted = new Map();
+  for (const gap of gaps) {
+    const object = gap.line.object;
+    if (!values.has(object)) values.set(object, new Map());
+    if (values.get(object).has(gap.id)) continue;
+    if (!wanted.has(object)) wanted.set(object, []);
+    wanted.get(object).push(gap.id);
+  }
+  for (const [object, ids] of wanted) {
+    const names = Object.entries(mapping.objects[object].properties).filter(([, name]) => name && !isPlaceholder(name));
+    const staged = await stagedProperties(db, { objectKey: object, ids });
+    for (const id of ids) {
+      const properties = staged.get(id) || {};
+      const out = {};
+      for (const [key, name] of names) {
+        const text = String(properties[name] ?? '').trim();
+        if (text !== '') out[key] = text.slice(0, MAX_VALUE_CHARS);
+      }
+      values.get(object).set(id, out);
+    }
+  }
+  for (const gap of gaps) {
+    gap.vars = { ...values.get(gap.line.object).get(gap.id) };
+    if (gap.targets) gap.vars.targets = gap.targets;
+    if (gap.parents) gap.vars.parents = gap.parents;
+    delete gap.targets;
+    delete gap.parents;
+    gap.object = gap.line.object;
+    gap.line = gap.line.id;
+  }
+
+  summary.health = groups;
+  summary.gaps = gaps;
+  // The reasons in words, as the mapping has them now, for the report of this run.
+  const codes = new Set(groups.flatMap((group) => Object.keys(group.reasons)));
+  summary.linkHealth = {
+    buckets: Object.fromEntries(BUCKETS.map((name) => [name, mapping.linkHealth.buckets[name].label])),
+    columns: Object.fromEntries([...new Set(groups.map((group) => group.from))].map((object) => [object, extraColumns(mapping.linkHealth, object)]).filter(([, list]) => list.length)),
+    reasons: Object.fromEntries([...codes].sort().map((code) => {
+      const { title, bucket, owner } = describeReason(mapping.linkHealth, code, null);
+      return [code, { title, bucket, owner, action: String(mapping.linkHealth.reasons[code]?.action ?? mapping.linkHealth.reasons.unclassified.action) }];
+    })),
+  };
+  if (run.persist) {
+    const byRule = new Map(rules.map((rule) => [rule.id, []]));
+    for (const gap of gaps) {
+      byRule.get(gap.ruleId)?.push({ id: gap.id, status: gap.status, key: gap.key, detail: gap.detail, context: gap.context, reason: gap.reason, vars: gap.vars });
+    }
+    for (const [ruleId, items] of byRule) await saveReviewItems(db, { ruleId, items, now: run.startedAt });
+  }
+}
+
 /**
  * One middleware run.
  *
  * 1. Ingest: copy the records of every object the enabled rules use from
  *    HubSpot into the staging database (everything the first time and once
  *    every FULL_REFRESH_HOURS, otherwise what was created or modified since
- *    the previous ingest).
+ *    the previous ingest). For a rule that follows merged records (an
+ *    Epicor Quote's hubspot_deal_id), the IDs staging cannot place are then
+ *    read from HubSpot by ID, so the surviving record of a merge is staged.
  * 2. Association rules, in the order listed in the mapping file (lines to
  *    header, tasks to header, header to deal, header to company, IC codes to
  *    company, quote to Epicor Contact). Matching happens in the staging database.
@@ -217,6 +288,9 @@ async function runDealAmounts(ctx, run, { touchedHeaderIds, headersWithNewLinks,
  * 4. Deal quote numbers: the quote number of an Epicor Quote is written onto
  *    the deal it is associated with, when the deal has exactly one quote and
  *    no quote number yet (dealQuoteNumber.js).
+ *
+ * After step 2 every record is put under one Link Health reason per line
+ * (health.js), and a live run brings the review list in line with it.
  *
  * mode "incremental" is the scheduled run. mode "full" (the reconcile
  * command) forces a full ingest and re-reads every association from HubSpot.
@@ -231,8 +305,8 @@ async function runDealAmounts(ctx, run, { touchedHeaderIds, headersWithNewLinks,
  * a header amount has changed since the middleware last recorded it.
  *
  * A dry run sends nothing to HubSpot. It still refreshes the staging copy and
- * stores the run and what it would have done; it does not touch the review
- * list or the recorded header amounts.
+ * stores the run and what it would have done, with the Link Health reasons;
+ * it does not touch the review list or the recorded header amounts.
  */
 export async function executeRun(ctx, { mode = 'incremental', limit = null, dealAmounts } = {}) {
   const { api, db, mapping, settings, logger } = ctx;
@@ -248,7 +322,10 @@ export async function executeRun(ctx, { mode = 'incremental', limit = null, deal
     status: 'failed',
     ingest: {},
     rules: [],
+    merged: [],
     health: null,
+    linkHealth: null,
+    gaps: [],
     dealAmount: null,
     dealQuoteNumber: null,
     api: null,
@@ -300,6 +377,10 @@ export async function executeRun(ctx, { mode = 'incremental', limit = null, deal
       const { changed, objectKey, ...counts } = result;
       summary.ingest[key] = counts;
       run.changed[key] = changed;
+    }
+    for (const rule of enabledRules(mapping)) {
+      const looked = await resolveMergedTargets(ctx, rule, { runId: summary.runId, startedAt });
+      if (looked) summary.merged.push(looked);
     }
 
     // Lines that arrived since the last recording run that reached the deal
@@ -374,8 +455,8 @@ export async function executeRun(ctx, { mode = 'incremental', limit = null, deal
         });
       }
     }
-    summary.health = linkHealth(mapping, enabledRules(mapping), run.outcomes, settings);
-    for (const { rules, keys, ...counts } of summary.health) log.info('link health', counts);
+    const values = new Map();
+    await recordLinkHealth(ctx, run, summary, { values });
 
     if (dealCfg.enabled) {
       const stats = newDealAmountStats();
@@ -409,7 +490,13 @@ export async function executeRun(ctx, { mode = 'incremental', limit = null, deal
       await syncDealQuoteNumbers(ctx, run, { plannedLinks: plannedQuoteNumberLinks }, stats);
       const { changes, held, failures, ...counts } = stats;
       log.info('deal quote numbers processed', counts);
+      // A quote whose deal just got its quote number is linked by the next run: say so instead of asking for a decision.
+      if (changes.length) {
+        const stamped = { pair: `${quoteNumberCfg.header}>${quoteNumberCfg.deal}`, ids: new Set(changes.map((change) => String(change.headerId))) };
+        await recordLinkHealth(ctx, run, summary, { stamped, values });
+      }
     }
+    for (const { rules, keys, reasons, ...counts } of summary.health) log.info('link health', counts);
 
     summary.status = summarizeStatus(summary);
     summary.stateSaved = run.persist;

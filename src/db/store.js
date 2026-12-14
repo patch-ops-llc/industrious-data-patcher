@@ -90,6 +90,24 @@ export async function* recordPages(db, objectKey, pageSize = BULK) {
   }
 }
 
+/**
+ * Remembers the IDs of an object that HubSpot did not return when they were
+ * read by ID (ingest.js, resolveMergedTargets), and forgets the ones it did.
+ */
+export async function saveMergedLookups(db, { objectKey, notFound = [], found = [], now }) {
+  for (const part of chunk(notFound, 500)) {
+    await db.query(
+      `INSERT INTO merged_lookups (object_key, hubspot_id, looked_up_at)
+       SELECT $1, id, $3 FROM unnest($2::text[]) AS t(id)
+       ON CONFLICT (object_key, hubspot_id) DO UPDATE SET looked_up_at = EXCLUDED.looked_up_at`,
+      [objectKey, part, now],
+    );
+  }
+  for (const part of chunk(found, 500)) {
+    await db.query('DELETE FROM merged_lookups WHERE object_key = $1 AND hubspot_id = ANY($2::text[])', [objectKey, part]);
+  }
+}
+
 export async function getCursor(db, objectKey) {
   const { rows } = await db.query('SELECT changes_since, full_ingest_at, properties_read FROM ingest_cursors WHERE object_key = $1', [objectKey]);
   return rows[0]
@@ -354,10 +372,12 @@ export async function insertActions(db, { runId, ruleId, fromType, toType, links
  * Brings the open review list of one rule in line with what this run found.
  * Only differences are written: new items are added, items whose reason
  * changed are updated, and items that no longer apply are closed.
+ * An item is { id, status, key, detail, context, reason, vars }; reason is the
+ * Link Health reason code and vars the values its action sentence uses.
  */
 export async function saveReviewItems(db, { ruleId, items, now }) {
   const { rows } = await db.query(
-    'SELECT hubspot_id, status, match_key, detail, context FROM review_items WHERE rule_id = $1 AND resolved_at IS NULL',
+    'SELECT hubspot_id, status, match_key, detail, context, reason, vars FROM review_items WHERE rule_id = $1 AND resolved_at IS NULL',
     [ruleId],
   );
   const open = new Map(rows.map((row) => [row.hubspot_id, row]));
@@ -369,23 +389,29 @@ export async function saveReviewItems(db, { ruleId, items, now }) {
     const key = item.key || '';
     const detail = item.detail || '';
     const context = item.context ?? null;
+    const reason = item.reason ?? null;
+    const vars = item.vars ?? null;
     if (!before || before.status !== item.status || before.match_key !== key || before.detail !== detail
-      || canonicalJson(before.context ?? null) !== canonicalJson(context)) {
-      changed.push({ id: item.id, status: item.status, key, detail, context });
+      || (before.reason ?? null) !== reason
+      || canonicalJson(before.context ?? null) !== canonicalJson(context)
+      || canonicalJson(before.vars ?? null) !== canonicalJson(vars)) {
+      changed.push({ id: item.id, status: item.status, key, detail, context, reason, vars });
     }
   }
   const resolved = [...open.keys()].filter((id) => !current.has(id));
 
   for (const group of chunk(changed, BULK * 2)) {
     await db.query(
-      `INSERT INTO review_items (rule_id, hubspot_id, status, match_key, detail, context, first_seen_at, updated_at)
-       SELECT $1, x.id, x.status, x.key, x.detail, NULLIF(x.context, 'null'::jsonb), $3::timestamptz, $3::timestamptz
-       FROM jsonb_to_recordset($2::jsonb) AS x(id text, status text, key text, detail text, context jsonb)
+      `INSERT INTO review_items (rule_id, hubspot_id, status, match_key, detail, context, reason, vars, first_seen_at, updated_at)
+       SELECT $1, x.id, x.status, x.key, x.detail, NULLIF(x.context, 'null'::jsonb), x.reason, NULLIF(x.vars, 'null'::jsonb), $3::timestamptz, $3::timestamptz
+       FROM jsonb_to_recordset($2::jsonb) AS x(id text, status text, key text, detail text, context jsonb, reason text, vars jsonb)
        ON CONFLICT (rule_id, hubspot_id) DO UPDATE SET
          status = EXCLUDED.status,
          match_key = EXCLUDED.match_key,
          detail = EXCLUDED.detail,
          context = EXCLUDED.context,
+         reason = EXCLUDED.reason,
+         vars = EXCLUDED.vars,
          first_seen_at = CASE WHEN review_items.resolved_at IS NULL THEN review_items.first_seen_at ELSE EXCLUDED.first_seen_at END,
          updated_at = EXCLUDED.updated_at,
          resolved_at = NULL`,
@@ -409,24 +435,45 @@ export async function openReviewCounts(db) {
   return rows.map((row) => ({ ruleId: row.rule_id, status: row.status, count: row.n }));
 }
 
+/** Open review items counted by rule and Link Health reason code. reason is '' for an item that has none yet. */
+export async function openReviewReasonCounts(db) {
+  const { rows } = await db.query(
+    `SELECT rule_id, COALESCE(reason, '') AS reason, count(*)::int AS n FROM review_items
+     WHERE resolved_at IS NULL GROUP BY rule_id, COALESCE(reason, '') ORDER BY rule_id, 2`,
+  );
+  return rows.map((row) => ({ ruleId: row.rule_id, reason: row.reason, count: row.n }));
+}
+
+const REVIEW_COLUMNS = 'rule_id, hubspot_id, status, match_key, detail, context, reason, vars, first_seen_at';
+
+const reviewItemRow = (row) => ({
+  id: row.hubspot_id,
+  ruleId: row.rule_id,
+  status: row.status,
+  key: row.match_key,
+  detail: row.detail,
+  context: row.context ?? null,
+  reason: row.reason ?? null,
+  vars: row.vars ?? null,
+  firstSeenAt: iso(row.first_seen_at),
+});
+
 export async function openReviewItems(db, ruleId) {
   const { rows } = await db.query(
-    `SELECT hubspot_id, status, match_key, detail, context, first_seen_at FROM review_items
+    `SELECT ${REVIEW_COLUMNS} FROM review_items
      WHERE rule_id = $1 AND resolved_at IS NULL ORDER BY length(hubspot_id), hubspot_id`,
     [ruleId],
   );
-  return rows.map((row) => ({ id: row.hubspot_id, status: row.status, key: row.match_key, detail: row.detail, context: row.context ?? null, firstSeenAt: row.first_seen_at }));
+  return rows.map((row) => ({ ...reviewItemRow(row), firstSeenAt: row.first_seen_at }));
 }
 
-const reviewItemRow = (row) => ({ id: row.hubspot_id, status: row.status, key: row.match_key, detail: row.detail, context: row.context ?? null, firstSeenAt: iso(row.first_seen_at) });
-
 /**
- * Open review items of one rule and one reason, newest first (admin page).
+ * Open review items of one rule and one status, newest first (admin page).
  * limit null returns them all, up to max.
  */
 export async function reviewItemsList(db, { ruleId, status, limit = null, offset = 0, max = 100_000 }) {
   const { rows } = await db.query(
-    `SELECT hubspot_id, status, match_key, detail, context, first_seen_at FROM review_items
+    `SELECT ${REVIEW_COLUMNS} FROM review_items
      WHERE rule_id = $1 AND status = $2 AND resolved_at IS NULL
      ORDER BY first_seen_at DESC, length(hubspot_id), hubspot_id LIMIT $3 OFFSET $4`,
     [ruleId, status, limit ?? max, offset],
@@ -434,15 +481,45 @@ export async function reviewItemsList(db, { ruleId, status, limit = null, offset
   return rows.map(reviewItemRow);
 }
 
+/**
+ * Open review items of one line (the rules that link the same two record
+ * types), newest first. reasons null lists every reason; otherwise only the
+ * given reason codes, where '' stands for an item without one.
+ */
+export async function reviewItemsOfLine(db, { ruleIds, reasons = null, limit = null, offset = 0, max = 100_000 }) {
+  const { rows } = await db.query(
+    `SELECT ${REVIEW_COLUMNS} FROM review_items
+     WHERE rule_id = ANY(${ID_ARRAY(1)}) AND resolved_at IS NULL
+       AND ($2::jsonb IS NULL OR COALESCE(reason, '') = ANY(${ID_ARRAY(2)}))
+     ORDER BY first_seen_at DESC, length(hubspot_id), hubspot_id LIMIT $3 OFFSET $4`,
+    [JSON.stringify(ruleIds), reasons ? JSON.stringify(reasons) : null, limit ?? max, offset],
+  );
+  return rows.map(reviewItemRow);
+}
+
 /** Open review items of one list whatever the reason, newest first (the deals held by the deal quote number step). */
 export async function reviewItemsOfRule(db, { ruleId, limit = null, offset = 0, max = 100_000 }) {
   const { rows } = await db.query(
-    `SELECT hubspot_id, status, match_key, detail, context, first_seen_at FROM review_items
+    `SELECT ${REVIEW_COLUMNS} FROM review_items
      WHERE rule_id = $1 AND resolved_at IS NULL
      ORDER BY first_seen_at DESC, length(hubspot_id), hubspot_id LIMIT $2 OFFSET $3`,
     [ruleId, limit ?? max, offset],
   );
   return rows.map(reviewItemRow);
+}
+
+/** The mapped values of staged records, by record ID: Map(id -> properties). Records that are gone are left out. */
+export async function stagedProperties(db, { objectKey, ids }) {
+  const out = new Map();
+  for (const group of chunk([...ids], BULK * 5)) {
+    const { rows } = await db.query(
+      `SELECT hubspot_id, properties FROM staging_records
+       WHERE object_key = $1 AND hubspot_id = ANY(${ID_ARRAY(2)})`,
+      [objectKey, idList(group)],
+    );
+    for (const row of rows) out.set(row.hubspot_id, row.properties || {});
+  }
+  return out;
 }
 
 /** When the review lists were last brought up to date: when the latest live run that saved its findings finished. */

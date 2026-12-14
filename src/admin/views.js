@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { bucketCounts, BUCKETS, DEFAULT_BUCKETS, healthShare } from '../linkReasons.js';
 
 const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 
@@ -153,7 +154,51 @@ function share(linked, of) {
   return `${(Math.floor((linked / of) * 1000) / 10).toFixed(1)}%`;
 }
 
-function healthRow(group, dryRun, review) {
+const BUCKET_TONES = { expected: 'quiet', fix_in_epicor: 'warn', fix_in_hubspot: 'warn', needs_decision: 'warn', next_run: 'quiet' };
+
+/**
+ * One line of Link health by bucket: how many records are healthy, and for
+ * every other bucket how many are in it, each a link to those records. The
+ * percentage is healthy over everything that is not expected. The buckets are
+ * worked out from the reasons the run recorded and the mapping as it is now.
+ */
+function bucketRow(group, linkHealth, review) {
+  const n = (value) => Math.max(0, Number(value) || 0);
+  const records = n(group.records);
+  const buckets = linkHealth ? bucketCounts(linkHealth, group.reasons) : Object.fromEntries(BUCKETS.map((name) => [name, n(group.buckets?.[name])]));
+  const healthy = buckets.healthy;
+  const counted = Math.max(0, records - buckets.expected);
+  const percent = healthShare(healthy, counted);
+  const complete = counted > 0 && healthy >= counted;
+  const width = counted ? Math.min(100, (healthy / counted) * 100).toFixed(2) : '0';
+  const line = `${group.from}-${group.to}`.replace(/[^A-Za-z0-9_-]/g, '');
+  const label = (bucket) => esc(linkHealth?.buckets?.[bucket]?.label || DEFAULT_BUCKETS[bucket].label);
+  const chips = BUCKETS.filter((bucket) => bucket !== 'healthy' && buckets[bucket] > 0).map((bucket) => {
+    const inner = `<strong>${count(buckets[bucket])}</strong> ${label(bucket)}`;
+    return `<li class="chip ${BUCKET_TONES[bucket]}">${review ? `<a href="/review/records?line=${esc(encodeURIComponent(line))}&amp;bucket=${esc(bucket)}">${inner}</a>` : inner}</li>`;
+  });
+  if (complete) chips.unshift(`<li class="chip good">Every ${buckets.expected ? 'counted ' : ''}record is healthy</li>`);
+  if (!records) chips.push('<li class="chip quiet">No records yet</li>');
+  const keys = (group.keys || []).map((key) => `<code>${esc(key)}</code>`).join(' or ');
+  return `<li class="health-row">
+<div class="health-what">
+<p class="health-name">${esc(group.fromLabel)} <span class="health-to">to</span> ${esc(group.toLabel)}</p>
+<p class="hint">${plural(records, 'record', 'records')}${buckets.expected ? `, ${count(buckets.expected)} expected and left out of the percentage` : ''}${keys ? `. Matched on ${keys}.` : '.'}</p>
+</div>
+<div class="health-figure">
+<p class="health-share${complete ? ' good' : ''}">${percent ?? '&ndash;'}</p>
+<p class="health-count"><strong>${count(healthy)}</strong> of ${count(counted)} healthy</p>
+</div>
+<svg class="health-bar" role="img" aria-label="${percent ? `${percent} healthy` : 'Nothing to link'}" width="100%" height="8" focusable="false"><rect class="track" width="100%" height="8"></rect><rect class="fill${complete ? ' good' : ''}" width="${width}%" height="8"></rect></svg>
+<ul class="chips">
+${chips.join('\n')}
+</ul>
+</li>`;
+}
+
+// A run stored before the reasons existed has no buckets: it is shown as it was counted then.
+function healthRow(group, dryRun, review, linkHealth = null) {
+  if (group.reasons && typeof group.reasons === 'object') return bucketRow(group, linkHealth, review);
   const n = (value) => Math.max(0, Number(value) || 0);
   const [records, withKey, linked, skipped] = [n(group.records), n(group.withKey), n(group.linked), n(group.skipped)];
   const percent = share(linked, withKey);
@@ -199,7 +244,7 @@ ${chips}
 }
 
 /** How many records of each type are linked to the record their ID matches, as the last finished run found it. */
-function healthCard(health, review) {
+function healthCard(health, review, linkHealth = null, waiting = null) {
   const groups = Array.isArray(health?.groups) ? health.groups : [];
   if (!groups.length) {
     return `<section class="card">
@@ -211,11 +256,28 @@ function healthCard(health, review) {
   const caveat = health.dryRun
     ? ' That was a dry run, so nothing was linked by it.'
     : health.limit ? ` That run was limited to ${esc(health.limit)} records per association.` : '';
+  if (groups.every((group) => group.reasons && typeof group.reasons === 'object')) {
+    const label = (bucket) => esc(linkHealth?.buckets?.[bucket]?.label || DEFAULT_BUCKETS[bucket].label);
+    const owner = (bucket) => esc(linkHealth?.buckets?.[bucket]?.owner || DEFAULT_BUCKETS[bucket].owner);
+    const held = [
+      waiting?.dealAmounts ? `${plural(waiting.dealAmounts, 'deal amount change is', 'deal amount changes are')} held` : '',
+      waiting?.dealQuoteNumbers ? `${plural(waiting.dealQuoteNumbers, 'deal has', 'deals have')} a quote number that was not written` : '',
+    ].filter(Boolean);
+    return `<section class="card">
+<h2>Link health</h2>
+<p class="muted">Every record is healthy, or it is in a bucket that says who acts. As of the ${kind} finished <span class="nowrap">${esc(when(health.finishedAt))}</span>.${caveat}</p>
+<ul class="health">
+${groups.map((group) => bucketRow(group, linkHealth, review)).join('\n')}
+</ul>
+<p class="hint">The percentage is healthy records over all records except the expected ones. ${label('fix_in_epicor')}: ${owner('fix_in_epicor')}. ${label('fix_in_hubspot')}: ${owner('fix_in_hubspot')}. ${label('needs_decision')}: ${owner('needs_decision')}. ${label('next_run')}: the service links it on its next live run. A record is counted once per line, under its primary reason.${review ? ' Choose a count to see the records with their reason, owner and action, or open <a href="/review">Review</a>.' : ''}</p>${held.length ? `
+<p class="hint">Also waiting for a decision${review ? ', listed under <a href="/review">Review</a>' : ''}: ${held.join('; ')}.</p>` : ''}
+</section>`;
+  }
   return `<section class="card">
 <h2>Link health</h2>
 <p class="muted">How many records of each type are linked in HubSpot to the record their ID matches. As of the ${kind} finished <span class="nowrap">${esc(when(health.finishedAt))}</span>.${caveat}</p>
 <ul class="health">
-${groups.map((group) => healthRow(group, health.dryRun, review)).join('\n')}
+${groups.map((group) => healthRow(group, health.dryRun, review, linkHealth)).join('\n')}
 </ul>
 <p class="hint">The percentage is the share of records that carry an ID. Records without an ID cannot be matched and are listed separately.${groups.some((group) => group.skip && Number(group.skipped) > 0) ? ' Skipped records are not evaluated: they are left out of the percentage and are not on any list.' : ''}${review ? ' The records that are held, unmatched or without an ID are listed under <a href="/review">Review</a>.' : ''}</p>
 </section>`;
@@ -417,7 +479,7 @@ ${options}
 </section>`;
 }
 
-export function dashboardPage({ csrf, run, health = null, review = false, alertSettings, alertState, channels, fromAddress, service, password, sync = null, form = null, notice = null, error = null, maxRecipients }) {
+export function dashboardPage({ csrf, run, health = null, linkHealth = null, waiting = null, review = false, alertSettings, alertState, channels, fromAddress, service, password, sync = null, form = null, notice = null, error = null, maxRecipients }) {
   const values = form || {
     enabled: alertSettings.enabled,
     recipients: alertSettings.emailRecipients.join('\n'),
@@ -428,7 +490,7 @@ export function dashboardPage({ csrf, run, health = null, review = false, alertS
   const body = `${notice ? `<p class="notice good" role="status">${esc(notice)}</p>` : ''}
 ${error ? `<p class="notice bad" role="alert">${esc(error)}</p>` : ''}
 ${refresh ? `<p class="notice info" role="status">A run is in progress. This page reloads every ${RELOAD_SECONDS} seconds until it finishes.</p>` : ''}
-${healthCard(health, review)}
+${healthCard(health, review, linkHealth, waiting)}
 ${lastRunCard(run, sync, hidden, review)}
 <div class="columns">
 <div class="column">

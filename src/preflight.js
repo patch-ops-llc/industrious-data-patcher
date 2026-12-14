@@ -77,6 +77,9 @@ export async function runPreflight(ctx) {
         add(`property ${key}.${propKey}`, !required, required ? 'not filled in' : 'not filled in (only needed by a part that is switched off)');
       } else if (properties.has(name)) {
         add(`property ${key}.${propKey} (${name})`, true, `type ${properties.get(name).type}`);
+      } else if ((obj.optional || []).includes(propKey)) {
+        // An optional property is left out of the read when the object does not have it; the run goes on without it.
+        add(`property ${key}.${propKey} (${name})`, true, 'optional, and not on this object: left out of the read, so what it feeds stays blank');
       } else {
         add(`property ${key}.${propKey} (${name})`, false, 'no such property on this object');
       }

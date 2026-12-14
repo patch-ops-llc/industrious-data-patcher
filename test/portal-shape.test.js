@@ -259,7 +259,13 @@ test('portal shape: "no match" for the quote number rule means the quote has no 
   }
   assert.deepEqual(fake.associated(P.quote, byHand.quote, P.deal), [handDeal]);
   assert.deepEqual(fake.associated(P.quote, heldWithDeal.quote, P.deal), [heldWithDeal.deal]);
-  assert.deepEqual(await h.review('header_to_deal_by_quote_number'), { [none.quote]: 'no_target', [heldWithDeal.quote]: 'multiple_targets' });
+  // On the Review list a quote is once per line, under one reason. The quote with no deal at all is listed by the
+  // deal ID rule, which speaks first: it has no deal ID. So is the quote with a deal made by hand, as a decision.
+  // The quote whose number is typed on two other deals stays held, although it has its deal through the deal ID.
+  assert.deepEqual(await h.review('header_to_deal_by_quote_number'), { [heldWithDeal.quote]: 'multiple_targets' });
+  assert.deepEqual(await h.review('header_to_deal'), { [none.quote]: 'missing_key', [byHand.quote]: 'missing_key' });
+  const reasons = Object.fromEntries((await h.db.query(`SELECT hubspot_id, reason FROM review_items WHERE rule_id LIKE 'header_to_deal%' AND resolved_at IS NULL`)).rows.map((r) => [r.hubspot_id, r.reason]));
+  assert.deepEqual(reasons, { [none.quote]: 'quote_without_deal', [byHand.quote]: 'deal_link_unconfirmed', [heldWithDeal.quote]: 'quote_number_on_multiple_deals' });
 
   // Between full refreshes the staging copy answers: nothing is read again and the result is the same.
   fake.advance(30);
@@ -319,7 +325,9 @@ test('portal shape: a quote that already has a different deal also gets the deal
       assert.deepEqual(fake.associationTypes(P.quote, existing.quote, P.deal, existing.deal), [99]);
       assert.deepEqual(fake.associationTypes(P.quote, existing.quote, P.deal, otherDeal), [99]);
       assert.ok(fake.writes.every((w) => w.kind === 'associate' || w.kind === 'update'), 'associations are only ever added');
+      // Held by the quote number rule and linked to its own deal by the deal ID rule: listed once, as held.
       assert.deepEqual(await h.review('header_to_deal_by_quote_number'), { [held.quote]: 'multiple_targets' });
+      assert.deepEqual(await h.review('header_to_deal'), {});
       // The one other thing written: the quote number, onto the three deals that had none and have exactly one quote.
       const updates = fake.writes.filter((w) => w.kind === 'update').flatMap((w) => w.inputs);
       assert.deepEqual(updates.map((input) => [input.id, input.properties]).sort(), [

@@ -1,10 +1,13 @@
+import { bucketOf, BUCKETS, describeReason } from '../linkReasons.js';
 import { DEAL_QUOTE_NUMBER_HOLDS, dealQuoteNumberHoldText, recordUrl } from '../review.js';
 import { count, esc, plural, sections, shell, when } from './views.js';
 
 /**
- * The Review section of the admin page: the records a run held for review or
- * could not match, and the deal amount changes the guard holds. Everything
- * here is read from the staging database. The one thing that can be changed is
+ * The Review section of the admin page: the records that are not linked, each
+ * once per line with its Link Health reason, who acts on it and what to do,
+ * and the deal amount changes the guard holds. Everything here is read from
+ * the staging database; the bucket, owner and action of a reason come from the
+ * mapping (linkHealth), so they can change without a run. The one thing that can be changed is
  * releasing a held deal amount change, which is recorded in the staging
  * database and acted on by the service's next run.
  */
@@ -35,9 +38,62 @@ const REASONS = {
     title: 'Failed',
     explain: () => 'HubSpot refused the association for each of these. The error is shown with the record; the next run tries again.',
   },
+  pending: {
+    column: 'Not linked yet',
+    title: 'Not linked yet',
+    explain: (rule) => `Each of these matches a ${rule.to.label} and is not linked to it yet. The next live run links it.`,
+  },
+  skipped: {
+    column: 'Left out',
+    title: 'Left out by the rule',
+    explain: (rule) => `The rule leaves these out without evaluating them${rule.skip ? ` (${rule.skip.property} below ${rule.skip.cutoff})` : ''}. They are expected, and are left out of the Link health percentage.`,
+  },
 };
 
 export const reasonTitle = (status) => REASONS[status]?.title ?? status;
+
+// ---- Link Health reasons ---------------------------------------------------
+
+/** "quote_number=Q-1" is shown as Q-1 when the rule matches on that one property. */
+function keyValue(rule, key) {
+  const text = String(key ?? '');
+  if (rule.keys.length === 1 && text.startsWith(`${rule.keys[0]}=`)) return text.slice(rule.keys[0].length + 1);
+  return text;
+}
+
+/** The rule a review item was written under, or the one the list is for. */
+const ruleOf = (catalog, item, fallback = null) => catalog.rules.find((rule) => rule.id === item.ruleId) || fallback;
+
+/** The line a rule belongs to: the rules that link the same two kinds of record. */
+const pairOf = (catalog, rule) => catalog.pairs.find((pair) => pair.rules.some((r) => r.id === rule.id)) || { id: '', from: rule.from, to: rule.to, rules: [rule], columns: [], quoteNumber: false };
+
+/** Why a review item is on the list: { code, title, bucket, bucketLabel, owner, action }, the action written out for this record. */
+export function itemReason(catalog, rule, item) {
+  return describeReason(catalog.linkHealth, item.reason, {
+    ...(item.vars || {}),
+    id: item.id,
+    key: keyValue(rule, item.key),
+    fromLabel: rule.from.label,
+    toLabel: rule.to.label,
+    cutoff: rule.skip?.cutoff,
+  });
+}
+
+const REASON_HEAD = '<th>Reason</th><th>Owner</th><th>Action</th>';
+const reasonCells = (reason) => `<td data-label="Reason" class="detail">${esc(reason.title)}<span class="sub">${esc(reason.bucketLabel)}</span></td><td data-label="Owner">${esc(reason.owner)}</td><td data-label="Action" class="detail">${esc(reason.action)}</td>`;
+// The columns every CSV download ends with. "Reason" is already the name of an older column, so the Link Health reason is "Gap reason".
+const REASON_CSV_HEAD = ['Gap reason', 'Reason code', 'Bucket', 'Owner', 'Action'];
+const reasonCsv = (reason) => [reason.title, reason.code, reason.bucketLabel, reason.owner, reason.action];
+
+const columnHead = (pair) => pair.columns.map((column) => `<th>${esc(column.label)}</th>`).join('');
+const columnCells = (pair, item) => pair.columns.map((column) => `<td data-label="${esc(column.label)}">${blank(item.vars?.[column.property])}</td>`).join('');
+const columnCsvHead = (pair) => pair.columns.map((column) => column.label);
+const columnCsv = (pair, item) => pair.columns.map((column) => item.vars?.[column.property] ?? '');
+
+/** The address of a line's list, narrowed to a bucket or to one reason. */
+export function lineUrl(pairId, { bucket = null, reason = null, csv = false } = {}) {
+  return `/review/records${csv ? '.csv' : ''}?line=${encodeURIComponent(pairId)}${bucket ? `&bucket=${encodeURIComponent(bucket)}` : ''}${reason !== null && reason !== undefined ? `&reason=${encodeURIComponent(reason)}` : ''}`;
+}
 
 // Epicor Quote to Epicor Contact (add-only). The reason codes are the ones the run records with each quote.
 const TIE_POLICY_TEXT = {
@@ -63,7 +119,8 @@ export function quoteContactReason(item) {
 
 const QUOTE_CONTACT_EXPLAIN = {
   multiple_targets: (rule) => `Each of these quotes names a contact number that fits more than one ${rule.to.label}, so the service did not choose. Either the number exists both at customer level and on the quote's ship-to and the quote is dated before ${rule.quoteContact.cutoverDate} or has no usable quote date, or two ${rule.to.label} records carry the same customer, ship-to and contact number. Both candidates are shown, with whether the quote already carries them. Nothing is removed from a quote: to settle one, link the right contact to the quote in HubSpot, or leave it as it is. A quote stays on this list for as long as more than one contact fits it.`,
-  no_target: (rule) => `Each of these quotes names a contact number that no ${rule.to.label} carries for its customer at customer level or on the quote's ship-to. The reason says whether the number exists on another ship-to of that customer or not at all. The next run links a quote as soon as a matching ${rule.to.label} exists. Quotes whose contact number is blank or 0 name no contact and are not listed.`,
+  no_target: (rule) => `Each of these quotes names a contact number that no ${rule.to.label} carries for its customer at customer level or on the quote's ship-to. The reason says whether the number exists on another ship-to of that customer or not at all. The next run links a quote as soon as a matching ${rule.to.label} exists. Quotes whose contact number is blank or 0 name no contact; they are listed under their own reason.`,
+  missing_key: () => 'Each of these quotes names no contact: its contact number is blank or 0, or its customer number is blank. Nothing is linked for them, and nothing is removed. The reason says which value is missing and what to do.',
 };
 
 const explain = (rule, status) => (rule.quoteContact && QUOTE_CONTACT_EXPLAIN[status] ? QUOTE_CONTACT_EXPLAIN[status](rule) : REASONS[status].explain(rule));
@@ -86,16 +143,20 @@ function candidateCell(catalog, rule, item, role) {
   }).join('');
 }
 
-const blank = (value) => (String(value ?? '') === '' ? '<span class="muted">blank</span>' : esc(value));
+function blank(value) {
+  return String(value ?? '') === '' ? '<span class="muted">blank</span>' : esc(value);
+}
 
 function quoteContactTable(catalog, rule, status, items) {
   const roles = status === 'multiple_targets' ? ['customer_level', 'ship_to'] : ['other_ship_to'];
+  const pair = pairOf(catalog, rule);
   const rows = items.map((item) => {
     const q = item.context?.quote || {};
-    return `<tr><td data-label="${esc(rule.from.label)}">${recordLink(catalog, rule.from, item.id)}${q.quoteNumber ? `<span class="sub">Quote ${esc(q.quoteNumber)}</span>` : ''}</td><td data-label="Customer">${blank(q.customerNumber)}</td><td data-label="Ship to">${blank(q.shipTo)}</td><td data-label="Contact number">${blank(q.contactNumber)}</td><td data-label="Date quoted" class="nowrap">${q.day ? esc(q.day) : blank(q.dateQuoted)}</td><td data-label="Why" class="detail">${esc(quoteContactReason(item))}</td>${roles.map((role) => `<td data-label="${ROLE_HEADINGS[role]}">${candidateCell(catalog, rule, item, role)}</td>`).join('')}<td data-label="On the list since" class="nowrap">${esc(when(item.firstSeenAt))}</td></tr>`;
+    const reason = itemReason(catalog, rule, item);
+    return `<tr><td data-label="${esc(rule.from.label)}">${recordLink(catalog, rule.from, item.id)}${q.quoteNumber ? `<span class="sub">Quote ${esc(q.quoteNumber)}</span>` : ''}</td><td data-label="Customer">${blank(q.customerNumber)}</td><td data-label="Ship to">${blank(q.shipTo)}</td><td data-label="Contact number">${blank(q.contactNumber)}</td><td data-label="Date quoted" class="nowrap">${q.day ? esc(q.day) : blank(q.dateQuoted)}</td><td data-label="Why" class="detail">${esc(quoteContactReason(item))}</td>${roles.map((role) => `<td data-label="${ROLE_HEADINGS[role]}">${candidateCell(catalog, rule, item, role)}</td>`).join('')}${columnCells(pair, item)}${reasonCells(reason)}<td data-label="On the list since" class="nowrap">${esc(when(item.firstSeenAt))}</td></tr>`;
   }).join('\n');
   return `<div class="table-wrap"><table class="rules records candidates">
-<thead><tr><th>${esc(rule.from.label)}</th><th>Customer</th><th>Ship to</th><th>Contact number</th><th>Date quoted</th><th>Why</th>${roles.map((role) => `<th>${ROLE_HEADINGS[role]}</th>`).join('')}<th>On the list since</th></tr></thead>
+<thead><tr><th>${esc(rule.from.label)}</th><th>Customer</th><th>Ship to</th><th>Contact number</th><th>Date quoted</th><th>Why</th>${roles.map((role) => `<th>${ROLE_HEADINGS[role]}</th>`).join('')}${columnHead(pair)}${REASON_HEAD}<th>On the list since</th></tr></thead>
 <tbody>
 ${rows}
 </tbody>
@@ -111,7 +172,9 @@ export function quoteContactCsvRows(catalog, rule, status, items) {
     'Customer number', 'Ship to', 'Person contact number', 'Date quoted',
     ...roles.flatMap((role) => [`${names[role]} record ID`, `${names[role]} link`, `${names[role]} name`, ...(role === 'customer_level' ? [] : [`${names[role]} ship to`]), `${names[role]} already on the quote`]),
     'Cutover date', 'Detail', 'On the list since',
+    ...REASON_CSV_HEAD, ...columnCsvHead(pairOf(catalog, rule)),
   ];
+  const pair = pairOf(catalog, rule);
   const join = (values) => values.join('; ');
   const rows = [head];
   for (const item of items) {
@@ -130,6 +193,7 @@ export function quoteContactCsvRows(catalog, rule, status, items) {
         ];
       }),
       item.context?.cutoverDate ?? '', item.detail, item.firstSeenAt,
+      ...reasonCsv(itemReason(catalog, rule, item)), ...columnCsv(pair, item),
     ]);
   }
   return rows;
@@ -158,13 +222,6 @@ function detailWithLinks(catalog, rule, detail) {
     last = match.index + match[0].length;
   }
   return out + esc(text.slice(last));
-}
-
-/** "quote_number=Q-1" is shown as Q-1 when the rule matches on that one property. */
-function keyValue(rule, key) {
-  const text = String(key ?? '');
-  if (rule.keys.length === 1 && text.startsWith(`${rule.keys[0]}=`)) return text.slice(rule.keys[0].length + 1);
-  return text;
 }
 
 function money(value) {
@@ -217,34 +274,62 @@ const page = (options) => shell({ nav: sections('review', true), ...options });
 
 const listUrl = (ruleId, status) => `/review/records?rule=${encodeURIComponent(ruleId)}&status=${encodeURIComponent(status)}`;
 
-/** The Review overview: what is held and what is unmatched, per kind of record, each count a link to its list. */
-export function reviewPage({ csrf, dryRun, catalog, counts, holds, asOf, quoteNumbers = { held: 0, written: 0 }, notice = null, error = null }) {
-  const of = (ruleId, status) => counts.find((c) => c.ruleId === ruleId && c.status === status)?.count ?? 0;
-  const cell = (rule, status, label) => {
-    const n = of(rule.id, status);
-    return `<td class="num" data-label="${label}">${n ? `<a href="${esc(listUrl(rule.id, status))}">${count(n)}</a>` : '0'}</td>`;
-  };
-  const total = (statuses) => counts.filter((c) => statuses.includes(c.status) && catalog.rules.some((rule) => rule.id === c.ruleId)).reduce((sum, c) => sum + c.count, 0);
-  const heldAssociations = total(['multiple_targets', 'associated_elsewhere']);
-  const unmatched = total(['no_target']);
-  const noId = total(['missing_key']);
-  const failed = total(['failed']);
+const bucketLabel = (catalog, bucket) => catalog.linkHealth.buckets[bucket]?.label || bucket;
 
+/** { reasonCode: records } for one line, from the open review items counted by rule and reason. */
+function lineReasons(pair, reasonCounts) {
+  const out = {};
+  for (const c of reasonCounts) {
+    if (pair.rules.some((rule) => rule.id === c.ruleId)) out[c.reason] = (out[c.reason] || 0) + c.count;
+  }
+  return out;
+}
+
+/** { bucket: records } for { reasonCode: records }, as the mapping buckets the reasons now. */
+function bucketTotals(catalog, reasons) {
+  const out = Object.fromEntries(BUCKETS.map((bucket) => [bucket, 0]));
+  for (const [code, n] of Object.entries(reasons)) out[bucketOf(catalog.linkHealth, code)] += n;
+  return out;
+}
+
+/** The links that narrow a line's list to one bucket. current is the bucket shown, or null for all of them. */
+function bucketFilter(catalog, pair, totals, current) {
+  const all = BUCKETS.reduce((sum, bucket) => sum + totals[bucket], 0);
+  const link = (href, text, on) => (on ? `<strong aria-current="true">${text}</strong>` : `<a href="${esc(href)}">${text}</a>`);
+  const parts = [link(lineUrl(pair.id), `All ${count(all)}`, current === null)];
+  for (const bucket of BUCKETS) {
+    if (!totals[bucket] && bucket !== current) continue;
+    parts.push(link(lineUrl(pair.id, { bucket }), `${esc(bucketLabel(catalog, bucket))} ${count(totals[bucket])}`, bucket === current));
+  }
+  return `<p class="filters"><span class="filters-label">Show</span> ${parts.join(' ')}</p>`;
+}
+
+/** The Review overview: what is not healthy, per line and reason, each count a link to its list. */
+export function reviewPage({ csrf, dryRun, catalog, reasonCounts = [], holds, asOf, quoteNumbers = { held: 0, written: 0 }, notice = null, error = null }) {
+  const totals = Object.fromEntries(BUCKETS.map((bucket) => [bucket, 0]));
   const pairs = catalog.pairs.map((pair) => {
-    const elsewhere = pair.rules.some((rule) => of(rule.id, 'associated_elsewhere') > 0);
-    const rows = pair.rules.map((rule) => `<tr><td>${esc(rule.label)}<span class="sub">Matched on ${rule.keys.map((key) => `<code>${esc(key)}</code>`).join(' and ')}</span></td>${cell(rule, 'multiple_targets', 'Held for review')}${elsewhere ? cell(rule, 'associated_elsewhere', 'Linked elsewhere') : ''}${cell(rule, 'no_target', 'No match')}${cell(rule, 'missing_key', 'No ID')}${cell(rule, 'failed', 'Failed')}</tr>`).join('\n');
+    const reasons = lineReasons(pair, reasonCounts);
+    const byBucket = bucketTotals(catalog, reasons);
+    for (const bucket of BUCKETS) totals[bucket] += byBucket[bucket];
+    const listed = Object.entries(reasons)
+      .map(([code, n]) => ({ n, raw: code, ...describeReason(catalog.linkHealth, code, null) }))
+      .sort((a, b) => BUCKETS.indexOf(a.bucket) - BUCKETS.indexOf(b.bucket) || b.n - a.n || (a.code < b.code ? -1 : 1));
+    const rows = listed.map((reason) => `<tr><td>${esc(reason.title)}<span class="sub"><code>${esc(reason.code)}</code></span></td><td data-label="Bucket">${esc(reason.bucketLabel)}</td><td data-label="Owner">${esc(reason.owner)}</td><td class="num" data-label="Records"><a href="${esc(lineUrl(pair.id, { reason: reason.raw }))}">${count(reason.n)}</a></td></tr>`).join('\n');
     const contactRule = pair.rules.find((rule) => rule.quoteContact);
     const policy = contactRule
-      ? `\n<p class="hint">Add-only: a contact is added to a quote and none is removed. When a contact number exists both at customer level and on the quote's ship-to, quotes dated on or after ${esc(contactRule.quoteContact.cutoverDate)} are linked to the customer-level contact, and earlier quotes and quotes without a usable quote date are ${TIE_POLICY_TEXT[contactRule.quoteContact.tiePolicy] ?? 'held for review'}. Quotes whose contact number is blank or 0 name no contact: they are skipped and not listed here.</p>`
+      ? `\n<p class="hint">Add-only: a contact is added to a quote and none is removed. When a contact number exists both at customer level and on the quote's ship-to, quotes dated on or after ${esc(contactRule.quoteContact.cutoverDate)} are linked to the customer-level contact, and earlier quotes and quotes without a usable quote date are ${TIE_POLICY_TEXT[contactRule.quoteContact.tiePolicy] ?? 'held for review'}. Quotes whose contact number is blank or 0 name no contact: nothing is linked for them, and they are listed with that reason.${listed.length ? ` The held and unmatched quotes are also listed with their candidate contacts side by side: <a href="${esc(listUrl(contactRule.id, 'multiple_targets'))}">held</a>, <a href="${esc(listUrl(contactRule.id, 'no_target'))}">no match</a>.` : ''}</p>`
       : '';
+    const matched = pair.rules.map((rule) => rule.keys.map((key) => `<code>${esc(key)}</code>`).join(' and ')).join(', or ');
     return `<section class="review-pair" id="${esc(pair.id)}">
 <h3>${esc(pair.from.label)} <span class="health-to">to</span> ${esc(pair.to.label)}</h3>
-<div class="table-wrap"><table class="rules">
-<thead><tr><th>How it is matched</th><th class="num">Held for review</th>${elsewhere ? '<th class="num">Linked elsewhere</th>' : ''}<th class="num">No match</th><th class="num">No ID</th><th class="num">Failed</th></tr></thead>
+<p class="hint">Matched on ${matched}.</p>
+${listed.length ? `${bucketFilter(catalog, pair, byBucket, null)}
+<div class="table-wrap"><table class="rules reasons">
+<thead><tr><th>Reason</th><th>Bucket</th><th>Owner</th><th class="num">Records</th></tr></thead>
 <tbody>
 ${rows}
 </tbody>
-</table></div>${policy}
+</table></div>` : '<p class="lead">Nothing is on the list for this line.</p>'}${policy}
 </section>`;
   }).join('\n');
 
@@ -254,6 +339,14 @@ ${rows}
 <p class="stat-note">${note}</p>
 </div>`;
   const waiting = holds.open - holds.released;
+  // Held deal amounts and deal quote numbers are counted with the records, under the bucket of their reason.
+  const others = Object.fromEntries(BUCKETS.map((bucket) => [bucket, 0]));
+  if (catalog.dealAmount) {
+    others[bucketOf(catalog.linkHealth, catalog.dealAmount.reasons.held)] += waiting;
+    others[bucketOf(catalog.linkHealth, catalog.dealAmount.reasons.released)] += holds.released;
+  }
+  if (catalog.dealQuoteNumber) others.needs_decision += quoteNumbers.held;
+  const note = (bucket, text) => (others[bucket] ? `${text}, and ${plural(others[bucket], 'held deal change', 'held deal changes')}` : text);
   const dealCard = catalog.dealAmount
     ? `<section class="card">
 <h2>Deal amount changes held</h2>
@@ -277,45 +370,103 @@ ${rows}
 </section>`
     : '';
 
+  const shown = (bucket) => totals[bucket] + others[bucket];
   const body = `${notices(notice, error)}<div class="stats">
-${stat('Held associations', heldAssociations, 'more than one match, not linked', heldAssociations ? ' warn' : '')}
-${stat('Held deal amounts', holds.open, holds.released ? `${count(holds.released)} released, waiting for a run` : 'not applied to the deal', holds.open ? ' warn' : '')}
-${stat('No match', unmatched, 'on the lists below')}
-${stat('No ID', noId, failed ? `and ${count(failed)} failed` : 'on the lists below', failed ? ' bad' : '')}
+${stat(esc(bucketLabel(catalog, 'fix_in_epicor')), shown('fix_in_epicor'), note('fix_in_epicor', 'records to correct in Epicor'), shown('fix_in_epicor') ? ' warn' : '')}
+${stat(esc(bucketLabel(catalog, 'fix_in_hubspot')), shown('fix_in_hubspot'), note('fix_in_hubspot', 'records to correct in HubSpot'), shown('fix_in_hubspot') ? ' warn' : '')}
+${stat(esc(bucketLabel(catalog, 'needs_decision')), shown('needs_decision'), note('needs_decision', 'records waiting for a decision'), shown('needs_decision') ? ' warn' : '')}
+${stat(esc(bucketLabel(catalog, 'next_run')), shown('next_run'), note('next_run', 'records the service fixes itself'))}
 </div>
 ${dealCard}
 ${quoteNumberCard}
 <section class="card">
 <h2>Associations</h2>
-<p class="muted">The records the service could not link, by the reason. ${asOf ? `As of the live run finished <span class="nowrap">${esc(when(asOf))}</span>.` : 'No live run has finished yet, so these lists are empty: a dry run does not fill them.'} Every live run brings the lists up to date, and a record leaves its list as soon as the reason is gone.</p>
+<p class="muted">Every record that is not linked, once per line, under the one reason that says why and who acts. ${asOf ? `As of the live run finished <span class="nowrap">${esc(when(asOf))}</span>.` : 'No live run has finished yet, so these lists are empty: a dry run does not fill them.'} Every live run brings the lists up to date, and a record leaves its list as soon as the reason is gone.${totals.expected ? ` ${plural(totals.expected, 'record is', 'records are')} expected: listed, and left out of the Link health percentage.` : ''}</p>
 ${pairs}
-<p class="hint">Choose a number to see the records, each with a link that opens it in HubSpot${catalog.portalId ? '' : ' (the links are off until the mapping has a <code>portalId</code>)'}. A record matched in more than one way can be on more than one list.</p>
+<p class="hint">Choose a number to see the records, each with its reason, its owner, what to do, and a link that opens it in HubSpot${catalog.portalId ? '' : ' (the links are off until the mapping has a <code>portalId</code>)'}. A record is on one list per line, under its primary reason. Which bucket a reason is in, its owner and its action are set in the mapping (<code>linkHealth</code>).</p>
 </section>`;
-  return page({ title: 'Review', heading: 'Review', sub: 'Records held for review and records without a match', csrf, dryRun, body });
+  return page({ title: 'Review', heading: 'Review', sub: 'Records that are not linked, with the reason and who acts', csrf, dryRun, body });
 }
 
-/** One list: the records of one rule that are on the review list for one reason. */
-export function recordsPage({ csrf, dryRun, catalog, rule, status, items, total, pageNumber, pageCount, pageSize }) {
-  const reason = REASONS[status];
-  const base = listUrl(rule.id, status);
-  const linkDetail = status === 'multiple_targets' || status === 'associated_elsewhere';
-  const keyHead = rule.keys.length === 1 ? `ID on the record (<code>${esc(rule.keys[0])}</code>)` : 'ID on the record';
-  const rows = items.map((item) => {
-    const key = keyValue(rule, item.key);
-    const quoteNumber = rule.quoteNumberProperty ? item.context?.quote?.quoteNumber : null;
-    return `<tr><td data-label="${esc(rule.from.label)}">${recordLink(catalog, rule.from, item.id)}${quoteNumber ? `<span class="sub">Quote ${esc(quoteNumber)}</span>` : ''}</td><td data-label="ID on the record">${key === '' ? '<span class="muted">empty</span>' : `<code>${esc(key)}</code>`}</td><td data-label="Detail" class="detail">${linkDetail ? detailWithLinks(catalog, rule, item.detail) : esc(item.detail)}</td><td data-label="On the list since" class="nowrap">${esc(when(item.firstSeenAt))}</td></tr>`;
-  }).join('\n');
-  // Held and unmatched quotes of the quote-to-contact rule are shown with the values matched on and their candidate contacts.
-  const withCandidates = Boolean(rule.quoteContact) && (status === 'multiple_targets' || status === 'no_target');
-  const listing = withCandidates
-    ? quoteContactTable(catalog, rule, status, items)
-    : `<div class="table-wrap"><table class="rules records">
-<thead><tr><th>${esc(rule.from.label)}</th><th>${keyHead}</th><th>Detail</th><th>On the list since</th></tr></thead>
+/** One row of a list: the record, its ID, what the run found, the line's extra columns, then why, who and what to do. */
+function recordRow(catalog, pair, rule, item, { rawKey = false } = {}) {
+  const key = rawKey ? String(item.key ?? '') : keyValue(rule, item.key);
+  // The quote number, unless it is the ID shown in the next column.
+  const number = item.context?.quote?.quoteNumber ?? (pair.quoteNumber ? item.vars?.quoteNumber : null);
+  const quoteNumber = number && String(number) !== key ? number : null;
+  const linkDetail = item.status === 'multiple_targets' || item.status === 'associated_elsewhere' || Boolean(rule.quoteContact);
+  return `<tr><td data-label="${esc(rule.from.label)}">${recordLink(catalog, rule.from, item.id)}${quoteNumber ? `<span class="sub">Quote ${esc(quoteNumber)}</span>` : ''}</td><td data-label="ID on the record">${key === '' ? '<span class="muted">empty</span>' : `<code>${esc(key)}</code>`}</td><td data-label="Detail" class="detail">${linkDetail ? detailWithLinks(catalog, rule, item.detail) : esc(item.detail)}</td>${columnCells(pair, item)}${reasonCells(itemReason(catalog, rule, item))}<td data-label="On the list since" class="nowrap">${esc(when(item.firstSeenAt))}</td></tr>`;
+}
+
+const recordsTable = (pair, keyHead, rows) => `<div class="table-wrap"><table class="rules records">
+<thead><tr><th>${esc(pair.from.label)}</th><th>${keyHead}</th><th>Detail</th>${columnHead(pair)}${REASON_HEAD}<th>On the list since</th></tr></thead>
 <tbody>
 ${rows}
 </tbody>
 </table></div>`;
-  const body = `${crumbs([{ href: '/review', label: 'Review' }, { label: `${rule.from.label} to ${rule.to.label}` }, { label: rule.label }])}
+
+const linkHint = (catalog) => `${catalog.portalId ? 'A record ID opens the record in HubSpot in a new tab.' : 'Record links are off until the mapping has a <code>portalId</code>.'} The list is as the last live run found it; the reason, owner and action are as the mapping has them now.`;
+
+/**
+ * The list of one line: every record of it that is not linked, or the ones in
+ * one bucket, or the ones with one reason. totals is { bucket: records } for
+ * the whole line.
+ */
+export function linePage({ csrf, dryRun, catalog, pair, bucket = null, reason = null, totals, items, total, pageNumber, pageCount, pageSize }) {
+  const shownReason = reason !== null ? describeReason(catalog.linkHealth, reason, null) : null;
+  const title = shownReason ? shownReason.title : bucket ? bucketLabel(catalog, bucket) : 'Everything that is not linked';
+  const base = lineUrl(pair.id, { bucket, reason });
+  const single = pair.rules.length === 1 ? pair.rules[0] : null;
+  const keyHead = single && single.keys.length === 1 ? `ID on the record (<code>${esc(single.keys[0])}</code>)` : 'ID on the record';
+  const rows = items.map((item) => recordRow(catalog, pair, ruleOf(catalog, item, pair.rules[0]), item, { rawKey: !single })).join('\n');
+  const about = shownReason
+    ? `${esc(shownReason.bucketLabel)}. Owner: ${esc(shownReason.owner)}.`
+    : bucket
+      ? `Owner unless a reason names another: ${esc(catalog.linkHealth.buckets[bucket]?.owner ?? '')}.`
+      : 'Each record is listed once, under its primary reason.';
+  const body = `${crumbs([{ href: '/review', label: 'Review' }, { href: `/review#${pair.id}`, label: `${pair.from.label} to ${pair.to.label}` }, { label: title }])}
+<section class="card">
+<div class="list-head">
+<div>
+<h2>${esc(title)}</h2>
+<p class="muted">${plural(total, `${pair.from.label} record`, `${pair.from.label} records`)}. ${about}</p>
+</div>
+${total ? `<p class="actions"><a class="button secondary" href="${esc(lineUrl(pair.id, { bucket, reason, csv: true }))}">Download CSV</a></p>` : ''}
+</div>
+${bucketFilter(catalog, pair, totals, shownReason ? undefined : bucket)}
+${total ? `${recordsTable(pair, keyHead, rows)}
+${pager(base, pageNumber, pageCount, total, pageSize)}` : '<p class="lead">Nothing is on this list.</p>'}
+<p class="hint">${linkHint(catalog)}</p>
+</section>`;
+  return page({ title: `${title}: ${pair.from.label} to ${pair.to.label}`, heading: 'Review', sub: `${pair.from.label} to ${pair.to.label}`, csrf, dryRun, body });
+}
+
+/** The header row and the rows of the CSV download of a line's list. */
+export function lineCsvRows(catalog, pair, items) {
+  const withQuoteNumber = Boolean(pair.quoteNumber) || pair.rules.some((rule) => rule.quoteNumberProperty);
+  const rows = [[`${pair.from.label} record ID`, 'HubSpot link', 'Reason', 'ID on the record', 'Detail', 'On the list since', ...(withQuoteNumber ? ['Quote number'] : []), ...REASON_CSV_HEAD, ...columnCsvHead(pair)]];
+  for (const item of items) {
+    const rule = ruleOf(catalog, item, pair.rules[0]);
+    rows.push([
+      item.id, recordUrl(catalog.portalId, pair.from.objectType, item.id) ?? '', reasonTitle(item.status), item.key, item.detail, item.firstSeenAt,
+      ...(withQuoteNumber ? [item.context?.quote?.quoteNumber ?? item.vars?.quoteNumber ?? ''] : []),
+      ...reasonCsv(itemReason(catalog, rule, item)), ...columnCsv(pair, item),
+    ]);
+  }
+  return rows;
+}
+
+/** One list: the records of one rule that are on the review list with one status. */
+export function recordsPage({ csrf, dryRun, catalog, rule, status, items, total, pageNumber, pageCount, pageSize }) {
+  const reason = REASONS[status];
+  const base = listUrl(rule.id, status);
+  const pair = pairOf(catalog, rule);
+  const keyHead = rule.keys.length === 1 ? `ID on the record (<code>${esc(rule.keys[0])}</code>)` : 'ID on the record';
+  const rows = items.map((item) => recordRow(catalog, pair, rule, item)).join('\n');
+  // Held and unmatched quotes of the quote-to-contact rule are shown with the values matched on and their candidate contacts.
+  const withCandidates = Boolean(rule.quoteContact) && (status === 'multiple_targets' || status === 'no_target');
+  const listing = withCandidates ? quoteContactTable(catalog, rule, status, items) : recordsTable(pair, keyHead, rows);
+  const body = `${crumbs([{ href: '/review', label: 'Review' }, { href: `/review#${pair.id}`, label: `${rule.from.label} to ${rule.to.label}` }, { label: rule.label }])}
 <section class="card">
 <div class="list-head">
 <div>
@@ -326,19 +477,21 @@ ${total ? `<p class="actions"><a class="button secondary" href="${esc(`/review/r
 </div>
 ${total ? `${listing}
 ${pager(base, pageNumber, pageCount, total, pageSize)}` : '<p class="lead">Nothing is on this list.</p>'}
-<p class="hint">${catalog.portalId ? 'A record ID opens the record in HubSpot in a new tab.' : 'Record links are off until the mapping has a <code>portalId</code>.'} The list is as the last live run found it.</p>
+<p class="hint">${linkHint(catalog)} A record that is matched in more than one way is listed under the rule that gives its reason.</p>
 </section>`;
   return page({ title: `${reason.title}: ${rule.label}`, heading: 'Review', sub: `${rule.from.label} to ${rule.to.label}`, csrf, dryRun, body });
 }
 
-/** The header row and the rows of the CSV download of one review list. The quote number is the last column, for a rule that lists it. */
+/** The header row and the rows of the CSV download of one rule's list. The quote number follows the older columns, for a rule that lists it; the Link Health columns come last. */
 export function recordsCsvRows(catalog, rule, status, items) {
   const withQuoteNumber = Boolean(rule.quoteNumberProperty);
-  const rows = [[`${rule.from.label} record ID`, 'HubSpot link', 'Reason', 'ID on the record', 'Detail', 'On the list since', ...(withQuoteNumber ? ['Quote number'] : [])]];
+  const pair = pairOf(catalog, rule);
+  const rows = [[`${rule.from.label} record ID`, 'HubSpot link', 'Reason', 'ID on the record', 'Detail', 'On the list since', ...(withQuoteNumber ? ['Quote number'] : []), ...REASON_CSV_HEAD, ...columnCsvHead(pair)]];
   for (const item of items) {
     rows.push([
       item.id, recordUrl(catalog.portalId, rule.from.objectType, item.id) ?? '', reasonTitle(status), item.key, item.detail, item.firstSeenAt,
-      ...(withQuoteNumber ? [item.context?.quote?.quoteNumber ?? ''] : []),
+      ...(withQuoteNumber ? [item.context?.quote?.quoteNumber ?? item.vars?.quoteNumber ?? ''] : []),
+      ...reasonCsv(itemReason(catalog, rule, item)), ...columnCsv(pair, item),
     ]);
   }
   return rows;
@@ -359,6 +512,26 @@ const quoteNumberNames = (catalog) => ({
 /** A held deal as the run recorded it (review_items), in the shape the hold text is written from. */
 const quoteNumberHold = (item) => ({ reason: item.status, dealValue: item.key, quotes: Array.isArray(item.context?.quotes) ? item.context.quotes : [] });
 
+/** Why a deal's quote number was not written, as a Link Health reason with its owner and what to do. */
+function quoteNumberReason(catalog, item) {
+  const hold = quoteNumberHold(item);
+  return describeReason(catalog.linkHealth, catalog.dealQuoteNumber.reasons?.[item.status], {
+    dealId: item.id,
+    dealValue: hold.dealValue,
+    quoteNumbers: hold.quotes.map((q) => (String(q.quoteNumber ?? '').trim() === '' ? '(blank)' : q.quoteNumber)),
+  });
+}
+
+/** Why a deal amount change is waiting, as a Link Health reason: held for a decision, or released and waiting for a run. */
+export function dealAmountReason(catalog, hold) {
+  const reasons = catalog.dealAmount.reasons || {};
+  return describeReason(catalog.linkHealth, hold.releasedAt ? reasons.released : reasons.held, { dealId: hold.dealId, quoteNumber: hold.quoteNumber, from: hold.from, to: hold.to });
+}
+
+/** The columns the CSV of the held deal amounts ends with, and their values for one change. */
+export const DEAL_AMOUNT_REASON_CSV_HEAD = REASON_CSV_HEAD;
+export const dealAmountReasonCsv = (catalog, hold) => reasonCsv(dealAmountReason(catalog, hold));
+
 /** The deals whose quote number the service did not write, with the reason. Nothing can be changed here. */
 export function dealQuoteNumbersPage({ csrf, dryRun, catalog, items, total, written, byReason = {}, pageNumber, pageCount, pageSize }) {
   const { header, deal, dealProperty, quoteProperty } = catalog.dealQuoteNumber;
@@ -368,7 +541,7 @@ export function dealQuoteNumbersPage({ csrf, dryRun, catalog, items, total, writ
     const quotes = hold.quotes.length
       ? hold.quotes.map((q) => `<span class="cand">${recordLink(catalog, header, q.id)}<span class="sub">${q.quoteNumber ? `Quote ${esc(q.quoteNumber)}` : 'No quote number'}</span></span>`).join('')
       : '<span class="muted">none</span>';
-    return `<tr><td data-label="${esc(deal.label)}">${recordLink(catalog, deal, item.id)}</td><td data-label="${esc(dealProperty)} now">${blank(hold.dealValue)}</td><td data-label="${esc(header.label)}">${quotes}</td><td data-label="Why held" class="detail"><strong>${esc(QUOTE_NUMBER_HOLD_TITLES[hold.reason] ?? hold.reason)}.</strong> ${esc(dealQuoteNumberHoldText(hold, names))}.</td><td data-label="Held since" class="nowrap">${esc(when(item.firstSeenAt))}</td></tr>`;
+    return `<tr><td data-label="${esc(deal.label)}">${recordLink(catalog, deal, item.id)}</td><td data-label="${esc(dealProperty)} now">${blank(hold.dealValue)}</td><td data-label="${esc(header.label)}">${quotes}</td><td data-label="Why held" class="detail"><strong>${esc(QUOTE_NUMBER_HOLD_TITLES[hold.reason] ?? hold.reason)}.</strong> ${esc(dealQuoteNumberHoldText(hold, names))}.</td>${reasonCells(quoteNumberReason(catalog, item))}<td data-label="Held since" class="nowrap">${esc(when(item.firstSeenAt))}</td></tr>`;
   }).join('\n');
   const reasons = DEAL_QUOTE_NUMBER_HOLDS.filter((reason) => byReason[reason] > 0).map((reason) => `${count(byReason[reason])} ${QUOTE_NUMBER_HOLD_TITLES[reason].toLowerCase()}`).join(', ');
   const body = `${crumbs([{ href: '/review', label: 'Review' }, { label: 'Deal quote numbers' }])}
@@ -381,7 +554,7 @@ export function dealQuoteNumbersPage({ csrf, dryRun, catalog, items, total, writ
 <p class="actions">${total ? '<a class="button secondary" href="/review/deal-quote-numbers.csv">Download CSV</a>' : ''}${written ? ' <a class="button secondary" href="/review/deal-quote-numbers/written.csv">Download the numbers written</a>' : ''}</p>
 </div>
 ${total ? `<div class="table-wrap"><table class="rules records candidates">
-<thead><tr><th>${esc(deal.label)}</th><th><code>${esc(dealProperty)}</code> now</th><th>${esc(header.label)}</th><th>Why held</th><th>Held since</th></tr></thead>
+<thead><tr><th>${esc(deal.label)}</th><th><code>${esc(dealProperty)}</code> now</th><th>${esc(header.label)}</th><th>Why held</th>${REASON_HEAD}<th>Held since</th></tr></thead>
 <tbody>
 ${rows}
 </tbody>
@@ -396,12 +569,13 @@ ${pager('/review/deal-quote-numbers', pageNumber, pageCount, total, pageSize)}` 
 export function dealQuoteNumberCsvRows(catalog, items) {
   const { header, deal, dealProperty } = catalog.dealQuoteNumber;
   const names = quoteNumberNames(catalog);
-  const rows = [[`${deal.label} record ID`, `${deal.label} link`, `${dealProperty} now`, 'Reason', 'Why held', `${header.label} record IDs`, `${header.label} links`, 'Quote numbers', 'Held since']];
+  const rows = [[`${deal.label} record ID`, `${deal.label} link`, `${dealProperty} now`, 'Reason', 'Why held', `${header.label} record IDs`, `${header.label} links`, 'Quote numbers', 'Held since', ...REASON_CSV_HEAD]];
   for (const item of items) {
     const hold = quoteNumberHold(item);
     rows.push([
       item.id, recordUrl(catalog.portalId, deal.objectType, item.id) ?? '', hold.dealValue, QUOTE_NUMBER_HOLD_TITLES[hold.reason] ?? hold.reason, dealQuoteNumberHoldText(hold, names),
       hold.quotes.map((q) => q.id).join('; '), hold.quotes.map((q) => recordUrl(catalog.portalId, header.objectType, q.id) ?? '').join('; '), hold.quotes.map((q) => q.quoteNumber ?? '').join('; '), item.firstSeenAt,
+      ...reasonCsv(quoteNumberReason(catalog, item)),
     ]);
   }
   return rows;
@@ -430,7 +604,7 @@ export function dealAmountsPage({ csrf, dryRun, catalog, holds, applied = [], co
     const state = hold.releasedAt
       ? `<span class="badge good">Released</span><span class="sub">${esc(when(hold.releasedAt))}, waiting for the next ${dryRun ? 'live ' : ''}run</span><form method="post" action="/review/deal-amounts/cancel">${hidden}<input type="hidden" name="hold" value="${esc(hold.id)}"><button type="submit" class="quiet">Cancel release</button></form>`
       : `<label class="check pick"><input type="checkbox" name="hold" value="${esc(hold.id)}" form="release"> Select</label>`;
-    return `<tr><td data-label="${esc(deal.label)}">${recordLink(catalog, deal, hold.dealId)}</td><td data-label="${esc(header.label)}">${recordLink(catalog, header, hold.headerId)}${hold.quoteNumber ? `<span class="sub">Quote ${esc(hold.quoteNumber)}</span>` : ''}</td><td class="num" data-label="Deal amount now">${money(hold.from)}</td><td class="num" data-label="Quote amount, not applied">${money(hold.to)}</td><td class="num" data-label="Difference">${difference(hold.from, hold.to)}</td><td data-label="Why held" class="detail">${esc(holdReasons(catalog, hold.reasons))}</td><td data-label="Held since" class="nowrap">${esc(when(hold.firstHeldAt))}</td><td data-label="Release" class="act">${state}</td></tr>`;
+    return `<tr><td data-label="${esc(deal.label)}">${recordLink(catalog, deal, hold.dealId)}</td><td data-label="${esc(header.label)}">${recordLink(catalog, header, hold.headerId)}${hold.quoteNumber ? `<span class="sub">Quote ${esc(hold.quoteNumber)}</span>` : ''}</td><td class="num" data-label="Deal amount now">${money(hold.from)}</td><td class="num" data-label="Quote amount, not applied">${money(hold.to)}</td><td class="num" data-label="Difference">${difference(hold.from, hold.to)}</td><td data-label="Why held" class="detail">${esc(holdReasons(catalog, hold.reasons))}</td>${reasonCells(dealAmountReason(catalog, hold))}<td data-label="Held since" class="nowrap">${esc(when(hold.firstHeldAt))}</td><td data-label="Release" class="act">${state}</td></tr>`;
   }).join('\n');
   const done = applied.map((hold) => `<tr><td data-label="${esc(deal.label)}">${recordLink(catalog, deal, hold.dealId)}</td><td data-label="${esc(header.label)}">${recordLink(catalog, header, hold.headerId)}${hold.quoteNumber ? `<span class="sub">Quote ${esc(hold.quoteNumber)}</span>` : ''}</td><td class="num" data-label="Deal amount before">${money(hold.from)}</td><td class="num" data-label="Set to">${money(hold.releasedAmount)}</td><td data-label="Released" class="nowrap">${esc(when(hold.releasedAt))}</td><td data-label="Applied by a run" class="nowrap">${esc(when(hold.appliedAt))}</td></tr>`).join('\n');
   const body = `${notices(notice, error)}${crumbs([{ href: '/review', label: 'Review' }, { label: 'Deal amount changes held' }])}
@@ -446,7 +620,7 @@ ${counts.open ? '<p class="actions"><a class="button secondary" href="/review/de
 </div>
 ${counts.open ? `<form id="release" method="get" action="/review/deal-amounts/release"></form>
 <div class="table-wrap"><table class="rules records holds">
-<thead><tr><th>${esc(deal.label)}</th><th>${esc(header.label)}</th><th class="num">Deal amount now</th><th class="num">Quote amount, not applied</th><th class="num">Difference</th><th>Why held</th><th>Held since</th><th>Release</th></tr></thead>
+<thead><tr><th>${esc(deal.label)}</th><th>${esc(header.label)}</th><th class="num">Deal amount now</th><th class="num">Quote amount, not applied</th><th class="num">Difference</th><th>Why held</th>${REASON_HEAD}<th>Held since</th><th>Release</th></tr></thead>
 <tbody>
 ${rows}
 </tbody>

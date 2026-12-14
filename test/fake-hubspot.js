@@ -43,6 +43,8 @@ export class FakeHubSpot {
     this.requests = [];
     this.writes = [];
     this.failures = [];
+    // HubSpot answers a read by the ID of a merged record with the record it was merged into.
+    this.resolveMergedOnRead = true;
     this.nextId = 1000;
     this.fetch = this.fetch.bind(this);
     for (const type of ['contacts', 'companies', 'deals']) this.defineObject(type, { custom: false });
@@ -58,9 +60,11 @@ export class FakeHubSpot {
   defineObject(type, { custom = true, name = type, properties = [], primaryDisplayProperty = null, secondaryDisplayProperties = [] } = {}) {
     const dates = custom ? CUSTOM_DATES : STANDARD_DATES[type];
     const props = new Map();
-    for (const p of ['hs_object_id', dates.created, dates.modified]) props.set(p, { name: p, label: p, type: 'string', hubspotDefined: true });
+    // hs_merged_object_ids ("Merged record IDs") is HubSpot's own property on the standard objects.
+    const builtIn = ['hs_object_id', dates.created, dates.modified, ...(custom ? [] : ['hs_merged_object_ids'])];
+    for (const p of builtIn) props.set(p, { name: p, label: p, type: 'string', hubspotDefined: true });
     for (const p of properties) props.set(p.name ?? p, { name: p.name ?? p, label: p.label ?? p.name ?? p, type: p.type ?? 'string', hubspotDefined: false });
-    this.types.set(type, { type, custom, name, dates, props, records: new Map(), primaryDisplayProperty, secondaryDisplayProperties });
+    this.types.set(type, { type, custom, name, dates, props, records: new Map(), merged: new Map(), primaryDisplayProperty, secondaryDisplayProperties });
   }
 
   defineAssociation(typeA, typeB, { aToB, bToA, label = null, category = 'USER_DEFINED', unlabeled = false }) {
@@ -93,6 +97,59 @@ export class FakeHubSpot {
 
   record(type, id) {
     return this.#type(type).records.get(String(id));
+  }
+
+  /**
+   * Merges two records the way HubSpot merges deals and companies: both
+   * records go away and a new record with a new ID takes their place. It
+   * carries the primary record's values (the other record's where the primary
+   * has none), every association of both, and both old IDs, with the IDs
+   * merged into them earlier, in hs_merged_object_ids. Returns the new ID.
+   * A read by one of the old IDs answers with the surviving record unless
+   * resolveMergedOnRead is switched off.
+   */
+  mergeRecords(type, primaryId, mergedId, { at } = {}) {
+    const t = this.#type(type);
+    const primary = t.records.get(String(primaryId));
+    const other = t.records.get(String(mergedId));
+    if (!primary || !other) throw new Error(`cannot merge ${type} ${primaryId} and ${mergedId}`);
+    const earlier = [primary, other].flatMap((r) => String(r.properties.hs_merged_object_ids ?? '').split(';').filter(Boolean));
+    const properties = {};
+    for (const record of [other, primary]) {
+      for (const [name, value] of Object.entries(record.properties)) {
+        if (DATE_PROPS.has(name) || name === 'hs_object_id' || value === null || value === undefined || value === '') continue;
+        properties[name] = value;
+      }
+    }
+    properties.hs_merged_object_ids = [...new Set([String(primaryId), String(mergedId), ...earlier])].join(';');
+    const id = this.addRecord(type, properties, { at });
+    for (const old of [String(primaryId), String(mergedId)]) {
+      t.records.delete(old);
+      t.merged.set(old, id);
+      for (const [key, byFrom] of this.links) {
+        const [fromType, toType] = key.split('>');
+        if (fromType === canon(type) && byFrom.has(old)) {
+          const target = byFrom.get(id) ?? new Map();
+          for (const [toId, types] of byFrom.get(old)) target.set(toId, new Map([...(target.get(toId) ?? []), ...types]));
+          byFrom.set(id, target);
+          byFrom.delete(old);
+        }
+        if (toType === canon(type)) {
+          for (const byTo of byFrom.values()) {
+            if (!byTo.has(old)) continue;
+            byTo.set(id, new Map([...(byTo.get(id) ?? []), ...byTo.get(old)]));
+            byTo.delete(old);
+          }
+        }
+      }
+    }
+    return id;
+  }
+
+  #survivor(t, id) {
+    let current = String(id);
+    for (let hops = 0; hops < 20 && t.merged.has(current); hops += 1) current = t.merged.get(current);
+    return current === String(id) ? null : t.records.get(current) ?? null;
   }
 
   /** Associates two records directly (test setup). typeId is for the from -> to direction. */
@@ -304,10 +361,14 @@ export class FakeHubSpot {
     if (body.propertiesWithHistory.length && body.inputs.length > 50) return bad('batch read with history is limited to 50 inputs');
     const results = [];
     const missing = [];
+    const returned = new Set();
     for (const { id } of body.inputs) {
-      const record = t.records.get(String(id));
-      if (record) results.push(this.#view(record, body.properties, body.propertiesWithHistory));
-      else missing.push(String(id));
+      const record = t.records.get(String(id)) ?? (this.resolveMergedOnRead ? this.#survivor(t, id) : null);
+      if (!record) missing.push(String(id));
+      else if (!returned.has(record.id)) {
+        returned.add(record.id);
+        results.push(this.#view(record, body.properties, body.propertiesWithHistory));
+      }
     }
     const base = { status: 'COMPLETE', results, startedAt: new Date().toISOString(), completedAt: new Date().toISOString() };
     if (missing.length === 0) return json(200, base);

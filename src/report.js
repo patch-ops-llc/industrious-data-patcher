@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { BUCKETS, fillAction, healthShare } from './linkReasons.js';
 import { dealQuoteNumberHoldText } from './review.js';
 import { runStamp } from './util.js';
 
@@ -204,7 +205,7 @@ function quoteContactSection(rule, dry) {
     lines.push(`${q.heldWithCandidateLinked || 0} of the ${q.held} held quote(s) already carry at least one of their candidate contacts in HubSpot.`);
     lines.push('');
   }
-  lines.push('Skipped quotes are not a problem to fix and are not on the review list. Held and unmatched quotes are in the unresolved CSV with their candidate contacts and, after a live run, on the Review page.');
+  lines.push('Skipped quotes name no contact, so nothing is linked for them. Link health lists each with its reason and what to do (the gaps CSV and, after a live run, the Review page). Held and unmatched quotes are in the unresolved CSV with their candidate contacts and, after a live run, on the Review page.');
   lines.push('');
   return lines;
 }
@@ -278,8 +279,10 @@ export function ruleCounts(rule, dryRun) {
 
 /** The run summary without the per-record lists, as stored in the staging database. */
 export function compactSummary(summary) {
+  const { gaps, ...rest } = summary;
   return {
-    ...summary,
+    ...rest,
+    gapCount: (gaps || []).length,
     rules: (summary.rules || []).map(({ unresolved, links, ...counts }) => counts),
     dealAmount: summary.dealAmount
       ? (({ changes, failures, held, closedSkipped, holdsReleased, holdsNoLongerApply, releasesLapsed, projection, ...counts }) => ({
@@ -301,6 +304,51 @@ export function compactSummary(summary) {
       }))(summary.dealQuoteNumber)
       : null,
   };
+}
+
+const lineName = (group) => `${group.fromLabel} to ${group.toLabel}`;
+
+/** Link Health: every line by bucket, then every reason found with its owner and what to do. */
+function linkHealthSection(summary) {
+  const groups = (summary.health || []).filter((group) => group.buckets);
+  if (!groups.length) return [];
+  const labels = summary.linkHealth?.buckets || {};
+  const reasons = summary.linkHealth?.reasons || {};
+  const label = (bucket) => labels[bucket] || bucket;
+  const lines = ['## Link health', ''];
+  lines.push(`Every record is counted once per line, under one reason. A reason belongs to one bucket (linkHealth in the mapping). The percentage is the healthy records out of all records except the expected ones.${summary.dryRun ? ' This was a dry run: what a live run would link is under ' + label('next_run') + '.' : ''}`);
+  lines.push('');
+  lines.push(table(
+    ['Line', 'Records', ...BUCKETS.map(label), 'Healthy %'],
+    groups.map((group) => [lineName(group), group.records, ...BUCKETS.map((bucket) => group.buckets[bucket] || 0), healthShare(group.healthy, group.counted) ?? 'n/a']),
+  ));
+  lines.push('');
+  const rows = [];
+  for (const group of groups) {
+    const found = Object.entries(group.reasons || {}).filter(([code]) => (reasons[code]?.bucket ?? 'needs_decision') !== 'healthy');
+    found.sort(([a], [b]) => BUCKETS.indexOf(reasons[a]?.bucket) - BUCKETS.indexOf(reasons[b]?.bucket) || (a < b ? -1 : 1));
+    for (const [code, n] of found) {
+      const reason = reasons[code] || {};
+      rows.push([lineName(group), `${reason.title || code} (\`${code}\`)`, label(reason.bucket || 'needs_decision'), reason.owner || '', n, reason.action || '']);
+    }
+  }
+  if (rows.length) {
+    lines.push('What is not healthy, by reason. The action is the sentence as the mapping has it; the gaps CSV has it filled in for every record.');
+    lines.push('');
+    lines.push(table(['Line', 'Reason', 'Bucket', 'Owner', 'Records', 'Action'], rows));
+  } else {
+    lines.push('Every record is healthy.');
+  }
+  lines.push('');
+  for (const looked of summary.merged || []) {
+    lines.push(`Merged records (${looked.rule}): ${looked.lookedUp} ID(s) that match no record in the staging database were read from HubSpot by ID. ${looked.survivors} turned out to be merged into another record, which is now matched instead; ${looked.foundAsIs} exist and were added to staging; ${looked.notFound} do not exist in HubSpot.${looked.notLookedUp ? ` ${looked.notLookedUp} more were left for the next run (resolveMerged.maxLookups).` : ''}`);
+    lines.push('');
+  }
+  for (const rule of (summary.rules || []).filter((r) => r.viaMerge > 0)) {
+    lines.push(`${rule.label}: ${rule.viaMerge} record(s) carry the ID of a record that was merged into another one. They are matched to the surviving record.`);
+    lines.push('');
+  }
+  return lines;
 }
 
 export function renderRunMarkdown(summary) {
@@ -327,7 +375,12 @@ export function renderRunMarkdown(summary) {
       ingest.map(([key, i]) => [key, i.records, i.mode === 'full' ? 'every record' : `created or modified since ${i.since}`, i.markedMissing]),
     ));
     lines.push('');
+    for (const [key, i] of ingest.filter(([, x]) => x.missingOptional?.length)) {
+      lines.push(`${key}: the portal has no property ${i.missingOptional.join(', ')}; it was left out of the read (it is listed as optional in the mapping).`);
+      lines.push('');
+    }
   }
+  lines.push(...linkHealthSection(summary));
   lines.push('## Association counts before and after');
   lines.push('');
   lines.push('Counts are source records (for example quote lines for "Lines to header").');
@@ -357,12 +410,12 @@ export function renderRunMarkdown(summary) {
   if (limited.length) lines.push('');
   const skipRules = summary.rules.filter((r) => r.skip);
   for (const rule of skipRules) {
-    lines.push(`${rule.label}: ${rule.skipped || 0} of the ${rule.sources} record(s) checked were skipped and not evaluated, because ${skipReason(rule.skip)}; ${rule.sources - (rule.skipped || 0)} were evaluated. Skipped records are not counted under "No match found", "More than one match" or "Blank Epicor ID", are not on the review list, and keep the associations they have. Records where ${rule.skip.property} is blank or not a number are evaluated as usual.`);
+    lines.push(`${rule.label}: ${rule.skipped || 0} of the ${rule.sources} record(s) checked were skipped and not evaluated, because ${skipReason(rule.skip)}; ${rule.sources - (rule.skipped || 0)} were evaluated. Skipped records are not counted under "No match found", "More than one match" or "Blank Epicor ID", are expected in Link health (left out of the percentage), and keep the associations they have. Records where ${rule.skip.property} is blank or not a number are evaluated as usual.`);
   }
   if (skipRules.length) lines.push('');
   const contactRules = summary.rules.filter((r) => r.quoteContact);
   for (const rule of contactRules) {
-    lines.push(`${rule.label}: "Blank Epicor ID" counts the ${rule.quoteContact.skipped} quote(s) that name no contact (contact number blank or 0); they are skipped, not a problem. Details in the section for this association below.`);
+    lines.push(`${rule.label}: "Blank Epicor ID" counts the ${rule.quoteContact.skipped} quote(s) that name no contact (contact number blank or 0); nothing is linked for them, and Link health lists them with what to do. Details in the section for this association below.`);
   }
   if (contactRules.length) lines.push('');
   const gone = summary.rules.reduce((n, r) => n + (r.gone || 0), 0);
@@ -452,7 +505,7 @@ export function writeRunReport(dir, summary) {
   fs.mkdirSync(dir, { recursive: true });
   const prefix = summary.mode === 'full' ? 'reconciliation' : 'run';
   const base = path.join(dir, `${prefix}-${runStamp(new Date(summary.startedAt))}${summary.dryRun ? '-dryrun' : ''}`);
-  const files = { markdown: `${base}.md`, json: `${base}.json`, unresolved: `${base}-unresolved.csv`, associations: `${base}-associations.csv` };
+  const files = { markdown: `${base}.md`, json: `${base}.json`, unresolved: `${base}-unresolved.csv`, associations: `${base}-associations.csv`, gaps: `${base}-gaps.csv` };
 
   fs.writeFileSync(files.markdown, renderRunMarkdown(summary) + '\n');
   fs.writeFileSync(files.json, JSON.stringify(summary, null, 2));
@@ -471,6 +524,26 @@ export function writeRunReport(dir, summary) {
     }
   }
   fs.writeFileSync(files.unresolved, rows.join('\n') + '\n');
+
+  // Every record that is not linked, once per line, with its one reason, who acts and what to do.
+  const reasons = summary.linkHealth?.reasons || {};
+  const bucketLabels = summary.linkHealth?.buckets || {};
+  const columns = summary.linkHealth?.columns || {};
+  const extra = [...new Map(Object.values(columns).flat().map((column) => [column.label, column])).values()];
+  const header = (text) => String(text).trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
+  const names = new Map((summary.health || []).map((group) => [`${group.from}-${group.to}`.replace(/[^A-Za-z0-9_-]/g, ''), group]));
+  const gapRows = [['line', 'record_id', 'rule', 'reason_code', 'reason', 'bucket', 'owner', 'action', 'epicor_key', 'detail', 'quote_number', ...extra.map((column) => header(column.label))].join(',')];
+  for (const gap of summary.gaps || []) {
+    const reason = reasons[gap.reason] || {};
+    const group = names.get(gap.line);
+    const vars = { ...gap.vars, id: gap.id, key: gap.key, fromLabel: group?.fromLabel, toLabel: group?.toLabel, cutoff: group?.skip?.cutoff };
+    gapRows.push([
+      group ? lineName(group) : gap.line, gap.id, gap.ruleId, gap.reason, reason.title ?? '', bucketLabels[reason.bucket] ?? reason.bucket ?? '', reason.owner ?? '',
+      fillAction(reason.action, vars), gap.key, gap.detail, gap.vars?.quoteNumber ?? gap.context?.quote?.quoteNumber ?? '',
+      ...extra.map((column) => ((columns[gap.object] || []).some((c) => c.property === column.property) ? gap.vars?.[column.property] ?? '' : '')),
+    ].map(csvCell).join(','));
+  }
+  fs.writeFileSync(files.gaps, gapRows.join('\n') + '\n');
 
   const linkRows = ['rule,from_record_id,to_record_id,result'];
   for (const rule of summary.rules) {

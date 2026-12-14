@@ -1,4 +1,4 @@
-import { listedQuoteNumberProperty, QUOTE_CONTACT_MATCHER, skipBelowPolicy } from '../config.js';
+import { listedQuoteNumberProperty, mergedPolicy, QUOTE_CONTACT_MATCHER, skipBelowPolicy } from '../config.js';
 import { matchQuoteContacts } from './quoteContact.js';
 
 /**
@@ -15,6 +15,12 @@ import { matchQuoteContacts } from './quoteContact.js';
  *               Epicor Tasks); only for a rule with that option
  *   quoteNumber the source record's quote number; only for a rule that
  *               lists it with the records it could not link (listQuoteNumber)
+ *   viaMerge    true when the key is the ID of a record that was merged into
+ *               the target; only for a rule that follows merges (resolveMerged)
+ *
+ * A rule with resolveMerged matches a source key that is the ID of a merged
+ * record to the surviving record, which lists the IDs merged into it. An ID
+ * that still belongs to a record in staging is matched to that record only.
  *
  * Keys are compared after trimming and, by default, ignoring case. Values
  * listed under keyNormalization.treatAsBlank count as blank.
@@ -51,6 +57,17 @@ export async function matchRule(db, mapping, rule, settings = null) {
   const carriedCols = carried.map(([alias, name]) => `, properties->>${p(name)} AS ${alias}`).join('');
   const carriedOut = carried.map(([alias]) => `, s.${alias}`).join('');
   const live = 'hubspot_id IS NOT NULL AND missing_since IS NULL';
+  const merged = mergedPolicy(mapping, rule);
+  const mergedRows = merged
+    ? `
+      UNION ALL
+      SELECT t.hubspot_id, m.id AS k0, true AS via_merge
+      FROM staging_records t
+      CROSS JOIN LATERAL regexp_split_to_table(coalesce(t.properties->>${p(merged.property)}, ''), '[^0-9]+') AS m(id)
+      WHERE t.object_key = ${p(rule.to)} AND t.hubspot_id IS NOT NULL AND t.missing_since IS NULL
+        AND m.id <> '' AND m.id <> t.hubspot_id
+        AND NOT EXISTS (SELECT 1 FROM staging_records x WHERE x.object_key = ${p(rule.to)} AND x.hubspot_id = m.id AND x.missing_since IS NULL)`
+    : '';
   const join = Array.from({ length: n }, (_, i) => `s.k${i} = t.k${i}`).join(' AND ');
   const anyBlank = Array.from({ length: n }, (_, i) => `s.k${i} IS NULL`).join(' OR ');
 
@@ -60,11 +77,11 @@ export async function matchRule(db, mapping, rule, settings = null) {
       FROM staging_records WHERE object_key = ${p(rule.from)} AND ${live}
     ),
     tgt AS MATERIALIZED (
-      SELECT hubspot_id, ${cols(toProps)}
-      FROM staging_records WHERE object_key = ${p(rule.to)} AND ${live}
+      SELECT hubspot_id, ${cols(toProps)}, false AS via_merge
+      FROM staging_records WHERE object_key = ${p(rule.to)} AND ${live}${mergedRows}
     ),
     matched AS (
-      SELECT s.hubspot_id, array_agg(t.hubspot_id ORDER BY length(t.hubspot_id), t.hubspot_id) AS target_ids
+      SELECT s.hubspot_id, array_agg(t.hubspot_id ORDER BY length(t.hubspot_id), t.hubspot_id) AS target_ids, bool_or(t.via_merge) AS via_merge
       FROM src s JOIN tgt t ON ${join}
       GROUP BY s.hubspot_id
     ),
@@ -76,6 +93,7 @@ export async function matchRule(db, mapping, rule, settings = null) {
     )
     SELECT s.hubspot_id AS id, s.raw, (${anyBlank}) AS missing_key,
            COALESCE(m.target_ids, ARRAY[]::text[]) AS target_ids,
+           COALESCE(m.via_merge, false) AS via_merge,
            COALESCE(k.to_ids, ARRAY[]::text[]) AS known_ids${carriedOut}
     FROM src s
     LEFT JOIN matched m ON m.hubspot_id = s.hubspot_id
@@ -87,8 +105,9 @@ export async function matchRule(db, mapping, rule, settings = null) {
     id: row.id,
     raw: row.raw,
     missingKey: row.missing_key,
-    targetIds: row.target_ids,
+    targetIds: merged ? [...new Set(row.target_ids)] : row.target_ids,
     knownIds: row.known_ids,
+    ...(merged ? { viaMerge: row.via_merge === true } : {}),
     ...(skip ? { skipValue: row.skip_value } : {}),
     ...(quoteNumberProperty ? { quoteNumber: row.quote_number } : {}),
   }));

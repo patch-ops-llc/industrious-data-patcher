@@ -51,6 +51,9 @@ function seedTasks(fake) {
   return { t, quotes };
 }
 
+const markdown0 = (run) => renderRunMarkdown(run);
+const gap = (run, id) => run.gaps.find((g) => g.line === 'quoteTask-quoteHeader' && g.id === id);
+
 const SKIPPED = ['below', 'belowLinked', 'belowNoMatch', 'belowNoId', 'belowZero', 'belowDecimal', 'belowSpaced'];
 
 test('Key1 cutoff: what counts as a number below the cutoff', () => {
@@ -148,12 +151,18 @@ test('Key1 cutoff: 5999 is skipped and 6000 is evaluated; blank and non-numeric 
       [18, 7, 2, 9, dryRun ? 0 : 6, dryRun ? 6 : 0, 3, 0, 0],
     );
     addsUp(g);
+    // By bucket: the skipped tasks are expected and left out of the percentage, which is healthy over the other 11.
+    assert.deepEqual(g.buckets, { healthy: dryRun ? 0 : 6, expected: 7, fix_in_epicor: 3, fix_in_hubspot: 0, needs_decision: 2, next_run: dryRun ? 6 : 0 });
+    assert.deepEqual(g.reasons, { ...(dryRun ? { link_pending: 6 } : { linked: 6 }), task_key1_below_cutoff: 7, task_quote_missing: 3, task_quote_number_blank: 2 });
+    assert.deepEqual([g.healthy, g.counted], [dryRun ? 0 : 6, 11]);
+    assert.match(markdown0(run), new RegExp(`\\| Epicor Task to Epicor Quote \\| 18 \\| ${dryRun ? 0 : 6} \\| 7 \\| 3 \\| 0 \\| 2 \\| ${dryRun ? 6 : 0} \\| ${dryRun ? '0%' : '54\\.5%'} \\|`));
+    for (const id of skipped) assert.deepEqual([gap(run, id).reason, gap(run, id).bucket, gap(run, id).status], ['task_key1_below_cutoff', 'expected', 'skipped'], id);
     // Only the pair with such a rule carries the count.
     assert.deepEqual(run.health.filter((x) => 'skipped' in x || 'skip' in x).map((x) => x.rules), [[RULE]]);
 
     // The run summary says how many were skipped and why.
     const markdown = renderRunMarkdown(run);
-    assert.match(markdown, /Tasks to header: 7 of the 18 record\(s\) checked were skipped and not evaluated, because key1 is a number below 6000; 11 were evaluated\. Skipped records are not counted under "No match found", "More than one match" or "Blank Epicor ID", are not on the review list, and keep the associations they have\. Records where key1 is blank or not a number are evaluated as usual\./);
+    assert.match(markdown, /Tasks to header: 7 of the 18 record\(s\) checked were skipped and not evaluated, because key1 is a number below 6000; 11 were evaluated\. Skipped records are not counted under "No match found", "More than one match" or "Blank Epicor ID", are expected in Link health \(left out of the percentage\), and keep the associations they have\. Records where key1 is blank or not a number are evaluated as usual\./);
     assert.match(markdown, new RegExp(`\\| B1 \\| Tasks to header \\| 18 \\| 0 \\| 6 \\| 6 \\| 3 \\| 0 \\| 2 \\| 0 \\| 0 \\|`));
     assert.ok(summaryLines(run).includes(`Tasks to header: checked 18, 7 skipped, not evaluated (key1 is a number below 6000), 11 evaluated, ${dryRun ? 'would fill' : 'filled'} 6, no match 3, held for review 0, failed 0`));
     assert.ok(h.logs.some((l) => l.msg === 'rule processed' && l.runId === run.runId && l.id === RULE && l.skipped === 7 && l.skip.cutoff === 6000 && l.skip.property === 'key1'));
@@ -179,9 +188,10 @@ test('Key1 cutoff: 5999 is skipped and 6000 is evaluated; blank and non-numeric 
   assert.ok(fake.writes.every((w) => w.kind !== 'archive'));
   const linkedTasks = fake.writes.filter((w) => w.kind === 'associate' && w.from === P.task).flatMap((w) => w.inputs.map((input) => String(input.from.id)));
   for (const id of skipped) assert.ok(!linkedTasks.includes(id));
-  // The review list of the live run holds the evaluated tasks only.
+  // The review list of the live run: the evaluated tasks under what was found, and the skipped ones as left out (bucket Expected).
   assert.deepEqual(await h.review(RULE), {
     [t.aboveNoMatch]: 'no_target', [t.blankNoMatch]: 'no_target', [t.textNoMatch]: 'no_target', [t.aboveNoId]: 'missing_key', [t.blankNoId]: 'missing_key',
+    ...Object.fromEntries(skipped.map((id) => [id, 'skipped'])),
   });
 
   // The next run finds the same, and reads nothing for the skipped tasks.
@@ -195,7 +205,7 @@ test('Key1 cutoff: 5999 is skipped and 6000 is evaluated; blank and non-numeric 
   await h.cleanup();
 });
 
-test('Key1 cutoff: the cutoff is configurable, and tasks that were on the review list leave it once they are skipped', async () => {
+test('Key1 cutoff: the cutoff is configurable, and tasks that were on the review list as a problem are listed as expected once they are skipped', async () => {
   const h = await makePortalHarness({ settings: { taskKey1Cutoff: 0 } });
   const { fake } = h;
   const { t } = seedTasks(fake);
@@ -212,18 +222,23 @@ test('Key1 cutoff: the cutoff is configurable, and tasks that were on the review
   assert.equal(listed[t.belowNoMatch], 'no_target');
   assert.equal(Object.keys(listed).length, 7);
 
-  // Cutoff 6000: the tasks below it are skipped and come off the review list. What was linked stays linked.
+  // Cutoff 6000: the tasks below it are skipped and are no longer listed as unmatched or without an ID. What was linked stays linked.
   h.settings.taskKey1Cutoff = 6000;
   fake.advance(30);
   const cut = await executeRun(h.ctx(), { mode: 'incremental' });
   assert.equal(h.rule(cut, RULE).skipped, 7);
   assert.equal(h.rule(cut, RULE).missingKey, 2);
   assert.equal(h.rule(cut, RULE).noTarget, 3);
+  // They stay on the Review list, now as expected: left out by agreement, with no action. The five evaluated ones keep their reason.
   const after = await h.review(RULE);
-  assert.equal(after[t.belowNoId], undefined);
-  assert.equal(after[t.belowNoMatch], undefined);
-  assert.equal(Object.keys(after).length, 5);
-  assert.equal(await h.count('review_items', `rule_id = '${RULE}' AND resolved_at IS NOT NULL`), 2);
+  assert.equal(after[t.belowNoId], 'skipped');
+  assert.equal(after[t.belowNoMatch], 'skipped');
+  assert.equal(Object.values(after).filter((status) => status === 'skipped').length, 7);
+  assert.equal(Object.keys(after).length, 12);
+  const codes = Object.fromEntries((await h.db.query(`SELECT hubspot_id, reason FROM review_items WHERE rule_id = $1 AND resolved_at IS NULL`, [RULE])).rows.map((r) => [r.hubspot_id, r.reason]));
+  assert.equal(codes[t.belowNoId], 'task_key1_below_cutoff');
+  assert.equal(codes[t.aboveNoId], 'task_quote_number_blank');
+  assert.equal(codes[t.aboveNoMatch], 'task_quote_missing');
   assert.equal(fake.associated(P.task, t.below, P.quote).length, 1);
   assert.ok(fake.writes.every((w) => w.kind !== 'archive'));
 
@@ -303,17 +318,26 @@ test('Key1 cutoff: the admin page shows the skipped count with the last run and 
   assert.ok(page.text.includes('<p class="deal-line">Tasks to header: 7 skipped, not evaluated (<code>key1</code> is a number below 6000), 11 evaluated.</p>'));
   // Link health: the count, the reason, and the figures it is left out of.
   const row = page.text.split('<li class="health-row">').find((part) => part.includes('Epicor Task <span class="health-to">to</span> Epicor Quote'));
-  assert.ok(row.includes('<li class="chip quiet"><strong>7</strong> skipped: <code>key1</code> below 6000</li>'));
-  assert.ok(row.includes('<p class="hint">18 records, 11 evaluated, 9 with an ID. Matched on <code>quote_id</code>.</p>'));
-  assert.ok(row.includes('<p class="health-count"><strong>6</strong> of 9 linked</p>'));
-  assert.ok(row.includes('<strong>3</strong> match no Epicor Quote'));
-  assert.ok(row.includes('<strong>2</strong> have no ID'));
-  assert.ok(page.text.includes('Skipped records are not evaluated: they are left out of the percentage and are not on any list.'));
-  // The other pairs carry no such chip.
-  assert.equal(page.text.split('skipped: <code>').length - 1, 1);
-  // The skipped tasks are on no review list.
+  assert.ok(row.includes('<p class="hint">18 records, 7 expected and left out of the percentage. Matched on <code>quote_id</code>.</p>'), row);
+  assert.ok(row.includes('<p class="health-share">54.5%</p>\n<p class="health-count"><strong>6</strong> of 11 healthy</p>'));
+  assert.deepEqual([...row.matchAll(/<li class="chip (\w+)"><a href="([^"]+)"><strong>(\d+)<\/strong> (.*?)<\/a><\/li>/g)].map((m) => m.slice(1)), [
+    ['quiet', '/review/records?line=quoteTask-quoteHeader&amp;bucket=expected', '7', 'Expected'],
+    ['warn', '/review/records?line=quoteTask-quoteHeader&amp;bucket=fix_in_epicor', '3', 'Fix in Epicor'],
+    ['warn', '/review/records?line=quoteTask-quoteHeader&amp;bucket=needs_decision', '2', 'Needs decision'],
+  ]);
+  assert.ok(page.text.includes('The percentage is healthy records over all records except the expected ones.'));
+  // The other pairs have nothing expected.
+  assert.equal(page.text.split('expected and left out of the percentage').length - 1, 1);
+  // The skipped tasks are not among the unmatched ones; they are on the list of the Expected bucket, with the cutoff in the action.
   const review = await a.request('GET', '/review/records.csv?rule=tasks_to_header&status=no_target', { cookie });
   assert.equal(review.text.trim().split('\r\n').length, 4);
+  const expected = await a.request('GET', '/review/records.csv?line=quoteTask-quoteHeader&bucket=expected', { cookie });
+  const expectedLines = expected.text.replace(/^\uFEFF/, '').trim().split('\r\n');
+  assert.equal(expectedLines.length, 8);
+  assert.equal(expectedLines[0], 'Epicor Task record ID,HubSpot link,Reason,ID on the record,Detail,On the list since,Gap reason,Reason code,Bucket,Owner,Action');
+  for (const line of expectedLines.slice(1)) assert.ok(line.endsWith(',Task Key1 is below the cutoff,task_key1_below_cutoff,Expected,No one,No action. Tasks whose Key1 is below 6000 are left out by agreement.'), line);
+  const expectedPage = await a.request('GET', '/review/records?line=quoteTask-quoteHeader&bucket=expected', { cookie });
+  assert.match(expectedPage.text, /<h2>Expected<\/h2>\n<p class="muted">7 Epicor Task records\./);
   await a.close();
   await h.cleanup();
 });

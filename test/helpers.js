@@ -122,7 +122,7 @@ export const P = {
 
 export function seedPortalSchema(fake) {
   // date_quoted is a text property in the portal, written like 2025-01-15T00:00:00.
-  fake.defineObject(P.quote, { name: 'epicor_quotes', properties: ['quote_number', 'customer_uid', 'shipping_customer_id', 'hubspot_deal_id', { name: 'amount', type: 'number' }, 'ship_to', 'person_contact_number', 'date_quoted'] });
+  fake.defineObject(P.quote, { name: 'epicor_quotes', properties: ['quote_number', 'customer_uid', 'shipping_customer_id', 'hubspot_deal_id', { name: 'amount', type: 'number' }, 'ship_to', 'person_contact_number', 'date_quoted', 'parts_inquiry_y_n'] });
   fake.defineObject(P.line, { name: 'epicor_quote_line_items', properties: ['quote_number', 'quote_line', 'line_item_id', { name: 'amount', type: 'number' }] });
   fake.defineObject(P.task, { name: 'epicor_tasks', properties: ['quote_id', 'key1', 'task_id', 'customer_id'] });
   fake.defineObject(P.ic, { name: 'customer_ic_codes', properties: ['customer_uid', 'ic_code_uid'] });

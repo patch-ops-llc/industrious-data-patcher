@@ -28,6 +28,9 @@ export function plainNumber(value) {
   return /^[+-]?(\d+(\.\d*)?|\.\d+)$/.test(text) ? Number(text) : null;
 }
 
+/** What a HubSpot record ID looks like: digits only, not starting with 0. */
+export const RECORD_ID = /^[1-9]\d{0,18}$/;
+
 export function compareIds(a, b) {
   const x = BigInt(a);
   const y = BigInt(b);

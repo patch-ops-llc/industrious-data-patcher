@@ -1,7 +1,7 @@
 {
-  "version": 3,
+  "version": 4,
   "portalId": "44686929",
-  "about": "Object types, property names and association type IDs below were read from HubSpot portal 44686929 on 2026-11-12 (read-only review). The match keys for Item B1 are the ones the portal's existing association workflows use. Run `npm run preflight` to re-check them against the portal. The deal quote_num match and the staging database were added on Zach's decisions of 2026-11-12. The Epicor Quote to Epicor Contact rule was added on 2026-11-24; its property names, the Epicor Contact display properties and association type 148 were re-read from the portal that day (read-only, `npm run preflight` passes). On 2026-12-02 three changes from the client review were added: Epicor Tasks whose key1 is a number below 6000 are skipped (rules.tasks_to_header.skipBelow), the quote number is listed with the quotes the hubspot_deal_id rule could not link (rules.header_to_deal.listQuoteNumber), and the quote number is written onto the deal a quote is associated with (dealQuoteNumber). The property names key1 (Epicor Task, label 'Key1') and quote_num (Deal, label 'Quote Num', a number) were confirmed against a full read of the portal that day. Keys named 'notes' are documentation only.",
+  "about": "Object types, property names and association type IDs below were read from HubSpot portal 44686929 on 2026-11-12 (read-only review). The match keys for Item B1 are the ones the portal's existing association workflows use. Run `npm run preflight` to re-check them against the portal. The deal quote_num match and the staging database were added on Zach's decisions of 2026-11-12. The Epicor Quote to Epicor Contact rule was added on 2026-11-24; its property names, the Epicor Contact display properties and association type 148 were re-read from the portal that day (read-only, `npm run preflight` passes). On 2026-12-02 three changes from the client review were added: Epicor Tasks whose key1 is a number below 6000 are skipped (rules.tasks_to_header.skipBelow), the quote number is listed with the quotes the hubspot_deal_id rule could not link (rules.header_to_deal.listQuoteNumber), and the quote number is written onto the deal a quote is associated with (dealQuoteNumber). The property names key1 (Epicor Task, label 'Key1') and quote_num (Deal, label 'Quote Num', a number) were confirmed against a full read of the portal that day. On 2026-12-14 Link Health reasons were added (linkHealth, and reasons on every rule): every record that is not linked gets one reason code, and a reason has a bucket, an owner and an action sentence. Two property names were added that day without a read of the portal: parts_inquiry_y_n on the Epicor Quote (the name the client gave) and hs_merged_object_ids on the Deal (HubSpot's own 'Merged record IDs'). Both are listed as optional, so a run leaves one out instead of failing if the portal does not have it; `npm run preflight` says whether they exist. Keys named 'notes' are documentation only.",
   "keyNormalization": {
     "caseInsensitive": true,
     "treatAsBlank": ["0", "null"]
@@ -20,9 +20,11 @@
         "amount": "amount",
         "shipTo": "ship_to",
         "quoteContactNumber": "person_contact_number",
-        "dateQuoted": "date_quoted"
+        "dateQuoted": "date_quoted",
+        "partsInquiry": "parts_inquiry_y_n"
       },
-      "notes": "shipping_customer_id is the Epicor customer number. ship_to is the ship-to number (text: '1', '2', 'Pershing', or blank). person_contact_number is the quote's contact number, fed by Epicor QuoteHed.PrcConNum (the primary / sold-to customer contact); '0' or blank means the quote names no contact. date_quoted is the quote date, a text property written like '2025-01-15T00:00:00' and blank on some older quotes. The last three are used by the rule quote_to_epicor_contact."
+      "optional": ["partsInquiry"],
+      "notes": "parts_inquiry_y_n says whether the quote is a parts inquiry; it is only shown as a column on the Review lists and their CSVs (linkHealth.columns) and takes no part in matching. optional lists the property keys that are left out of the read, with a warning, when the portal has no property of that name. shipping_customer_id is the Epicor customer number. ship_to is the ship-to number (text: '1', '2', 'Pershing', or blank). person_contact_number is the quote's contact number, fed by Epicor QuoteHed.PrcConNum (the primary / sold-to customer contact); '0' or blank means the quote names no contact. date_quoted is the quote date, a text property written like '2025-01-15T00:00:00' and blank on some older quotes. The last three are used by the rule quote_to_epicor_contact."
     },
     "quoteLine": {
       "label": "Epicor Quote Line Item",
@@ -93,9 +95,11 @@
         "recordId": "hs_object_id",
         "quoteNumber": "quote_num",
         "amount": "amount",
-        "isClosed": "hs_is_closed"
+        "isClosed": "hs_is_closed",
+        "mergedIds": "hs_merged_object_ids"
       },
-      "notes": "quote_num (label 'Quote Num') is a number property: the quote number typed on the deal by hand, and the property dealQuoteNumber writes when it is blank. The deal also has a text property quote_number (label 'Quote Number'); it is blank on every deal and is neither read nor written."
+      "optional": ["mergedIds"],
+      "notes": "hs_merged_object_ids (HubSpot's 'Merged record IDs') lists the record IDs of the deals that were merged into a deal, separated by semicolons; it is what rules.header_to_deal.resolveMerged reads. quote_num (label 'Quote Num') is a number property: the quote number typed on the deal by hand, and the property dealQuoteNumber writes when it is blank. The deal also has a text property quote_number (label 'Quote Number'); it is blank on every deal and is neither read nor written."
     },
     "standardContact": {
       "label": "Contact",
@@ -118,7 +122,12 @@
       "association": { "category": "USER_DEFINED", "typeId": 98 },
       "onMultipleTargets": "skip",
       "ifAssociatedElsewhere": "add",
-      "notes": "Same key as the workflow 'Epicor Quote Line Item > Associate to Epicor Quote' (line quote_number = quote quote_number)."
+      "reasons": {
+        "noKey": "line_quote_number_blank",
+        "noMatch": "line_quote_missing",
+        "held": "quote_number_on_multiple_quotes"
+      },
+      "notes": "Same key as the workflow 'Epicor Quote Line Item > Associate to Epicor Quote' (line quote_number = quote quote_number). reasons: which Link Health reason (linkHealth.reasons) each outcome of this rule stands for. Outcomes that are not listed use the general reasons (pending: link_pending, failed: link_failed, linkedElsewhere: linked_elsewhere, skipped: skipped)."
     },
     {
       "id": "tasks_to_header",
@@ -132,7 +141,13 @@
       "onMultipleTargets": "skip",
       "ifAssociatedElsewhere": "add",
       "skipBelow": { "property": "taskKey", "cutoff": 6000 },
-      "notes": "Same key as the workflow 'Associate Epicor Task to Epicor Quote' (task quote_id = quote quote_number). Tasks carry quote_id '0' when they have no quote; that value is treated as blank. skipBelow: a task whose key1 (objects.quoteTask.properties.taskKey) is a plain number below cutoff is not evaluated at all. It is counted as skipped in the run report, on the admin page and in Link health, is not counted as no match, no ID or held, is not put on the review list, and the associations it already has are left alone. 5999 is skipped and 6000 is evaluated; a task whose key1 is blank or not a number is evaluated as usual, so a real problem is not hidden. The environment variable TASK_KEY1_CUTOFF, when set, takes the place of cutoff. Remove skipBelow to evaluate every task again."
+      "reasons": {
+        "skipped": "task_key1_below_cutoff",
+        "noKey": "task_quote_number_blank",
+        "noMatch": "task_quote_missing",
+        "held": "quote_number_on_multiple_quotes"
+      },
+      "notes": "Same key as the workflow 'Associate Epicor Task to Epicor Quote' (task quote_id = quote quote_number). Tasks carry quote_id '0' when they have no quote; that value is treated as blank. skipBelow: a task whose key1 (objects.quoteTask.properties.taskKey) is a plain number below cutoff is not evaluated at all. It is counted as skipped in the run report, on the admin page and in Link health, is not counted as no match, no ID or held, and the associations it already has are left alone. In Link Health it is in the bucket Expected (reason task_key1_below_cutoff), left out of the percentage, and listed on the Review page under that bucket. 5999 is skipped and 6000 is evaluated; a task whose key1 is blank or not a number is evaluated as usual, so a real problem is not hidden. The environment variable TASK_KEY1_CUTOFF, when set, takes the place of cutoff. Remove skipBelow to evaluate every task again."
     },
     {
       "id": "header_to_deal",
@@ -146,7 +161,16 @@
       "onMultipleTargets": "skip",
       "ifAssociatedElsewhere": "add",
       "listQuoteNumber": true,
-      "notes": "Same key as the workflow 'Associate Epicor Quote to Deal' (quote hubspot_deal_id = deal record ID). listQuoteNumber true: every quote this rule could not link is listed with its Epicor quote number (objects.quoteHeader.properties.quoteNumber), on the Review page, as the last column 'Quote number' of its CSV download, and in the quote_number column of the unresolved CSV of the run report. The other columns are unchanged."
+      "resolveMerged": { "property": "mergedIds", "maxLookups": 2000 },
+      "reasons": {
+        "noKey": "quote_without_deal",
+        "noKeyButLinked": "deal_link_unconfirmed",
+        "noMatch": "deal_id_not_found",
+        "notARecordId": "deal_id_not_a_record_id",
+        "mergedPending": "merged_deal_link_pending",
+        "stampPending": "deal_quote_number_pending"
+      },
+      "notes": "Same key as the workflow 'Associate Epicor Quote to Deal' (quote hubspot_deal_id = deal record ID). resolveMerged: a hubspot_deal_id that is the ID of a deal that was merged into another deal is matched to the surviving deal, which lists the IDs merged into it in objects.deal.properties.mergedIds (hs_merged_object_ids). After the deals are copied into staging, the IDs on quotes that match no staged deal and no merged ID are read from HubSpot by ID (at most maxLookups per run), so a survivor that staging has not seen yet is found in the same run; this is a read and happens in dry runs too. A quote that is already on the surviving deal counts as linked; otherwise a live run adds the association to the surviving deal (nothing is removed) and a dry run reports it as next run. reasons: a blank hubspot_deal_id is quote_without_deal when the quote has no deal at all and deal_link_unconfirmed when it has one; an ID that is not a number is deal_id_not_a_record_id; a number that is no deal (deleted, or never one) is deal_id_not_found; stampPending is a quote whose deal is getting the quote number written by dealQuoteNumber in this run. listQuoteNumber true: every quote this rule could not link is listed with its Epicor quote number (objects.quoteHeader.properties.quoteNumber), on the Review page, as the last column 'Quote number' of its CSV download, and in the quote_number column of the unresolved CSV of the run report. The other columns are unchanged."
     },
     {
       "id": "header_to_deal_by_quote_number",
@@ -160,6 +184,14 @@
       "onMultipleTargets": "skip",
       "ifAssociatedElsewhere": "add",
       "ifNoMatch": "ignore_if_associated",
+      "reasons": {
+        "noKey": "quote_without_deal",
+        "noKeyButLinked": "deal_link_unconfirmed",
+        "noMatch": "quote_without_deal",
+        "noMatchButLinked": "deal_link_unconfirmed",
+        "stampPending": "deal_quote_number_pending",
+        "held": "quote_number_on_multiple_deals"
+      },
       "notes": "Second way to find a quote's deal: quote quote_number = deal quote_num, the quote number typed by hand on the deal. Runs after header_to_deal. onMultipleTargets 'skip': a quote number found on more than one deal is not linked; the quote is held for review and counted in the reconciliation report. ifAssociatedElsewhere 'add': a quote that already has a different deal also gets the deal that carries its quote number; the existing deal association is kept and nothing is removed ('skip' would hold such quotes for review instead). A quote with more than one deal is outside Item B3 while dealAmount.requireOneToOne is true. ifNoMatch 'ignore_if_associated': a quote whose number is on no deal is only reported as unmatched when it has no deal at all, so 'No match found' for this association is the number of quotes without any deal."
     },
     {
@@ -173,6 +205,11 @@
       "association": { "category": "USER_DEFINED", "typeId": 95 },
       "onMultipleTargets": "skip",
       "ifAssociatedElsewhere": "add",
+      "reasons": {
+        "noKey": "quote_customer_id_blank",
+        "noMatch": "quote_company_missing",
+        "held": "customer_on_multiple_companies"
+      },
       "notes": "Same key as the workflow 'Associate Epicor Quote to Company' (quote customer_uid = company customer_uid)."
     },
     {
@@ -186,6 +223,11 @@
       "association": { "category": "USER_DEFINED", "typeId": 93 },
       "onMultipleTargets": "skip",
       "ifAssociatedElsewhere": "add",
+      "reasons": {
+        "noKey": "ic_code_customer_id_blank",
+        "noMatch": "ic_code_company_missing",
+        "held": "customer_on_multiple_companies"
+      },
       "notes": "Same key as the workflow 'Customer IC Code > Associate to Company' (IC code customer_uid = company epicor_customer_id)."
     },
     {
@@ -207,9 +249,77 @@
       "association": { "category": "USER_DEFINED", "typeId": 148 },
       "onMultipleTargets": "skip",
       "ifAssociatedElsewhere": "add",
-      "notes": "Add-only, going forward: links each quote to the one Epicor Contact it names and never removes a contact association a quote already has. Type 148 is Epicor Quote to Epicor Contact (147 is the reverse direction). A quote names its contact by customer number, ship-to number and contact number. Quotes whose contact number is blank or '0', or whose customer number is blank, are skipped. C is the Epicor Contact with that customer and contact number and no ship-to number (customer level); E is the one with that customer, the quote's ship-to number and that contact number. Ship-to numbers are compared without regard to case; '0' counts as blank for the contact number only. Only C exists: C is linked. Only E exists: E is linked. Both exist: a quote dated on or after cutoverDate gets C; a quote dated before it, and a quote without a usable quote date (date_quoted blank or not a date), follows tiePolicy ('hold' holds it for review, 'prefer_ship_to' links E, 'prefer_customer_level' links C). More than one record for C or for E: held for review under every tiePolicy. Neither exists: left unmatched, with the reason. The environment variables CONTACT_QUOTE_CUTOVER_DATE and CONTACT_QUOTE_TIE_POLICY, when set, take the place of cutoverDate and tiePolicy."
+      "reasons": {
+        "blank_contact_number": "quote_contact_number_blank",
+        "blank_customer": "quote_customer_number_blank",
+        "duplicate_contacts": "contact_duplicate",
+        "both_before_cutover": "contact_tie_before_cutover",
+        "both_no_quote_date": "contact_tie_no_quote_date",
+        "on_other_ship_to": "contact_on_other_ship_to",
+        "contact_number_not_found": "contact_not_in_hubspot",
+        "customer_has_no_contacts": "customer_has_no_epicor_contacts"
+      },
+      "notes": "Add-only, going forward: links each quote to the one Epicor Contact it names and never removes a contact association a quote already has. Type 148 is Epicor Quote to Epicor Contact (147 is the reverse direction). A quote names its contact by customer number, ship-to number and contact number. Quotes whose contact number is blank or '0', or whose customer number is blank, are skipped: nothing is linked for them, and Link Health lists them with the reason and what to do (quote_contact_number_blank, quote_customer_number_blank). C is the Epicor Contact with that customer and contact number and no ship-to number (customer level); E is the one with that customer, the quote's ship-to number and that contact number. Ship-to numbers are compared without regard to case; '0' counts as blank for the contact number only. Only C exists: C is linked. Only E exists: E is linked. Both exist: a quote dated on or after cutoverDate gets C; a quote dated before it, and a quote without a usable quote date (date_quoted blank or not a date), follows tiePolicy ('hold' holds it for review, 'prefer_ship_to' links E, 'prefer_customer_level' links C). More than one record for C or for E: held for review under every tiePolicy. Neither exists: left unmatched, with the reason. The environment variables CONTACT_QUOTE_CUTOVER_DATE and CONTACT_QUOTE_TIE_POLICY, when set, take the place of cutoverDate and tiePolicy."
     }
   ],
+  "linkHealth": {
+    "buckets": {
+      "healthy": { "label": "Healthy", "owner": "No one" },
+      "expected": { "label": "Expected", "owner": "No one" },
+      "fix_in_epicor": { "label": "Fix in Epicor", "owner": "Industrious (Epicor)" },
+      "fix_in_hubspot": { "label": "Fix in HubSpot", "owner": "Industrious (HubSpot)" },
+      "needs_decision": { "label": "Needs decision", "owner": "Industrious, with PatchOps" },
+      "next_run": { "label": "Next run", "owner": "The service" }
+    },
+    "columns": {
+      "quoteHeader": [{ "property": "partsInquiry", "label": "Parts inquiry" }]
+    },
+    "reasons": {
+      "linked": { "bucket": "healthy", "title": "Linked", "action": "No action." },
+
+      "task_key1_below_cutoff": { "bucket": "expected", "title": "Task Key1 is below the cutoff", "action": "No action. Tasks whose Key1 is below {cutoff} are left out by agreement." },
+
+      "deal_id_not_a_record_id": { "bucket": "fix_in_epicor", "title": "HubSpot deal id is not a record id", "action": "Correct or clear the HubSpot deal id on quote {quoteNumber} in Epicor." },
+      "deal_id_not_found": { "bucket": "fix_in_epicor", "title": "HubSpot deal id points at no deal (deleted, or never a deal)", "action": "Correct or clear the HubSpot deal id on quote {quoteNumber} in Epicor." },
+      "quote_contact_number_blank": { "bucket": "fix_in_epicor", "title": "Quote names no contact (contact number blank or 0)", "action": "Add the contact to the quote in Epicor." },
+      "quote_customer_number_blank": { "bucket": "fix_in_epicor", "title": "Quote has no customer number", "action": "Add the customer to quote {quoteNumber} in Epicor." },
+      "contact_not_in_hubspot": { "bucket": "fix_in_epicor", "title": "Contact number not found for the customer", "action": "Quote {quoteNumber} names contact {quoteContactNumber} of customer {customerNumber}, and no Epicor Contact carries that number. Correct the contact on the quote in Epicor, or check that the contact syncs to HubSpot." },
+      "contact_on_other_ship_to": { "bucket": "fix_in_epicor", "title": "Contact exists only on another ship-to", "action": "Contact {quoteContactNumber} of customer {customerNumber} exists only on another ship-to than the one on quote {quoteNumber} ({shipTo}). Correct the contact or the ship-to on the quote in Epicor." },
+      "customer_has_no_epicor_contacts": { "bucket": "fix_in_epicor", "title": "Customer has no Epicor Contact in HubSpot", "action": "Customer {customerNumber} has no Epicor Contact in HubSpot. Check that the customer's contacts exist in Epicor and sync to HubSpot." },
+      "line_quote_missing": { "bucket": "fix_in_epicor", "title": "Line's quote is missing in HubSpot", "action": "Quote {quoteNumber} is not in HubSpot. Check the quote in Epicor so that it syncs to HubSpot." },
+      "line_quote_number_blank": { "bucket": "fix_in_epicor", "title": "Line has no quote number", "action": "Add the quote number to this quote line in Epicor." },
+      "task_quote_missing": { "bucket": "fix_in_epicor", "title": "Task's quote is missing in HubSpot", "action": "Quote {quoteNumber} is not in HubSpot. Check the quote in Epicor so that it syncs to HubSpot." },
+      "ic_code_customer_id_blank": { "bucket": "fix_in_epicor", "title": "IC code has no customer ID", "action": "Add the customer to this IC code in Epicor." },
+
+      "quote_without_deal": { "bucket": "fix_in_hubspot", "title": "Quote has no deal", "action": "Create the deal for this quote." },
+      "quote_company_missing": { "bucket": "fix_in_hubspot", "title": "Quote's customer has no company", "action": "Create or sync the company for customer number {customerNumber} in HubSpot: no company carries customer ID {customerId} (quote {quoteNumber}). It usually means the customer never reached HubSpot." },
+      "quote_customer_id_blank": { "bucket": "fix_in_hubspot", "title": "Quote has no customer ID, so no company", "action": "Quote {quoteNumber} carries no customer ID, so it has no company. Check that customer number {customerNumber} reached HubSpot and that the quote carries its customer ID." },
+      "ic_code_company_missing": { "bucket": "fix_in_hubspot", "title": "IC code's customer has no company", "action": "Create or sync the company for customer {customerId} in HubSpot: no company carries that Epicor customer ID. It usually means the customer never reached HubSpot." },
+      "quote_number_on_multiple_quotes": { "bucket": "fix_in_hubspot", "title": "Quote number is on more than one Epicor Quote", "action": "Quote number {quoteNumber} is on more than one Epicor Quote record ({targets}). Remove or merge the duplicate in HubSpot." },
+      "customer_on_multiple_companies": { "bucket": "fix_in_hubspot", "title": "Customer ID is on more than one company", "action": "Customer ID {customerId} is on more than one company ({targets}). Merge the duplicate companies in HubSpot." },
+      "contact_duplicate": { "bucket": "fix_in_hubspot", "title": "Duplicate Epicor Contact records", "action": "More than one Epicor Contact carries contact {quoteContactNumber} of customer {customerNumber} ({targets}). Remove the duplicate in HubSpot." },
+
+      "quote_number_on_multiple_deals": { "bucket": "needs_decision", "title": "Quote number is on more than one deal", "action": "Quote number {quoteNumber} is on more than one deal ({targets}). Decide which deal the quote belongs to, then clear the quote number on the other deals or link the quote by hand." },
+      "deal_link_unconfirmed": { "bucket": "needs_decision", "title": "Quote is on a deal that neither ID confirms", "action": "Quote {quoteNumber} is on deal {parents}, but the quote carries no HubSpot deal id and the deal does not carry its quote number. Decide whether it is the right deal, then set the quote number on the deal or the HubSpot deal id on the quote in Epicor." },
+      "contact_tie_before_cutover": { "bucket": "needs_decision", "title": "Contact exists at customer level and on the ship-to; quote is before the cutover", "action": "Decide which Epicor Contact quote {quoteNumber} should carry, the customer-level one or the ship-to one ({targets}), then link it to the quote in HubSpot." },
+      "contact_tie_no_quote_date": { "bucket": "needs_decision", "title": "Contact exists at customer level and on the ship-to; quote has no usable date", "action": "Decide which Epicor Contact quote {quoteNumber} should carry, the customer-level one or the ship-to one ({targets}), then link it to the quote in HubSpot." },
+      "task_quote_number_blank": { "bucket": "needs_decision", "title": "Task has no quote number", "action": "Decide whether this task belongs to a quote. If it does, add the quote number to the task in Epicor; if it does not, nothing is needed." },
+      "deal_amount_held": { "bucket": "needs_decision", "title": "Deal amount change held", "action": "Decide whether deal {dealId} should take the quote amount {to} (it carries {from} now). Release the change on the Review page, or leave it held." },
+      "deal_has_multiple_quotes": { "bucket": "needs_decision", "title": "Deal has more than one quote and no quote number", "action": "Deal {dealId} has more than one quote (quote numbers {quoteNumbers}). Decide which quote number the deal should carry and set quote_num on the deal in HubSpot." },
+      "deal_quote_number_differs": { "bucket": "needs_decision", "title": "Deal carries a different quote number", "action": "Deal {dealId} carries quote_num {dealValue}, which is not the number of its quote ({quoteNumbers}). Decide which is right, then correct quote_num on the deal or the association." },
+      "quote_number_not_numeric": { "bucket": "needs_decision", "title": "Quote number is not a number", "action": "Quote number {quoteNumbers} is not a number, so it cannot be written to quote_num on deal {dealId}. Decide whether the quote number is right in Epicor." },
+      "multiple_matches": { "bucket": "needs_decision", "title": "The ID matches more than one record", "action": "More than one {toLabel} carries {key} ({targets}). Decide which one is right, then make the ID unique or link the right one by hand." },
+      "linked_elsewhere": { "bucket": "needs_decision", "title": "Linked to a different record", "action": "This {fromLabel} is linked to {toLabel} {parents}, not to the one its ID matches ({targets}). Decide which one is right." },
+      "unclassified": { "bucket": "needs_decision", "owner": "PatchOps", "title": "No reason is mapped for this record", "action": "PatchOps adds a reason for this case to the mapping." },
+
+      "link_pending": { "bucket": "next_run", "title": "Not linked yet, and it can be", "action": "No action. The service links it on its next live run." },
+      "merged_deal_link_pending": { "bucket": "next_run", "title": "HubSpot deal id points at a merged deal; the surviving deal is not linked yet", "action": "No action. The HubSpot deal id on quote {quoteNumber} is a deal that was merged; the service links the surviving deal ({targets}) on its next live run." },
+      "deal_quote_number_pending": { "bucket": "next_run", "title": "Deal is getting the quote number written", "action": "No action. The service writes quote number {quoteNumber} onto deal {parents}; the run after that counts the quote as linked." },
+      "deal_amount_released": { "bucket": "next_run", "title": "Deal amount change released", "action": "No action. The next live run sets deal {dealId} to {to}." },
+      "link_failed": { "bucket": "next_run", "owner": "PatchOps", "title": "HubSpot refused the link", "action": "No action for Industrious. The service tries again on its next run; PatchOps looks at the error if it stays." }
+    },
+    "notes": "Link Health: every record a rule looks at gets exactly one reason code per line (a line is a pair of record types, such as Epicor Quote to Deal, whatever the number of rules that link them). reasons: code -> { bucket, title, owner (optional), action }. bucket is one of healthy, expected, fix_in_epicor, fix_in_hubspot, needs_decision, next_run. The percentage of a line is healthy / (records - expected). owner is who acts; when a reason has none, the owner of its bucket (buckets.<bucket>.owner) is used. action is the sentence shown with each record; {placeholders} are filled from the record: any property key of the record's object under objects (for an Epicor Quote: quoteNumber, customerNumber, customerId, dealId, shipTo, quoteContactNumber, partsInquiry), key (the ID the rule matches on), targets (the record IDs the ID matches), parents (the record IDs it is associated with), fromLabel, toLabel, cutoff (rules.tasks_to_header.skipBelow), and for the deal lists dealId, quoteNumbers, dealValue, from and to. Which reason an outcome of a rule stands for is set per rule (rules[].reasons), and for held deals in dealAmount.reasons and dealQuoteNumber.reasons. To move a reason to another bucket, change its bucket here; no code change and no run is needed for the admin page to show it, and the next run reports with it. columns: extra columns on the Review lists and CSVs of an object, each a property key of that object. linked must stay in healthy. The owners are roles, not names; replace them with the people who act."
+  },
   "dealAmount": {
     "item": "B3",
     "enabled": true,
@@ -238,6 +348,7 @@
       "lineAmount": "amount",
       "notes": "Dry runs only. For quotes that would have lines linked, the report lists the deal amounts that would change afterwards. The new quote amount is worked out as the sum of the amounts of its lines (lineAmount is the name, under objects.quoteLine.properties, of the line amount)."
     },
+    "reasons": { "held": "deal_amount_held", "released": "deal_amount_released" },
     "notes": "The Epicor Quote amount is a HubSpot rollup of its associated line amounts, so it changes when lines are added, changed or newly associated. amountDependsOnRule makes the middleware re-check the header after its lines change. requireOneToOne true: a deal is only updated when the quote has exactly one deal and that deal exactly one quote. skipClosedDeals true: the amount of a closed deal (closed won or closed lost) is never changed; false updates closed deals too. Associations are still added to closed deals either way. requireNewLines true: a deal amount only follows its quote when the quote gained at least one new line, meaning a line the run linked or a line created in HubSpot since the previous run; an amount that changed without a new line is recorded and the deal left alone. false lets every quote amount change reach the deal. newLinesWindowMinutes: HubSpot recalculates a quote's amount some time after a line is linked, so an amount change seen within this many minutes of the quote gaining a line still counts as caused by it. backfillInFullRun false: quote and deal pairs whose amounts already differ are left alone until the quote amount changes; true makes every reconcile set every differing deal amount (the one-off catch-up, also available for a single run as reconcile --deal-amounts). backlogLinkedLines 'update_deals': when linking lines that were sitting unassociated raises a quote's amount, the deal is updated like any other amount change; 'record_only' records the new amount without changing the deal when the lines are linked by the reconcile command or the very first live run, and backlogSettleMinutes is how long after linking that hold lasts (it is only used with 'record_only')."
   },
   "dealQuoteNumber": {
@@ -245,6 +356,7 @@
     "header": "quoteHeader",
     "deal": "deal",
     "numbersOnly": true,
+    "reasons": { "multiple_quotes": "deal_has_multiple_quotes", "different_value": "deal_quote_number_differs", "not_a_number": "quote_number_not_numeric" },
     "notes": "Writes the quote number of an Epicor Quote (objects.quoteHeader.properties.quoteNumber, quote_number) onto the deal the quote is associated with (objects.deal.properties.quoteNumber, quote_num). Every run looks at every deal that has an Epicor Quote, whether the association was made by this run or was there already, so deals linked before this was added are filled in as well. The number is written only when the deal is associated with exactly one Epicor Quote and quote_num is blank. A value that is already on a deal is never overwritten. A deal with more than one Epicor Quote and no quote number is held for review, and so is a deal that carries a number that is not the number of any of its quotes; each is listed with the reason on the Review page and nothing is written to it. numbersOnly true: quote_num is a number property, so a quote number that is not a number is held instead of sent. Before anything is written the deal, its quotes and the associations between them are read from HubSpot again. Nothing else on a deal is written and no association is changed. A dry run writes nothing and reports what a live run would write. Every number written is kept in the table deal_quote_number_writes. enabled false switches this off."
   },
   "contactCleanup": {

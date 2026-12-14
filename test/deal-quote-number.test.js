@@ -62,8 +62,11 @@ const HELD = (s) => ({ [s.different.deal]: 'different_value', [s.zero.deal]: 'di
 test('deal quote number: the shipped mapping writes the Epicor Quote quote_number onto the Deal quote_num, and nothing else', () => {
   const mapping = loadMapping(SHIPPED_MAPPING_FILE);
   assert.deepEqual(mappingProblems(mapping), []);
-  const { notes, ...cfg } = mapping.dealQuoteNumber;
+  const { notes, reasons, ...cfg } = mapping.dealQuoteNumber;
   assert.deepEqual(cfg, { enabled: true, header: 'quoteHeader', deal: 'deal', numbersOnly: true });
+  // Each way a deal is held has a Link Health reason, and each of them is a decision.
+  assert.deepEqual(reasons, { multiple_quotes: 'deal_has_multiple_quotes', different_value: 'deal_quote_number_differs', not_a_number: 'quote_number_not_numeric' });
+  for (const code of Object.values(reasons)) assert.equal(mapping.linkHealth.reasons[code].bucket, 'needs_decision', code);
   assert.equal(mapping.objects.quoteHeader.properties.quoteNumber, 'quote_number');
   // The number property "Quote Num", not the text property "Quote Number", which is blank on every deal.
   assert.equal(mapping.objects.deal.properties.quoteNumber, 'quote_num');
@@ -353,8 +356,12 @@ test('deal quote number: the held deals are on the Review page with the reason a
   assert.equal(csv.status, 200);
   assert.match(csv.headers.get('content-type'), /text\/csv/);
   let lines = csv.text.replace(/^\uFEFF/, '').trim().split('\r\n');
-  assert.equal(lines[0], 'Deal record ID,Deal link,quote_num now,Reason,Why held,Epicor Quote record IDs,Epicor Quote links,Quote numbers,Held since');
+  assert.equal(lines[0], 'Deal record ID,Deal link,quote_num now,Reason,Why held,Epicor Quote record IDs,Epicor Quote links,Quote numbers,Held since,Gap reason,Reason code,Bucket,Owner,Action');
   assert.equal(lines.length, 5);
+  // Why, who and what to do, for every held deal.
+  assert.ok(lines.find((l) => l.startsWith(`${s.different.deal},`)).endsWith(`,Deal carries a different quote number,deal_quote_number_differs,Needs decision,"Industrious, with PatchOps","Deal ${s.different.deal} carries quote_num 7777, which is not the number of its quote (9007). Decide which is right, then correct quote_num on the deal or the association."`));
+  assert.ok(lines.find((l) => l.startsWith(`${s.multi.deal},`)).includes(',deal_has_multiple_quotes,Needs decision,'));
+  assert.ok(row(s.multi.deal).includes('<td data-label="Reason" class="detail">Deal has more than one quote and no quote number<span class="sub">Needs decision</span></td><td data-label="Owner">Industrious, with PatchOps</td>'));
   assert.ok(lines.some((l) => l.startsWith(`${s.different.deal},${dealUrl(s.different.deal)},7777,`) && l.includes(`,${s.different.quote},${quoteUrl(s.different.quote)},9007,`)));
   assert.ok(lines.some((l) => l.startsWith(`${s.multi.deal},${dealUrl(s.multi.deal)},,`) && l.includes('9010; 9011')));
 

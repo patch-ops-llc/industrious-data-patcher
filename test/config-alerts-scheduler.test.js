@@ -116,11 +116,12 @@ test('mapping: structural mistakes are reported in plain words', () => {
   raw.rules[3].ifAssociatedElsewhere = 'replace';
   raw.rules[4].to = 'nowhere';
   raw.rules.push({ ...raw.rules[0], match: [{ from: 'quoteNumber', to: 'quoteNumber' }] });
-  raw.dealAmount.trigger = 'always';
-  raw.dealAmount.amountDependsOnRule = 'header_to_deal';
-  raw.dealAmount.backlogLinkedLines = 'sometimes';
-  raw.dealAmount.backfillInFullRun = 'false';
-  raw.dealAmount.requireOneToOne = 'yes';
+  raw.dealAmount.mode = 'always';
+  raw.dealAmount.maxPerRun = 0;
+  raw.dealAmount.reasons = { proposed: 'no_such_reason' };
+  raw.orphanArchive = { enabled: true, graceHours: -1, lines: { mode: 'yes', rule: 'lines_to_header', archiveWhen: { property: 'quoted', values: [], includeBlank: 'yes' } } };
+  raw.partsDeal = { enabled: true, mode: 'go', header: 'quoteHeader', deal: 'deal', backlogCreatedBefore: 'September', createFor: ['everything'], sideEffects: 'none', dealProperties: { pipeline: '', dealstage: 5, closeDateDays: -1 } };
+  raw.confidenceCheck = { enabled: true, line: 'quoteLine', header: 'quoteHeader', deal: 'deal', lineScale: 0, quoteScale: 'x' };
   const problems = mappingProblems(normalizeMapping(raw)).join('\n');
   assert.match(problems, /rules\.lines_to_header\.match must list at least one/);
   assert.match(problems, /association\.category must be one of/);
@@ -129,11 +130,23 @@ test('mapping: structural mistakes are reported in plain words', () => {
   assert.match(problems, /ifAssociatedElsewhere must be "add" or "skip"/);
   assert.match(problems, /object "nowhere" is not defined/);
   assert.match(problems, /rule id "lines_to_header" is used more than once/);
-  assert.match(problems, /dealAmount\.trigger must be one of/);
-  assert.match(problems, /amountDependsOnRule must be a rule that associates records to the quote header/);
-  assert.match(problems, /dealAmount\.backlogLinkedLines must be one of record_only, update_deals/);
-  assert.match(problems, /dealAmount\.backfillInFullRun must be true or false/);
-  assert.match(problems, /dealAmount\.requireOneToOne must be true or false/);
+  for (const expected of [
+    /dealAmount\.mode must be/,
+    /dealAmount\.maxPerRun must be/,
+    /dealAmount\.reasons\.proposed/,
+    /orphanArchive\.graceHours must be/,
+    /orphanArchive\.lines\.mode must be/,
+    /orphanArchive\.lines\.archiveWhen must be null or \{ property, values, includeBlank \}/,
+    /partsDeal\.mode must be/,
+    /partsDeal\.backlogCreatedBefore must be a date written YYYY-MM-DD/,
+    /partsDeal\.createFor must list any of parts_flag, parts_line, neither/,
+    /partsDeal\.sideEffects must be a list of/,
+    /partsDeal\.dealProperties\.pipeline must be the ID of the pipeline/,
+    /partsDeal\.dealProperties\.dealstage must be the ID of the stage/,
+    /partsDeal\.dealProperties\.closeDateDays must be a number of days/,
+    /confidenceCheck\.lineScale must be a number above 0/,
+    /confidenceCheck\.quoteScale must be a number above 0/,
+  ]) assert.match(problems, expected);
   assert.throws(() => assertValidMapping(normalizeMapping(raw)), ConfigError);
 });
 
@@ -149,14 +162,9 @@ test('mapping: unreadable or invalid files give a configuration error', () => {
 test('mapping: the standard Contact part of the cleanup is off unless switched on, and is checked when it is', () => {
   const shipped = loadMapping(SHIPPED_MAPPING_FILE);
   assert.equal(shipped.contactCleanup.standardContacts.enabled, false);
-  assert.equal(shipped.dealAmount.backlogLinkedLines, 'update_deals');
-  // Closed deals are never changed, and a deal amount only follows a quote that gained a new line.
-  assert.equal(shipped.dealAmount.skipClosedDeals, true);
-  assert.equal(shipped.dealAmount.requireNewLines, true);
-  assert.equal(shipped.dealAmount.requireOneToOne, true);
-  // The catch-up of existing amount mismatches is its own setting and is off.
-  assert.equal(shipped.dealAmount.backfillInFullRun, false);
-  assert.equal(shipped.dealAmount.trigger, 'header_amount_changed');
+  // The deal amount true-up has no guards left to configure, and ships report-only.
+  assert.deepEqual(Object.keys(shipped.dealAmount).sort(), ['deal', 'enabled', 'header', 'item', 'maxPerRun', 'mode', 'notes', 'reasons']);
+  assert.equal(shipped.dealAmount.mode, 'report');
   assert.deepEqual(mappingProblems(shipped), []);
   // Epicor Quote to Epicor Contact is on and add-only; the cleanup that removes contact associations is switched off.
   assert.equal(shipped.rules.find((r) => r.id === 'quote_to_epicor_contact').enabled, true);
@@ -171,12 +179,11 @@ test('mapping: the standard Contact part of the cleanup is off unless switched o
   assert.equal(byNumber.onMultipleTargets, 'skip');
   // A quote that already has a different deal also gets the deal carrying its number.
   assert.equal(byNumber.ifAssociatedElsewhere, 'add');
-  // A mapping that leaves the settings out gets the same behaviour.
+  // A mapping that leaves the mode out reports only, and the steps it does not name are off.
   const bare = fixture();
-  delete bare.dealAmount.backlogLinkedLines;
-  delete bare.dealAmount.backfillInFullRun;
-  assert.equal(normalizeMapping(bare).dealAmount.backlogLinkedLines, 'update_deals');
-  assert.equal(normalizeMapping(bare).dealAmount.backfillInFullRun, false);
+  delete bare.dealAmount.mode;
+  assert.equal(normalizeMapping(bare).dealAmount.mode, 'report');
+  for (const key of ['orphanArchive', 'partsDeal', 'confidenceCheck']) assert.equal(normalizeMapping(bare)[key].enabled, false, key);
 
   // A mapping without the block gets it, switched off.
   const raw = fixture();
@@ -215,9 +222,11 @@ test('staging database: migrations create every table once, are safe to repeat, 
 
   const tables = (await db.query(`SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() ORDER BY 1`)).rows.map((r) => r.table_name);
   assert.deepEqual(tables, [
-    'admin_password', 'alert_settings', 'alert_state', 'association_actions', 'contact_cleanup_removals', 'deal_amount_baselines', 'deal_amount_holds', 'deal_quote_number_writes',
-    'ingest_cursors', 'merged_lookups', 'review_items', 'run_lock', 'runs', 'schedule_settings', 'schema_migrations', 'staging_associations', 'staging_records',
+    'admin_password', 'alert_settings', 'alert_state', 'association_actions', 'contact_cleanup_removals', 'deal_amount_baselines', 'deal_amount_changes', 'deal_amount_holds',
+    'deal_quote_number_writes', 'ingest_cursors', 'merged_lookups', 'parts_deals_created', 'record_archives', 'review_items', 'run_lock', 'runs', 'schedule_settings', 'schema_migrations',
+    'staging_associations', 'staging_records',
   ]);
+  assert.ok(applied.includes('010_archive_parts_deals_amounts.sql'));
   // The columns behind "only when the quote gained a new line" (migration 003).
   const added = (await db.query(
     `SELECT table_name, column_name, data_type FROM information_schema.columns

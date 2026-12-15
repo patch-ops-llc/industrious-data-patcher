@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { bucketCounts, BUCKETS, DEFAULT_BUCKETS, healthShare } from '../linkReasons.js';
+import { stepTexts } from '../steps.js';
 
 const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 
@@ -243,6 +244,18 @@ ${chips}
 </li>`;
 }
 
+/** What the steps beyond linking found in the same run: orphans, parts deals, confidence and deal amounts. */
+function checksBlock(health, review) {
+  const steps = stepTexts(health.steps, health.dryRun);
+  if (!steps.length) return '';
+  const badge = (step) => (step.mode === null ? '<span class="badge info">Monitoring only</span>' : step.mode === 'apply' ? '<span class="badge warn">Switched on</span>' : '<span class="badge info">Report only</span>');
+  return `
+<h3 class="checks-title">Checks and write rules</h3>
+<ul class="checks">
+${steps.map((step) => `<li><p class="check-name">${esc(step.title)} ${badge(step)}</p><p class="hint">${esc(step.text)}</p></li>`).join('\n')}
+</ul>${review ? '\n<p class="hint">The records behind these counts are listed under <a href="/review#checks">Review</a>.</p>' : ''}`;
+}
+
 /** How many records of each type are linked to the record their ID matches, as the last finished run found it. */
 function healthCard(health, review, linkHealth = null, waiting = null) {
   const groups = Array.isArray(health?.groups) ? health.groups : [];
@@ -260,7 +273,7 @@ function healthCard(health, review, linkHealth = null, waiting = null) {
     const label = (bucket) => esc(linkHealth?.buckets?.[bucket]?.label || DEFAULT_BUCKETS[bucket].label);
     const owner = (bucket) => esc(linkHealth?.buckets?.[bucket]?.owner || DEFAULT_BUCKETS[bucket].owner);
     const held = [
-      waiting?.dealAmounts ? `${plural(waiting.dealAmounts, 'deal amount change is', 'deal amount changes are')} held` : '',
+      waiting?.dealAmounts ? `${plural(waiting.dealAmounts, 'deal has', 'deals have')} an amount that is held, not set` : '',
       waiting?.dealQuoteNumbers ? `${plural(waiting.dealQuoteNumbers, 'deal has', 'deals have')} a quote number that was not written` : '',
     ].filter(Boolean);
     return `<section class="card">
@@ -270,7 +283,7 @@ function healthCard(health, review, linkHealth = null, waiting = null) {
 ${groups.map((group) => bucketRow(group, linkHealth, review)).join('\n')}
 </ul>
 <p class="hint">The percentage is healthy records over all records except the expected ones. ${label('fix_in_epicor')}: ${owner('fix_in_epicor')}. ${label('fix_in_hubspot')}: ${owner('fix_in_hubspot')}. ${label('needs_decision')}: ${owner('needs_decision')}. ${label('next_run')}: the service links it on its next live run. A record is counted once per line, under its primary reason.${review ? ' Choose a count to see the records with their reason, owner and action, or open <a href="/review">Review</a>.' : ''}</p>${held.length ? `
-<p class="hint">Also waiting for a decision${review ? ', listed under <a href="/review">Review</a>' : ''}: ${held.join('; ')}.</p>` : ''}
+<p class="hint">Also waiting for a decision${review ? ', listed under <a href="/review">Review</a>' : ''}: ${held.join('; ')}.</p>` : ''}${checksBlock(health, review)}
 </section>`;
   }
   return `<section class="card">
@@ -336,16 +349,12 @@ ${controls}
     return `<tr><td>${esc(rule.label)}</td><td class="num" data-label="Checked">${count(rule.sources)}</td><td class="num" data-label="${fillLabel}">${count(filled)}</td><td class="num" data-label="No match">${count(rule.noTarget)}</td><td class="num" data-label="Held for review">${count(held)}</td><td class="num" data-label="Failed">${count(rule.failed)}</td></tr>`;
   }).join('\n');
 
-  const dealAmount = summary.dealAmount;
-  // In a dry run the deal amounts that would move once the planned lines are linked are worked out separately.
-  const projection = dry ? dealAmount?.projection : null;
-  const dealsHeld = (Number(dealAmount?.heldCount) || 0) + (Number(projection?.heldCount) || 0);
-  const dealsFailed = Number(dealAmount?.failed) || 0;
-  const deal = dealAmount
-    ? `<p class="deal-line">Deal amounts: ${count(dry ? dealAmount.planned : dealAmount.updated)} ${dry ? 'would be updated' : 'updated'}, ${count(dealAmount.heldCount ?? 0)} held for review, ${count(dealAmount.failed)} failed.</p>${projection
-      ? `\n<p class="deal-line">Once the planned lines are linked: ${count(projection.wouldUpdate)} deal amounts would be updated, ${count(projection.heldCount)} held for review, ${count(projection.closedSkippedCount ?? 0)} left alone because the deal is closed.</p>`
-      : ''}`
-    : '';
+  // The steps beyond linking: orphan archive, parts deals, confidence and deal amounts, each in the words of the report.
+  const steps = stepTexts(summary, dry);
+  const dealsHeld = Number(summary.dealAmount?.heldCount) || 0;
+  const dealsFailed = (Number(summary.dealAmount?.failed) || 0) + (Number(summary.partsDeal?.failed) || 0)
+    + (summary.orphanArchive?.targets || []).reduce((sum, target) => sum + (Number(target.failed) || 0), 0);
+  const deal = steps.map((step) => `<p class="deal-line">${esc(step.text)}</p>`).join('\n');
 
   // Epicor Quote to Epicor Contact: the same run, counted the way that rule is described.
   const contacts = (summary.rules || []).filter((rule) => rule.quoteContact).map((rule) => {

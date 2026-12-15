@@ -6,7 +6,7 @@ import { normalizeMapping } from '../src/config.js';
 import { HubSpotApi } from '../src/hubspot/api.js';
 import { HubSpotClient } from '../src/hubspot/client.js';
 import { createLogger } from '../src/logger.js';
-import { ensureAlertSettings, loadBaselines, openReviewItems } from '../src/db/store.js';
+import { ensureAlertSettings, openReviewItems } from '../src/db/store.js';
 import { makeTestDb } from './db.js';
 import { FakeHubSpot } from './fake-hubspot.js';
 
@@ -85,7 +85,6 @@ export async function makeHarness({ fakeOptions = {}, settings = {}, mutateMappi
     rule: (summary, id) => summary.rules.find((r) => r.id === id),
     /** Open review items of a rule, as { recordId: status }. */
     review: async (ruleId) => Object.fromEntries((await openReviewItems(db, ruleId)).map((item) => [item.id, item.status])),
-    baselines: () => loadBaselines(db),
     count: async (table, where = 'true') => (await db.query(`SELECT count(*)::int AS n FROM ${table} WHERE ${where}`)).rows[0].n,
     async cleanup() {
       fs.rmSync(outputDir, { recursive: true, force: true });
@@ -122,8 +121,8 @@ export const P = {
 
 export function seedPortalSchema(fake) {
   // date_quoted is a text property in the portal, written like 2025-01-15T00:00:00.
-  fake.defineObject(P.quote, { name: 'epicor_quotes', properties: ['quote_number', 'customer_uid', 'shipping_customer_id', 'hubspot_deal_id', { name: 'amount', type: 'number' }, 'ship_to', 'person_contact_number', 'date_quoted', 'parts_inquiry_y_n'] });
-  fake.defineObject(P.line, { name: 'epicor_quote_line_items', properties: ['quote_number', 'quote_line', 'line_item_id', { name: 'amount', type: 'number' }] });
+  fake.defineObject(P.quote, { name: 'epicor_quotes', properties: ['quote_number', 'customer_uid', 'shipping_customer_id', 'hubspot_deal_id', { name: 'amount', type: 'number' }, 'ship_to', 'person_contact_number', 'date_quoted', 'parts_inquiry_y_n', 'name', 'hubspot_owner_id', 'percent_confidence'] });
+  fake.defineObject(P.line, { name: 'epicor_quote_line_items', properties: ['quote_number', 'quote_line', 'line_item_id', { name: 'amount', type: 'number' }, 'quoted', 'parts_inquiry_y_n', 'percent_confidence'] });
   fake.defineObject(P.task, { name: 'epicor_tasks', properties: ['quote_id', 'key1', 'task_id', 'customer_id'] });
   fake.defineObject(P.ic, { name: 'customer_ic_codes', properties: ['customer_uid', 'ic_code_uid'] });
   // The object's own properties and its display property, as in its schema in the portal on 2026-11-24: name is the
@@ -135,7 +134,13 @@ export function seedPortalSchema(fake) {
     secondaryDisplayProperties: [],
   });
   fake.defineObject('companies', { custom: false, properties: ['customer_uid', 'epicor_customer_id', 'epicor_customer_number'] });
-  fake.defineObject('deals', { custom: false, properties: [{ name: 'amount', type: 'number' }, 'hs_is_closed', 'quote_num'] });
+  fake.defineObject('deals', {
+    custom: false,
+    properties: [
+      { name: 'amount', type: 'number' }, 'hs_is_closed', 'quote_num', 'confidence_percentage', 'percent_confidence',
+      'dealname', 'pipeline', 'dealstage', 'closedate', 'hubspot_owner_id', 'product_group', 'pricing_type', 'trucking', 'enp_intellectual_property_', 'deal_source',
+    ],
+  });
   fake.defineObject('contacts', { custom: false, properties: ['email'] });
 
   fake.defineAssociation(P.line, P.quote, { aToB: 98, bToA: 97, unlabeled: true });
@@ -146,6 +151,14 @@ export function seedPortalSchema(fake) {
   fake.defineAssociation(P.quote, P.epicorContact, { aToB: 148, bToA: 147, unlabeled: true });
   fake.defineAssociation(P.quote, P.contact, { aToB: 103, bToA: 104, unlabeled: true });
   fake.defineAssociation(P.epicorContact, P.contact, { aToB: 141, bToA: 142, unlabeled: true });
+  fake.defineAssociation(P.deal, P.company, { aToB: 341, bToA: 342, category: 'HUBSPOT_DEFINED', unlabeled: true });
+  fake.defineAssociation(P.deal, P.contact, { aToB: 3, bToA: 4, category: 'HUBSPOT_DEFINED', unlabeled: true });
+  fake.definePipeline('deals', { id: 'default', label: 'Sales Pipeline', stages: [{ id: 'appointmentscheduled', label: '10% Suspect' }, { id: 'closedwon', label: 'Closed Won' }] });
+  fake.definePipeline('deals', {
+    id: '707027574',
+    label: 'Parts Pipeline',
+    stages: [{ id: '1033591216', label: '25% Prospect' }, { id: '1033262470', label: '90% Contract - Shepard to Close' }, { id: '1033270570', label: 'Closed Won' }, { id: '1033270571', label: 'Closed Lost' }],
+  });
 }
 
 export function makePortalHarness(options = {}) {

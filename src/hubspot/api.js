@@ -245,6 +245,103 @@ export class HubSpotApi {
     return failed;
   }
 
+  /**
+   * Archives records by ID (they go to HubSpot's recycling bin). Returns
+   * [{ id, error }] for the IDs of a batch HubSpot refused. Archiving a
+   * record that is already archived is not an error. In dry run nothing is sent.
+   */
+  async archiveObjects(objectType, ids) {
+    const failed = [];
+    for (const group of chunk([...new Set(ids.map(String))], LIMITS.objectBatch)) {
+      try {
+        await this.client.write('POST', this.paths.batchArchive(objectType), { body: { inputs: group.map((id) => ({ id })) } });
+      } catch (err) {
+        for (const id of group) failed.push({ id, error: describeError(err) });
+      }
+    }
+    return failed;
+  }
+
+  /**
+   * Creates records. inputs: [{ ref, properties, associations }], where ref
+   * names the input (it is sent as objectWriteTraceId) and associations is
+   * [{ toId, category, typeId }]. matchProperty is a property whose value is
+   * different for every input; a created record is told apart by the ref
+   * HubSpot echoes, or else by that property, never by its place in the
+   * answer.
+   *
+   * Returns { created: [{ ref, id, properties }], failed: [{ ref, error }],
+   * unmatched: [{ id, properties }] }. A create is never sent twice: after a
+   * timeout or a server error the inputs of that batch are reported as
+   * failed, and the caller finds out on a later run whether they exist. A
+   * batch HubSpot rejects as invalid is split, so one bad input does not
+   * fail the others. In dry run nothing is sent and nothing is returned.
+   */
+  async createObjects(objectType, inputs, { matchProperty = null } = {}) {
+    const out = { created: [], failed: [], unmatched: [] };
+    if (this.dryRun) return out;
+    const same = (a, b) => {
+      const x = String(a ?? '').trim();
+      const y = String(b ?? '').trim();
+      return x !== '' && (x === y || (Number.isFinite(Number(x)) && Number(x) === Number(y)));
+    };
+    const send = async (group) => {
+      const body = {
+        inputs: group.map((input) => ({
+          objectWriteTraceId: String(input.ref),
+          properties: input.properties,
+          associations: (input.associations || []).map((a) => ({ to: { id: String(a.toId) }, types: [{ associationCategory: a.category, associationTypeId: a.typeId }] })),
+        })),
+      };
+      let response;
+      try {
+        response = await this.client.write('POST', this.paths.batchCreate(objectType), { body, once: true });
+      } catch (err) {
+        const invalid = err instanceof HubSpotApiError && err.status >= 400 && err.status < 500 && err.status !== 429;
+        if (invalid && group.length > 1) {
+          const half = Math.ceil(group.length / 2);
+          await send(group.slice(0, half));
+          await send(group.slice(half));
+          return;
+        }
+        for (const input of group) out.failed.push({ ref: input.ref, error: describeError(err) });
+        return;
+      }
+      const left = new Map(group.map((input) => [String(input.ref), input]));
+      const loose = [];
+      for (const result of response?.results || []) {
+        const ref = result.objectWriteTraceId === undefined || result.objectWriteTraceId === null ? null : String(result.objectWriteTraceId);
+        if (ref !== null && left.has(ref)) {
+          left.delete(ref);
+          out.created.push({ ref, id: String(result.id), properties: result.properties || {} });
+        } else {
+          loose.push(result);
+        }
+      }
+      for (const result of loose) {
+        const input = matchProperty
+          ? [...left.values()].find((candidate) => same(candidate.properties?.[matchProperty], result.properties?.[matchProperty]))
+          : null;
+        if (input) {
+          left.delete(String(input.ref));
+          out.created.push({ ref: input.ref, id: String(result.id), properties: result.properties || {} });
+        } else {
+          out.unmatched.push({ id: String(result.id), properties: result.properties || {} });
+        }
+      }
+      const message = (response?.errors || []).map((e) => e.message).join('; ') || 'HubSpot did not report this record as created';
+      for (const input of left.values()) out.failed.push({ ref: input.ref, error: message });
+    };
+    for (const group of chunk(inputs, LIMITS.objectBatch)) await send(group);
+    return out;
+  }
+
+  /** The pipelines of an object type, each with its stages: [{ id, label, stages: [{ id, label }] }]. */
+  async pipelines(objectType) {
+    const response = await this.client.read('GET', this.paths.pipelines(objectType));
+    return response?.results || [];
+  }
+
   async associationLabels(fromType, toType) {
     const response = await this.client.read('GET', this.paths.associationLabels(fromType, toType));
     return response?.results || [];

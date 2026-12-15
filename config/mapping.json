@@ -1,7 +1,7 @@
 {
-  "version": 4,
+  "version": 5,
   "portalId": "44686929",
-  "about": "Object types, property names and association type IDs below were read from HubSpot portal 44686929 on 2026-11-12 (read-only review). The match keys for Item B1 are the ones the portal's existing association workflows use. Run `npm run preflight` to re-check them against the portal. The deal quote_num match and the staging database were added on Zach's decisions of 2026-11-12. The Epicor Quote to Epicor Contact rule was added on 2026-11-24; its property names, the Epicor Contact display properties and association type 148 were re-read from the portal that day (read-only, `npm run preflight` passes). On 2026-12-02 three changes from the client review were added: Epicor Tasks whose key1 is a number below 6000 are skipped (rules.tasks_to_header.skipBelow), the quote number is listed with the quotes the hubspot_deal_id rule could not link (rules.header_to_deal.listQuoteNumber), and the quote number is written onto the deal a quote is associated with (dealQuoteNumber). The property names key1 (Epicor Task, label 'Key1') and quote_num (Deal, label 'Quote Num', a number) were confirmed against a full read of the portal that day. On 2026-12-14 Link Health reasons were added (linkHealth, and reasons on every rule): every record that is not linked gets one reason code, and a reason has a bucket, an owner and an action sentence. Two property names were added that day without a read of the portal: parts_inquiry_y_n on the Epicor Quote (the name the client gave) and hs_merged_object_ids on the Deal (HubSpot's own 'Merged record IDs'). Both are listed as optional, so a run leaves one out instead of failing if the portal does not have it; `npm run preflight` says whether they exist. Keys named 'notes' are documentation only.",
+  "about": "Object types, property names and association type IDs below were read from HubSpot portal 44686929 on 2026-11-12 (read-only review). The match keys for Item B1 are the ones the portal's existing association workflows use. Run `npm run preflight` to re-check them against the portal. The deal quote_num match and the staging database were added on Zach's decisions of 2026-11-12. The Epicor Quote to Epicor Contact rule was added on 2026-11-24; its property names, the Epicor Contact display properties and association type 148 were re-read from the portal that day (read-only, `npm run preflight` passes). On 2026-12-02 three changes from the client review were added: Epicor Tasks whose key1 is a number below 6000 are skipped (rules.tasks_to_header.skipBelow), the quote number is listed with the quotes the hubspot_deal_id rule could not link (rules.header_to_deal.listQuoteNumber), and the quote number is written onto the deal a quote is associated with (dealQuoteNumber). The property names key1 (Epicor Task, label 'Key1') and quote_num (Deal, label 'Quote Num', a number) were confirmed against a full read of the portal that day. On 2026-12-14 Link Health reasons were added (linkHealth, and reasons on every rule): every record that is not linked gets one reason code, and a reason has a bucket, an owner and an action sentence. Two property names were added that day without a read of the portal: parts_inquiry_y_n on the Epicor Quote (the name the client gave) and hs_merged_object_ids on the Deal (HubSpot's own 'Merged record IDs'). Both are listed as optional, so a run leaves one out instead of failing if the portal does not have it; `npm run preflight` says whether they exist. On 2026-12-15 four steps were added on Zach's decisions of that day, each with a mode of its own that is 'report' until it is set to 'apply' (orphanArchive, partsDeal, confidenceCheck, dealAmount), and the deal amount rule of 2026-11-13 (open deals only, quote must have new lines, large changes held) was replaced by the true-up in dealAmount. The property names they read were confirmed against the portal that day (read-only): quoted, line_item_id, parts_inquiry_y_n and percent_confidence on the Epicor Quote Line Item; task_id on the Epicor Task; name, hubspot_owner_id and percent_confidence on the Epicor Quote; confidence_percentage and percent_confidence on the Deal; and the Parts Pipeline (707027574) with its stages. Keys named 'notes' are documentation only.",
   "keyNormalization": {
     "caseInsensitive": true,
     "treatAsBlank": ["0", "null"]
@@ -21,10 +21,13 @@
         "shipTo": "ship_to",
         "quoteContactNumber": "person_contact_number",
         "dateQuoted": "date_quoted",
-        "partsInquiry": "parts_inquiry_y_n"
+        "partsInquiry": "parts_inquiry_y_n",
+        "name": "name",
+        "owner": "hubspot_owner_id",
+        "confidence": "percent_confidence"
       },
-      "optional": ["partsInquiry"],
-      "notes": "parts_inquiry_y_n says whether the quote is a parts inquiry; it is only shown as a column on the Review lists and their CSVs (linkHealth.columns) and takes no part in matching. optional lists the property keys that are left out of the read, with a warning, when the portal has no property of that name. shipping_customer_id is the Epicor customer number. ship_to is the ship-to number (text: '1', '2', 'Pershing', or blank). person_contact_number is the quote's contact number, fed by Epicor QuoteHed.PrcConNum (the primary / sold-to customer contact); '0' or blank means the quote names no contact. date_quoted is the quote date, a text property written like '2025-01-15T00:00:00' and blank on some older quotes. The last three are used by the rule quote_to_epicor_contact."
+      "optional": ["partsInquiry", "confidence"],
+      "notes": "parts_inquiry_y_n says whether the quote is a parts inquiry; it is shown as a column on the Review lists and their CSVs (linkHealth.columns), and partsDeal reads it to tell flagged quotes from the others. It takes no part in matching. name and hubspot_owner_id are the name and owner a parts deal would take from its quote (partsDeal.dealProperties). percent_confidence is the confidence a workflow copies from the deal, as a fraction (0.2 is 20%); confidenceCheck compares it with the deal. optional lists the property keys that are left out of the read, with a warning, when the portal has no property of that name. shipping_customer_id is the Epicor customer number. ship_to is the ship-to number (text: '1', '2', 'Pershing', or blank). person_contact_number is the quote's contact number, fed by Epicor QuoteHed.PrcConNum (the primary / sold-to customer contact); '0' or blank means the quote names no contact. date_quoted is the quote date, a text property written like '2025-01-15T00:00:00' and blank on some older quotes. The last three are used by the rule quote_to_epicor_contact."
     },
     "quoteLine": {
       "label": "Epicor Quote Line Item",
@@ -33,8 +36,14 @@
       "modifiedProperty": "hs_lastmodifieddate",
       "properties": {
         "quoteNumber": "quote_number",
-        "amount": "amount"
-      }
+        "amount": "amount",
+        "quoted": "quoted",
+        "lineItemId": "line_item_id",
+        "partsInquiry": "parts_inquiry_y_n",
+        "confidence": "percent_confidence"
+      },
+      "optional": ["quoted", "lineItemId", "partsInquiry", "confidence"],
+      "notes": "quoted (label 'Quoted') says whether the line has been quoted in Epicor: 'true', 'false' or blank; orphanArchive reads it. line_item_id is the line's own unique ID, kept with every archive. parts_inquiry_y_n is set on a line whose part has class DAN, VER or NSD; partsDeal reads it to tell quotes with a parts line. percent_confidence is the confidence a workflow copies from the line's quote, as a percentage (20 is 20%); confidenceCheck compares it with the deal."
     },
     "quoteTask": {
       "label": "Epicor Task",
@@ -43,9 +52,11 @@
       "modifiedProperty": "hs_lastmodifieddate",
       "properties": {
         "quoteNumber": "quote_id",
-        "taskKey": "key1"
+        "taskKey": "key1",
+        "taskId": "task_id"
       },
-      "notes": "quote_id is the quote number the task belongs to ('0' when it has none). key1 (label 'Key1') is the Epicor Key1 of the task; it is only used by rules.tasks_to_header.skipBelow and takes no part in matching."
+      "optional": ["taskId"],
+      "notes": "task_id is the task's own unique ID, kept with every archive. quote_id is the quote number the task belongs to ('0' when it has none). key1 (label 'Key1') is the Epicor Key1 of the task; it is only used by rules.tasks_to_header.skipBelow and takes no part in matching."
     },
     "icCode": {
       "label": "Customer IC Code",
@@ -96,10 +107,12 @@
         "quoteNumber": "quote_num",
         "amount": "amount",
         "isClosed": "hs_is_closed",
-        "mergedIds": "hs_merged_object_ids"
+        "mergedIds": "hs_merged_object_ids",
+        "confidence": "confidence_percentage",
+        "confidenceFraction": "percent_confidence"
       },
-      "optional": ["mergedIds"],
-      "notes": "hs_merged_object_ids (HubSpot's 'Merged record IDs') lists the record IDs of the deals that were merged into a deal, separated by semicolons; it is what rules.header_to_deal.resolveMerged reads. quote_num (label 'Quote Num') is a number property: the quote number typed on the deal by hand, and the property dealQuoteNumber writes when it is blank. The deal also has a text property quote_number (label 'Quote Number'); it is blank on every deal and is neither read nor written."
+      "optional": ["mergedIds", "confidence", "confidenceFraction"],
+      "notes": "confidence_percentage (label 'Confidence Percentage') is the dropdown a user sets on the deal: 1, 20, 40, 60, 80 or 100. percent_confidence is the same value as a fraction, written by a workflow, and the value that workflow copies to the quote; confidenceCheck reads the dropdown and falls back to the fraction when the dropdown is blank. hs_merged_object_ids (HubSpot's 'Merged record IDs') lists the record IDs of the deals that were merged into a deal, separated by semicolons; it is what rules.header_to_deal.resolveMerged reads. quote_num (label 'Quote Num') is a number property: the quote number typed on the deal by hand, and the property dealQuoteNumber writes when it is blank. The deal also has a text property quote_number (label 'Quote Number'); it is blank on every deal and is neither read nor written."
     },
     "standardContact": {
       "label": "Contact",
@@ -192,7 +205,7 @@
         "stampPending": "deal_quote_number_pending",
         "held": "quote_number_on_multiple_deals"
       },
-      "notes": "Second way to find a quote's deal: quote quote_number = deal quote_num, the quote number typed by hand on the deal. Runs after header_to_deal. onMultipleTargets 'skip': a quote number found on more than one deal is not linked; the quote is held for review and counted in the reconciliation report. ifAssociatedElsewhere 'add': a quote that already has a different deal also gets the deal that carries its quote number; the existing deal association is kept and nothing is removed ('skip' would hold such quotes for review instead). A quote with more than one deal is outside Item B3 while dealAmount.requireOneToOne is true. ifNoMatch 'ignore_if_associated': a quote whose number is on no deal is only reported as unmatched when it has no deal at all, so 'No match found' for this association is the number of quotes without any deal."
+      "notes": "Second way to find a quote's deal: quote quote_number = deal quote_num, the quote number typed by hand on the deal. Runs after header_to_deal. onMultipleTargets 'skip': a quote number found on more than one deal is not linked; the quote is held for review and counted in the reconciliation report. ifAssociatedElsewhere 'add': a quote that already has a different deal also gets the deal that carries its quote number; the existing deal association is kept and nothing is removed ('skip' would hold such quotes for review instead). A quote with more than one deal is held by the deal amount true-up (dealAmount), not changed. ifNoMatch 'ignore_if_associated': a quote whose number is on no deal is only reported as unmatched when it has no deal at all, so 'No match found' for this association is the number of quotes without any deal."
     },
     {
       "id": "header_to_company",
@@ -272,7 +285,8 @@
       "next_run": { "label": "Next run", "owner": "The service" }
     },
     "columns": {
-      "quoteHeader": [{ "property": "partsInquiry", "label": "Parts inquiry" }]
+      "quoteHeader": [{ "property": "partsInquiry", "label": "Parts inquiry" }],
+      "quoteLine": [{ "property": "quoted", "label": "Quoted" }]
     },
     "reasons": {
       "linked": { "bucket": "healthy", "title": "Linked", "action": "No action." },
@@ -304,7 +318,18 @@
       "contact_tie_before_cutover": { "bucket": "needs_decision", "title": "Contact exists at customer level and on the ship-to; quote is before the cutover", "action": "Decide which Epicor Contact quote {quoteNumber} should carry, the customer-level one or the ship-to one ({targets}), then link it to the quote in HubSpot." },
       "contact_tie_no_quote_date": { "bucket": "needs_decision", "title": "Contact exists at customer level and on the ship-to; quote has no usable date", "action": "Decide which Epicor Contact quote {quoteNumber} should carry, the customer-level one or the ship-to one ({targets}), then link it to the quote in HubSpot." },
       "task_quote_number_blank": { "bucket": "needs_decision", "title": "Task has no quote number", "action": "Decide whether this task belongs to a quote. If it does, add the quote number to the task in Epicor; if it does not, nothing is needed." },
-      "deal_amount_held": { "bucket": "needs_decision", "title": "Deal amount change held", "action": "Decide whether deal {dealId} should take the quote amount {to} (it carries {from} now). Release the change on the Review page, or leave it held." },
+      "deal_amount_multiple_quotes": { "bucket": "needs_decision", "title": "Deal has more than one quote: amount not set", "action": "Deal {dealId} has more than one quote (quote numbers {quoteNumbers}), so the service does not choose an amount. Decide which quote the deal belongs to, or set the amount by hand." },
+      "deal_amount_multiple_deals": { "bucket": "needs_decision", "title": "Quote is on more than one deal: amount not set", "action": "Quote {quoteNumbers} is on more than one deal, so the service does not set its amount on deal {dealId}. Decide which deal the quote belongs to." },
+      "deal_amount_differs": { "bucket": "needs_decision", "owner": "PatchOps", "title": "Deal amount differs from the quote: would be set", "action": "No action for Industrious. Deal {dealId} carries {from} and its quote {quoteNumbers} carries {to}. The service sets the deal amount once the true-up is switched on (DEAL_AMOUNT_MODE); until then it only reports it." },
+      "orphan_archive_proposed": { "bucket": "needs_decision", "owner": "PatchOps", "title": "No quote in HubSpot: would be archived", "action": "No action for Industrious. This {fromLabel} carries quote number {quoteNumber}, which is on no {toLabel}. The service archives such records once archiving is switched on; until then it only reports them." },
+      "parts_deal_proposed": { "bucket": "needs_decision", "owner": "PatchOps", "title": "Backlog quote has no deal: a parts deal would be created", "action": "No action for Industrious. Quote {quoteNumber} is in the backlog of quotes without a deal. The service creates a parts deal for it once creating is switched on (PARTS_DEAL_MODE); until then it only reports it." },
+      "parts_deal_skipped": { "bucket": "needs_decision", "title": "Backlog quote has no deal and one cannot be created for it", "action": "Quote {quoteNumber} has no deal and the service does not create one: its quote number is blank, not a number, or on more than one Epicor Quote. Correct the quote, or create the deal by hand." },
+      "line_confidence_blank": { "bucket": "needs_decision", "title": "Confidence gap: the deal has one and the line has none", "action": "Deal {dealIds} carries confidence {dealConfidence} and this line carries none. The confidence reaches a line through its quote ({quoteNumber}), and the quote only gets it when it changes on the deal: set the confidence on the deal again, or accept the gap." },
+      "quote_confidence_blank": { "bucket": "needs_decision", "title": "Confidence gap: the deal has one and the quote has none", "action": "Deal {dealIds} carries confidence {dealConfidence} and quote {quoteNumber} carries none, so its lines get none. The deal's confidence is only copied when it changes on the deal: set it on the deal again, or accept the gap." },
+      "line_confidence_differs": { "bucket": "needs_decision", "title": "Confidence mismatch: line and deal differ", "action": "This line carries confidence {lineConfidence} and its deal {dealIds} carries {dealConfidence} (quote {quoteNumber}). Check which is right." },
+      "quote_confidence_differs": { "bucket": "needs_decision", "title": "Confidence mismatch: quote and deal differ", "action": "Quote {quoteNumber} carries confidence {quoteConfidence} and its deal {dealIds} carries {dealConfidence}. Check which is right." },
+      "deal_confidence_blank": { "bucket": "needs_decision", "title": "Line has a confidence and the deal has none", "action": "This line carries confidence {lineConfidence} and its deal {dealIds} carries none (quote {quoteNumber}). Decide which is right." },
+      "deal_confidences_disagree": { "bucket": "needs_decision", "title": "The quote's deals carry different confidences", "action": "Quote {quoteNumber} is on more than one deal ({dealIds}) and they carry different confidences ({dealConfidence}). Decide which deal the quote belongs to." },
       "deal_has_multiple_quotes": { "bucket": "needs_decision", "title": "Deal has more than one quote and no quote number", "action": "Deal {dealId} has more than one quote (quote numbers {quoteNumbers}). Decide which quote number the deal should carry and set quote_num on the deal in HubSpot." },
       "deal_quote_number_differs": { "bucket": "needs_decision", "title": "Deal carries a different quote number", "action": "Deal {dealId} carries quote_num {dealValue}, which is not the number of its quote ({quoteNumbers}). Decide which is right, then correct quote_num on the deal or the association." },
       "quote_number_not_numeric": { "bucket": "needs_decision", "title": "Quote number is not a number", "action": "Quote number {quoteNumbers} is not a number, so it cannot be written to quote_num on deal {dealId}. Decide whether the quote number is right in Epicor." },
@@ -315,41 +340,107 @@
       "link_pending": { "bucket": "next_run", "title": "Not linked yet, and it can be", "action": "No action. The service links it on its next live run." },
       "merged_deal_link_pending": { "bucket": "next_run", "title": "HubSpot deal id points at a merged deal; the surviving deal is not linked yet", "action": "No action. The HubSpot deal id on quote {quoteNumber} is a deal that was merged; the service links the surviving deal ({targets}) on its next live run." },
       "deal_quote_number_pending": { "bucket": "next_run", "title": "Deal is getting the quote number written", "action": "No action. The service writes quote number {quoteNumber} onto deal {parents}; the run after that counts the quote as linked." },
-      "deal_amount_released": { "bucket": "next_run", "title": "Deal amount change released", "action": "No action. The next live run sets deal {dealId} to {to}." },
+      "deal_amount_pending": { "bucket": "next_run", "title": "Deal amount differs from the quote: being set", "action": "No action. The service sets deal {dealId} to {to} on a coming live run." },
+      "deal_amount_failed": { "bucket": "next_run", "owner": "PatchOps", "title": "HubSpot refused the deal amount", "action": "No action for Industrious. The service tries again on its next run; PatchOps looks at the error if it stays." },
+      "orphan_in_grace": { "bucket": "next_run", "title": "No quote in HubSpot yet: inside the grace period", "action": "No action. This {fromLabel} is newer than the grace period; its quote may still arrive. It is looked at again once the grace period has passed." },
+      "orphan_archive_pending": { "bucket": "next_run", "title": "No quote in HubSpot: being archived", "action": "No action. The service archives this {fromLabel} on a coming live run." },
+      "orphan_archive_failed": { "bucket": "next_run", "owner": "PatchOps", "title": "HubSpot refused the archive", "action": "No action for Industrious. The service tries again on its next run; PatchOps looks at the error if it stays." },
+      "parts_deal_in_grace": { "bucket": "next_run", "title": "Quote has no deal yet: inside the grace period", "action": "No action. Quote {quoteNumber} is newer than the grace period. It is looked at again once the grace period has passed." },
+      "parts_deal_pending": { "bucket": "next_run", "title": "Backlog quote has no deal: a parts deal is being created", "action": "No action. The service creates a parts deal for quote {quoteNumber} on a coming live run." },
+      "parts_deal_created": { "bucket": "next_run", "title": "Parts deal created in this run", "action": "No action. The service created a parts deal for quote {quoteNumber}; the next run counts the quote as linked." },
+      "parts_deal_exists": { "bucket": "next_run", "title": "A deal for the quote was found in HubSpot", "action": "No action. HubSpot already has a deal for quote {quoteNumber}; the next run links it or counts the quote as linked." },
+      "parts_deal_failed": { "bucket": "next_run", "owner": "PatchOps", "title": "HubSpot refused the parts deal", "action": "No action for Industrious. The service tries again on its next run; PatchOps looks at the error if it stays." },
       "link_failed": { "bucket": "next_run", "owner": "PatchOps", "title": "HubSpot refused the link", "action": "No action for Industrious. The service tries again on its next run; PatchOps looks at the error if it stays." }
     },
-    "notes": "Link Health: every record a rule looks at gets exactly one reason code per line (a line is a pair of record types, such as Epicor Quote to Deal, whatever the number of rules that link them). reasons: code -> { bucket, title, owner (optional), action }. bucket is one of healthy, expected, fix_in_epicor, fix_in_hubspot, needs_decision, next_run. The percentage of a line is healthy / (records - expected). owner is who acts; when a reason has none, the owner of its bucket (buckets.<bucket>.owner) is used. action is the sentence shown with each record; {placeholders} are filled from the record: any property key of the record's object under objects (for an Epicor Quote: quoteNumber, customerNumber, customerId, dealId, shipTo, quoteContactNumber, partsInquiry), key (the ID the rule matches on), targets (the record IDs the ID matches), parents (the record IDs it is associated with), fromLabel, toLabel, cutoff (rules.tasks_to_header.skipBelow), and for the deal lists dealId, quoteNumbers, dealValue, from and to. Which reason an outcome of a rule stands for is set per rule (rules[].reasons), and for held deals in dealAmount.reasons and dealQuoteNumber.reasons. To move a reason to another bucket, change its bucket here; no code change and no run is needed for the admin page to show it, and the next run reports with it. columns: extra columns on the Review lists and CSVs of an object, each a property key of that object. linked must stay in healthy. The owners are roles, not names; replace them with the people who act."
+    "notes": "Link Health: every record a rule looks at gets exactly one reason code per line (a line is a pair of record types, such as Epicor Quote to Deal, whatever the number of rules that link them). reasons: code -> { bucket, title, owner (optional), action }. bucket is one of healthy, expected, fix_in_epicor, fix_in_hubspot, needs_decision, next_run. The percentage of a line is healthy / (records - expected). owner is who acts; when a reason has none, the owner of its bucket (buckets.<bucket>.owner) is used. action is the sentence shown with each record; {placeholders} are filled from the record: any property key of the record's object under objects (for an Epicor Quote: quoteNumber, customerNumber, customerId, dealId, shipTo, quoteContactNumber, partsInquiry), key (the ID the rule matches on), targets (the record IDs the ID matches), parents (the record IDs it is associated with), fromLabel, toLabel, cutoff (rules.tasks_to_header.skipBelow), for the deal lists dealId, quoteNumbers, dealValue, from and to, and for the confidence lists lineConfidence, quoteConfidence, dealConfidence and dealIds. Which reason an outcome of a rule stands for is set per rule (rules[].reasons), and for the steps in orphanArchive.reasons, partsDeal.reasons, confidenceCheck.reasons, dealAmount.reasons and dealQuoteNumber.reasons. To move a reason to another bucket, change its bucket here; no code change and no run is needed for the admin page to show it, and the next run reports with it. columns: extra columns on the Review lists and CSVs of an object, each a property key of that object. linked must stay in healthy. The owners are roles, not names; replace them with the people who act."
+  },
+  "orphanArchive": {
+    "enabled": true,
+    "graceHours": 24,
+    "maxPerRun": 5000,
+    "lines": {
+      "mode": "report",
+      "rule": "lines_to_header",
+      "archiveWhen": { "property": "quoted", "values": ["false"], "includeBlank": true },
+      "keyProperty": "lineItemId"
+    },
+    "tasks": {
+      "mode": "report",
+      "rule": "tasks_to_header",
+      "keyProperty": "taskId"
+    },
+    "reasons": { "proposed": "orphan_archive_proposed", "in_grace": "orphan_in_grace", "pending": "orphan_archive_pending", "failed": "orphan_archive_failed" },
+    "notes": "Orphan lines and tasks (Zach's call with Becky, 2026-12-15). Epicor sends lines and tasks as soon as they exist and a quote header only once the quote is quoted. A line or task whose quote number is on no Epicor Quote, and that has no Epicor Quote associated, is an orphan; it is archived in HubSpot. A line qualifies when its Quoted flag (objects.quoteLine.properties.quoted) is one of archiveWhen.values, or blank when includeBlank is true: a blank flag counts as not quoted, and blank and false are counted apart in every report. A line whose flag is anything else, or could not be read, is left alone. A task qualifies when its Key1 is a number at or above the cutoff of rules.tasks_to_header.skipBelow; tasks below the cutoff are never archived, and how many of them have no quote is reported. A record with no quote number at all is not an orphan by this rule. graceHours: a record is only archived when it was created in HubSpot longer ago than this, so a header that arrives in the same sync is not raced; a record whose creation time is unknown counts as inside the grace period. mode is 'report' (list what would be archived, write nothing, in a live run as well), 'apply' (archive on a live run) or 'off'; the environment variables ORPHAN_LINE_ARCHIVE_MODE and ORPHAN_TASK_ARCHIVE_MODE, when set, take its place, and ORPHAN_ARCHIVE_GRACE_HOURS takes the place of graceHours. Before a record is archived it is read from HubSpot again, with its associations, and HubSpot is searched for a quote with its number; only a record that is still an orphan is archived. maxPerRun caps the archives of one run. Every archive is kept in the table record_archives with the record ID, its line_item_id or task_id (keyProperty), its quote number and every value the record had. When Jitterbit sends an archived record again, HubSpot creates a new record with a new ID; it is linked once its header exists, and archived again after the grace period if it does not."
+  },
+  "partsDeal": {
+    "enabled": true,
+    "mode": "report",
+    "graceHours": 24,
+    "maxPerRun": 500,
+    "header": "quoteHeader",
+    "deal": "deal",
+    "line": "quoteLine",
+    "forReasons": ["quote_without_deal"],
+    "backlogCreatedBefore": "2025-09-01",
+    "createFor": ["parts_flag"],
+    "numbersOnly": true,
+    "partsFlag": { "property": "partsInquiry", "values": ["true"] },
+    "partsLine": { "property": "partsInquiry", "values": ["true"] },
+    "dealProperties": {
+      "pipeline": "707027574",
+      "dealstage": null,
+      "closeDateDays": 60,
+      "nameFrom": "name",
+      "amountFrom": "amount",
+      "ownerFrom": "owner",
+      "static": {
+        "product_group": "PARTS",
+        "pricing_type": "Firm",
+        "trucking": "Customer Pays",
+        "enp_intellectual_property_": "true",
+        "deal_source": "Epicor OEM Parts Created"
+      }
+    },
+    "associations": {
+      "quote": { "category": "USER_DEFINED", "typeId": 100 },
+      "company": { "object": "company", "category": "HUBSPOT_DEFINED", "typeId": 341 },
+      "contact": { "object": "standardContact", "category": "HUBSPOT_DEFINED", "typeId": 3, "onlyFromTypeIds": [103] }
+    },
+    "sideEffects": [
+      { "workflow": "1695293054", "name": "Parts Deal Age 90+ Days > Deal Stage = Closed Lost", "effect": "Closes the deal as Closed Lost with reason L18 once it is 90 days old, unless it is Closed Won. Age counts from the day the deal is created, not from the quote date." },
+      { "workflow": "1744251267", "name": "Deal = Closed Lost > Update Epicor Quote Status to Lost", "effect": "After that, sets Closed Lost = Yes on the quote." },
+      { "workflow": "1632151885", "name": "Stage Based Close Date Alert", "effect": "Emails one user 7 days later if the close date has not been updated." },
+      { "workflow": "1632139168", "name": "Close Date (Deals) Monitoring", "effect": "Emails one user when the close date passes." },
+      { "workflow": "560066058", "name": "Update Deal Name", "effect": "Renames the deal to the company's name and moves the old name to Deal Short Name." }
+    ],
+    "reasons": { "proposed": "parts_deal_proposed", "in_grace": "parts_deal_in_grace", "not_backlog": "quote_without_deal", "pending": "parts_deal_pending", "created": "parts_deal_created", "exists": "parts_deal_exists", "not_selected": "quote_without_deal", "skipped": "parts_deal_skipped", "failed": "parts_deal_failed" },
+    "notes": "Parts deals for quotes with no deal: a pass over the backlog, report-only until Zach decides scope and stage (2026-12-15). The portal's workflow 1667232532 ('Epicor Quote Parts Inquiry = Yes > Create Parts Inquiry Deal') creates a parts deal when a quote is flagged as a parts inquiry, once per quote, and never looks at a quote again; the quotes it did not pick up in the first load of 2025-08-28 have stayed without a deal. backlogCreatedBefore: only a quote created in HubSpot before this day (00:00 UTC) can get a deal from the service. A quote created on or after it never does, whatever its flag, so the service and the workflow cannot both create a deal for one quote. The environment variable PARTS_DEAL_BACKLOG_BEFORE, when set, takes its place. The quotes are the ones Link Health puts under one of forReasons (quote_without_deal). Every one is classed: parts_flag (the quote's parts flag is Yes: flagged), parts_line (not flagged, and a line with its quote number has the parts flag) or neither (not flagged, no parts line); reports show flagged against not flagged. createFor lists the classes in scope; the others are reported and get no deal (PARTS_DEAL_CREATE_FOR takes its place). It ships as parts_flag only, because the not flagged quotes are not parts quotes by the workflow's rule; that scope is Zach's to change. dealProperties is what a created deal gets, mirroring the workflow: pipeline and dealstage (IDs), a close date closeDateDays after the day it is created, the quote's name, amount and owner, and the static values. dealstage is null on purpose: no stage is chosen yet. Until pipeline and dealstage are both set, here or with PARTS_DEAL_PIPELINE and PARTS_DEAL_STAGE, the step only reports, whatever its mode; the report lists the stages of the pipeline to choose from (the workflow uses 1033262470, '90% Contract - Shepard to Close'). The quote number is written to the deal's quote_num (objects.deal.properties.quoteNumber); the deal's text property quote_number is never written. associations: the deal is created associated with its quote (type 100, Deal to Epicor Quote), with the companies of the quote (type 341) and with the standard Contacts the quote carries under type 103 (type 3), as the workflow does. Before a deal is proposed or created, HubSpot is asked again whether the quote has a deal, by association and by a deal carrying its quote number in quote_num; a quote that has one gets none. graceHours: a quote newer than this is left for a later run (PARTS_DEAL_GRACE_HOURS). mode is 'report', 'apply' or 'off' (PARTS_DEAL_MODE). A create is sent once and never repeated blindly; every created deal is kept in the table parts_deals_created with its ID, its quote and every value and association it was created with. sideEffects lists the workflows of the portal a created deal would set off (from the workflow audit of 2026-12-15); it is only shown in reports."
+  },
+  "confidenceCheck": {
+    "enabled": true,
+    "line": "quoteLine",
+    "header": "quoteHeader",
+    "deal": "deal",
+    "lineProperty": "confidence",
+    "lineScale": 1,
+    "quoteProperty": "confidence",
+    "quoteScale": 100,
+    "dealProperty": "confidence",
+    "dealScale": 1,
+    "dealFallbackProperty": "confidenceFraction",
+    "dealFallbackScale": 100,
+    "reasons": { "differs": "line_confidence_differs", "line_blank": "line_confidence_blank", "deal_blank": "deal_confidence_blank", "deals_disagree": "deal_confidences_disagree", "quote_differs": "quote_confidence_differs", "quote_blank": "quote_confidence_blank" },
+    "notes": "Monitoring only: nothing is written to HubSpot, in any mode. In the portal the confidence travels in three hops, each a workflow: the deal's dropdown to the deal's percent_confidence, the deal to its most recent quote (only when the value changes on the deal), and the quote to its lines times 100. A quote that is linked to its deal afterwards never gets the value, so a missing value is the common case. The check follows line to Epicor Quote to Deal by the associations and lists only the exceptions, a gap (blank) apart from a mismatch (a different value): quote_blank and line_blank are gaps, quote_differs and differs are mismatches; deal_blank is a line that carries a confidence where its deal has none, and deals_disagree is a quote on deals with different confidences. A quote on more than one deal is compared with the deals that carry a confidence: a deal without one does not make the deals disagree. Every value is multiplied by its scale so that all are percentages: the line carries a percentage (scale 1), the quote a fraction (scale 100), the deal's dropdown a percentage (scale 1), and the deal's percent_confidence, used when the dropdown is blank, a fraction (scale 100). Set quoteProperty to null to compare lines only."
   },
   "dealAmount": {
     "item": "B3",
     "enabled": true,
+    "mode": "report",
     "header": "quoteHeader",
     "deal": "deal",
-    "trigger": "header_amount_changed",
-    "amountDependsOnRule": "lines_to_header",
-    "requireOneToOne": true,
-    "skipClosedDeals": true,
-    "requireNewLines": true,
-    "newLinesWindowMinutes": 120,
-    "backfillInFullRun": false,
-    "backlogLinkedLines": "update_deals",
-    "backlogSettleMinutes": 120,
-    "guard": {
-      "holdZeroAmount": true,
-      "holdLargeChange": true,
-      "largeChangeThreshold": 1000000,
-      "holdPercentChange": true,
-      "percentChangeThreshold": 50,
-      "releaseDealIds": [],
-      "notes": "Deal amount changes that are held for review instead of being applied. holdZeroAmount true: a change that would set the deal amount to 0 is held. holdLargeChange true: a change that moves the deal amount by more than largeChangeThreshold, up or down, is held. holdPercentChange true: a change of more than percentChangeThreshold percent of the amount the deal carries now, up or down, is held (exactly that percentage goes through); a deal that carries 0 or no amount has no percentage, so any change to it is held. A held change is listed in every run report and looked at again on every run. To release held changes, set the switch to false or raise the threshold; to release single deals, list their deal record IDs in releaseDealIds. The next run then updates those deals."
-    },
-    "projection": {
-      "enabled": true,
-      "lineAmount": "amount",
-      "notes": "Dry runs only. For quotes that would have lines linked, the report lists the deal amounts that would change afterwards. The new quote amount is worked out as the sum of the amounts of its lines (lineAmount is the name, under objects.quoteLine.properties, of the line amount)."
-    },
-    "reasons": { "held": "deal_amount_held", "released": "deal_amount_released" },
-    "notes": "The Epicor Quote amount is a HubSpot rollup of its associated line amounts, so it changes when lines are added, changed or newly associated. amountDependsOnRule makes the middleware re-check the header after its lines change. requireOneToOne true: a deal is only updated when the quote has exactly one deal and that deal exactly one quote. skipClosedDeals true: the amount of a closed deal (closed won or closed lost) is never changed; false updates closed deals too. Associations are still added to closed deals either way. requireNewLines true: a deal amount only follows its quote when the quote gained at least one new line, meaning a line the run linked or a line created in HubSpot since the previous run; an amount that changed without a new line is recorded and the deal left alone. false lets every quote amount change reach the deal. newLinesWindowMinutes: HubSpot recalculates a quote's amount some time after a line is linked, so an amount change seen within this many minutes of the quote gaining a line still counts as caused by it. backfillInFullRun false: quote and deal pairs whose amounts already differ are left alone until the quote amount changes; true makes every reconcile set every differing deal amount (the one-off catch-up, also available for a single run as reconcile --deal-amounts). backlogLinkedLines 'update_deals': when linking lines that were sitting unassociated raises a quote's amount, the deal is updated like any other amount change; 'record_only' records the new amount without changing the deal when the lines are linked by the reconcile command or the very first live run, and backlogSettleMinutes is how long after linking that hold lasts (it is only used with 'record_only')."
+    "maxPerRun": 5000,
+    "reasons": { "proposed": "deal_amount_differs", "pending": "deal_amount_pending", "multiple_quotes": "deal_amount_multiple_quotes", "multiple_deals": "deal_amount_multiple_deals", "failed": "deal_amount_failed" },
+    "notes": "Deal amount true-up (Zach's decision of 2026-12-15, which replaces the rule of 2026-11-13). The Epicor Quote amount is the source of truth for the amount of the deal the quote is on: when the two differ, the deal amount is set to the quote amount. Closed deals are included, the size of the change does not matter, and the quote does not have to have gained lines; the guards of the earlier rule are gone. Every run compares every deal that has an Epicor Quote. Two cases are held with a reason instead of changed, and counted: a deal with more than one quote (multiple_quotes) and a deal whose quote is on more than one deal (multiple_deals), because there is no one amount to take. A quote whose amount is blank is left alone and counted. mode is 'report' (list what would change, write nothing, in a live run as well), 'apply' (set the amounts on a live run) or 'off'; the environment variable DEAL_AMOUNT_MODE, when set, takes its place. Reports break the differing deals down into open and closed, with the total change in dollars. Before a deal is changed, the deal, its quote and the associations between them are read from HubSpot again. Amount is the only deal property written. maxPerRun caps the changes of one run. Every change is kept in the table deal_amount_changes with the amount before and after, so it can be put back."
   },
   "dealQuoteNumber": {
     "enabled": true,

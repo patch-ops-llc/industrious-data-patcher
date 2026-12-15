@@ -337,16 +337,18 @@ test('admin: the page shows the last run status and never contains a secret, eve
   assert.match(page.text, /<span class="badge good">OK<\/span> <span class="badge live">Live<\/span>/);
   assert.match(page.text, /Reconciliation/);
   assert.ok(page.text.includes(live.runId));
-  assert.match(page.text, /Deal amounts: 0 updated, 0 held for review, 0 failed\./);
+  assert.match(page.text, /<p class="deal-line">Deal amounts \(switched on\): 1 deal has a quote; 1 carry the quote amount, 0 differ: 0 set to the quote amount\./);
 
-  // A deal amount change held by the guard is counted on the page.
+  // A deal that gains a second quote has no one amount to follow: it is held, and counted on the page
+  // (with the two lines and the task that now match two quotes).
   fake.advance(30);
-  fake.updateRecord(T.header, family.header, { quote_amount: '0' });
+  fake.addRecord(T.header, { epicor_quote_num: 'Q1', epicor_cust_id: 'C1', epicor_quote_contact_num: '1', quote_amount: '5' });
   fake.advance(10);
   await executeRun(h.ctx(), { mode: 'incremental' });
   page = await a.request('GET', '/', { cookie });
-  assert.match(page.text, /Deal amounts: 0 updated, 1 held for review, 0 failed\./);
-  assert.match(page.text, /<div class="stat warn">\n<p class="stat-label">Held for review<\/p>\n<p class="stat-value">1<\/p>\n<p class="stat-note">0 associations, 1 deal amount<\/p>/);
+  assert.match(page.text, /Held, not changed: 1 with more than one quote, 0 whose quote is on more than one deal\./);
+  assert.match(page.text, /<div class="stat warn">\n<p class="stat-label">Held for review<\/p>\n<p class="stat-value">4<\/p>\n<p class="stat-note">3 associations, 1 deal amount<\/p>/);
+  assert.equal(fake.record(T.deal, family.deal).properties.amount, '1000');
 
   // A failed run whose error text happens to contain secrets and markup.
   fake.advance(30);

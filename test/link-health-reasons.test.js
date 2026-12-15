@@ -93,8 +93,8 @@ test('link health: the shipped mapping gives every reason a bucket, an owner and
   }
   // A merged deal that is not linked yet: the service links the survivor.
   assert.equal(bucket('merged_deal_link_pending'), 'next_run');
-  // Quote number on more than one deal, pre-2025 contact ties, and held deal amounts: a decision.
-  for (const code of ['quote_number_on_multiple_deals', 'contact_tie_before_cutover', 'contact_tie_no_quote_date', 'deal_amount_held']) assert.equal(bucket(code), 'needs_decision', code);
+  // Quote number on more than one deal, pre-2025 contact ties, and deal amounts held because there is no one amount to take: a decision.
+  for (const code of ['quote_number_on_multiple_deals', 'contact_tie_before_cutover', 'contact_tie_no_quote_date', 'deal_amount_multiple_quotes', 'deal_amount_multiple_deals']) assert.equal(bucket(code), 'needs_decision', code);
   // Contact number "0" or blank: fix in Epicor.
   assert.equal(bucket('quote_contact_number_blank'), 'fix_in_epicor');
   assert.equal(action('quote_contact_number_blank'), 'Add the contact to the quote in Epicor.');
@@ -110,21 +110,32 @@ test('link health: the shipped mapping gives every reason a bucket, an owner and
   assert.equal(bucket('link_pending'), 'next_run');
   assert.equal(bucket('linked'), 'healthy');
 
-  // Every reason a rule or a held-deal list can give is in the table, with a title, an action and an owner.
+  // What the checks and write rules only report belongs to PatchOps, and says that Industrious has nothing to do.
+  for (const code of ['orphan_archive_proposed', 'parts_deal_proposed', 'deal_amount_differs']) {
+    assert.equal(bucket(code), 'needs_decision', code);
+    assert.equal(mapping.linkHealth.reasons[code].owner, 'PatchOps', code);
+    assert.match(action(code), /^No action for Industrious\./, code);
+  }
+  // A record inside its grace period is looked at again by a later run.
+  for (const code of ['orphan_in_grace', 'parts_deal_in_grace']) assert.equal(bucket(code), 'next_run', code);
+
+  // Every reason a rule, a list or a step can give is in the table, with a title, an action and an owner.
   const used = new Set(['linked']);
   for (const rule of mapping.rules) for (const code of Object.values(rule.reasons)) used.add(code);
-  for (const code of [...Object.values(mapping.dealAmount.reasons), ...Object.values(mapping.dealQuoteNumber.reasons)]) used.add(code);
+  for (const section of ['dealAmount', 'dealQuoteNumber', 'orphanArchive', 'partsDeal', 'confidenceCheck']) for (const code of Object.values(mapping[section].reasons)) used.add(code);
   for (const code of used) {
     const reason = describeReason(mapping.linkHealth, code, {});
     assert.ok(BUCKETS.includes(reason.bucket) && reason.title && reason.action && reason.owner, code);
     assert.doesNotMatch(reason.title, /not in the mapping/, code);
   }
-  // Only the quote object shows the parts inquiry flag, read from parts_inquiry_y_n.
-  assert.deepEqual(mapping.linkHealth.columns, { quoteHeader: [{ property: 'partsInquiry', label: 'Parts inquiry' }] });
+  // The quote shows the parts inquiry flag, read from parts_inquiry_y_n, and the line its Quoted flag.
+  assert.deepEqual(mapping.linkHealth.columns, { quoteHeader: [{ property: 'partsInquiry', label: 'Parts inquiry' }], quoteLine: [{ property: 'quoted', label: 'Quoted' }] });
   assert.equal(mapping.objects.quoteHeader.properties.partsInquiry, 'parts_inquiry_y_n');
-  // The two properties that were added without a portal read are optional, so a wrong name cannot fail a run.
-  assert.deepEqual(mapping.objects.quoteHeader.optional, ['partsInquiry']);
-  assert.deepEqual(mapping.objects.deal.optional, ['mergedIds']);
+  // The properties the checks read are optional, so a portal that lacks one cannot fail a run.
+  assert.deepEqual(mapping.objects.quoteHeader.optional, ['partsInquiry', 'confidence']);
+  assert.deepEqual(mapping.objects.quoteLine.optional, ['quoted', 'lineItemId', 'partsInquiry', 'confidence']);
+  assert.deepEqual(mapping.objects.quoteTask.optional, ['taskId']);
+  assert.deepEqual(mapping.objects.deal.optional, ['mergedIds', 'confidence', 'confidenceFraction']);
   assert.deepEqual(mapping.rules.find((r) => r.id === 'header_to_deal').resolveMerged, { property: 'mergedIds', maxLookups: 2000 });
   // The table for the README: one row per reason, in bucket order.
   const table = reasonTable(mapping.linkHealth);
@@ -152,7 +163,10 @@ test('link health: the buckets are configuration; a mapping that names an unknow
   assert.match(problems((m) => { m.rules.find((r) => r.id === 'header_to_deal').reasons.noSuchOutcome = 'linked'; }), /rules\.header_to_deal\.reasons\.noSuchOutcome/);
   assert.match(problems((m) => { m.linkHealth.buckets.sometime = { label: 'x', owner: 'y' }; }), /linkHealth\.buckets\.sometime/);
   assert.match(problems((m) => { m.linkHealth.columns.quoteHeader = [{ property: 'nope', label: 'x' }]; }), /linkHealth\.columns\.quoteHeader/);
-  assert.match(problems((m) => { m.dealAmount.reasons.held = 'nope'; }), /dealAmount\.reasons\.held/);
+  assert.match(problems((m) => { m.dealAmount.reasons.proposed = 'nope'; }), /dealAmount\.reasons\.proposed/);
+  assert.match(problems((m) => { m.orphanArchive.reasons.proposed = 'nope'; }), /orphanArchive\.reasons\.proposed/);
+  assert.match(problems((m) => { m.partsDeal.reasons.exists = 'nope'; }), /partsDeal\.reasons\.exists/);
+  assert.match(problems((m) => { m.confidenceCheck.reasons.quote_blank = 'nope'; }), /confidenceCheck\.reasons\.quote_blank/);
   assert.match(problems((m) => { m.objects.quoteHeader.optional = ['quoteNumber']; }), /optional/);
   assert.match(problems((m) => { m.rules.find((r) => r.id === 'header_to_deal_by_quote_number').resolveMerged = { property: 'mergedIds' }; }), /resolveMerged/);
 
@@ -257,11 +271,11 @@ test('link health: every quote is counted once on the deal line, under one reaso
   // The gaps CSV: every record that is not linked, once per line, with reason, bucket, owner and the action filled in.
   const files = writeRunReport(h.outputDir, dry);
   const csv = fs.readFileSync(files.gaps, 'utf8').trim().split('\n');
-  assert.equal(csv[0], 'line,record_id,rule,reason_code,reason,bucket,owner,action,epicor_key,detail,quote_number,parts_inquiry');
+  assert.equal(csv[0], 'line,record_id,rule,reason_code,reason,bucket,owner,action,epicor_key,detail,quote_number,parts_inquiry,quoted');
   const dealRows = csv.filter((row) => row.startsWith('Epicor Quote to Deal,'));
   assert.equal(dealRows.length, 9);
-  assert.ok(dealRows.includes(`Epicor Quote to Deal,${q.partsInquiry},header_to_deal,quote_without_deal,Quote has no deal,Fix in HubSpot,Industrious (HubSpot),Create the deal for this quote.,hubspot_deal_id=,,7004,Y`), dealRows.join('\n'));
-  assert.ok(dealRows.includes(`Epicor Quote to Deal,${q.notAnId},header_to_deal,deal_id_not_a_record_id,HubSpot deal id is not a record id,Fix in Epicor,Industrious (Epicor),Correct or clear the HubSpot deal id on quote 7005 in Epicor.,hubspot_deal_id=D-12 (old),"""D-12 (old)"" is not a HubSpot record ID",7005,`), dealRows.join('\n'));
+  assert.ok(dealRows.includes(`Epicor Quote to Deal,${q.partsInquiry},header_to_deal,quote_without_deal,Quote has no deal,Fix in HubSpot,Industrious (HubSpot),Create the deal for this quote.,hubspot_deal_id=,,7004,Y,`), dealRows.join('\n'));
+  assert.ok(dealRows.includes(`Epicor Quote to Deal,${q.notAnId},header_to_deal,deal_id_not_a_record_id,HubSpot deal id is not a record id,Fix in Epicor,Industrious (Epicor),Correct or clear the HubSpot deal id on quote 7005 in Epicor.,hubspot_deal_id=D-12 (old),"""D-12 (old)"" is not a HubSpot record ID",7005,,`), dealRows.join('\n'));
   assert.equal(csv.filter((row) => row.split(',')[1] === q.noDeal && row.startsWith('Epicor Quote to Deal,')).length, 1);
   assert.equal(JSON.parse(fs.readFileSync(files.json, 'utf8')).gaps.length, dry.gaps.length);
   await h.cleanup();
@@ -409,7 +423,9 @@ test('link health: when HubSpot does not answer a read by an old ID with the sur
   assert.equal(run.status, 'ok');
   assert.deepEqual(run.ingest.quoteHeader.missingOptional, ['parts_inquiry_y_n']);
   assert.deepEqual(run.ingest.deal.missingOptional, ['hs_merged_object_ids']);
-  assert.ok(p.fake.requests.filter((r) => r.path.endsWith('/search')).every((r) => !JSON.stringify(r.body.properties).includes('parts_inquiry_y_n') && !JSON.stringify(r.body.properties).includes('hs_merged_object_ids')));
+  const searched = (type) => p.fake.requests.filter((r) => r.path.endsWith(`/${type}/search`)).flatMap((r) => r.body.properties);
+  assert.ok(searched(P.quote).length > 0 && !searched(P.quote).includes('parts_inquiry_y_n'));
+  assert.ok(searched('deals').length > 0 && !searched('deals').includes('hs_merged_object_ids'));
   assert.deepEqual(p.fake.associated(P.quote, linked, P.deal), [deal]);
   assert.equal(gapOf(run, DEAL_LINE, none).reason, 'quote_without_deal');
   assert.match(renderRunMarkdown(run), /parts_inquiry_y_n/);
@@ -420,8 +436,9 @@ test('link health: when HubSpot does not answer a read by an old ID with the sur
   await p.cleanup();
 });
 
+// The rule's own reasons: the orphan archive step, which gives an orphan line or task a reason of its own, is off here (test/orphan-archive.test.js covers it).
 test('link health: lines, tasks, companies, IC codes and contacts each get their reason, bucket and action', async () => {
-  const h = await makePortalHarness();
+  const h = await makePortalHarness({ mutateMapping: (m) => { m.orphanArchive.enabled = false; } });
   const { fake } = h;
   fake.addRecord(P.company, { customer_uid: 'U1', epicor_customer_id: 'U1', epicor_customer_number: '11' });
   fake.addRecord(P.company, { customer_uid: 'DUP', epicor_customer_id: 'DUP', epicor_customer_number: '13' });
@@ -479,7 +496,8 @@ test('link health: lines, tasks, companies, IC codes and contacts each get their
   for (const gap of run.gaps) assert.equal(gap.bucket, bucketOf(h.mapping.linkHealth, gap.reason), gap.id);
   // And every record that is not linked is on the review list once per line.
   // (The deal with four quotes and no quote number is on its own list, Deal quote numbers; it is not a link.)
-  const items = await openItems(h, `rule_id <> 'deal_quote_number'`);
+  // The checks and write rules keep lists of their own as well (the deal with four quotes is on the deal amount list).
+  const items = await openItems(h, `rule_id NOT IN ('deal_quote_number', 'deal_amount', 'parts_deal', 'line_confidence', 'quote_confidence')`);
   assert.equal(items.length, run.gaps.length);
   assert.equal(new Set(items.map((item) => `${item.rule_id}|${item.hubspot_id}`)).size, items.length);
   assert.ok(items.every((item) => item.reason));

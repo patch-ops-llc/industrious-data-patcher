@@ -55,7 +55,8 @@ test('unmatched export: the shipped mapping lists the quote number for the hubsp
 });
 
 test('unmatched export: the quotes the hubspot_deal_id rule could not match are listed with their Epicor quote number after the six columns there were; the existing columns are unchanged', async () => {
-  const h = await makePortalHarness();
+  // The rules' own lists; the orphan archive step is off here (test/orphan-archive.test.js covers it).
+  const h = await makePortalHarness({ mutateMapping: (m) => { m.orphanArchive.enabled = false; } });
   const { fake } = h;
   const { q, task, line } = seed(fake);
   fake.updateRecord(P.quote, q.noMatchOther, { parts_inquiry_y_n: 'Y' });
@@ -121,12 +122,13 @@ test('unmatched export: the quotes the hubspot_deal_id rule could not match are 
   assert.ok(rows.find((r) => r.includes(`href="${quoteUrl(q.noMatch)}"`)).includes('<td data-label="Parts inquiry"><span class="muted">blank</span></td>'));
 
   // Every other rule's download has the six columns it had, then the reason columns, and no quote number.
+  // The line list ends with the line's Quoted flag, which the mapping shows for lines.
   const others = [
-    ['tasks_to_header', 'no_target', 'Epicor Task', 'task_quote_missing'], ['lines_to_header', 'no_target', 'Epicor Quote Line Item', 'line_quote_missing'],
+    ['tasks_to_header', 'no_target', 'Epicor Task', 'task_quote_missing', ''], ['lines_to_header', 'no_target', 'Epicor Quote Line Item', 'line_quote_missing', ',Quoted'],
   ];
-  for (const [ruleId, status, label, code] of others) {
+  for (const [ruleId, status, label, code, added] of others) {
     const other = csvLines((await a.request('GET', `/review/records.csv?rule=${ruleId}&status=${status}`, { cookie })).text);
-    assert.equal(other[0], `${label} ${SIX},${WHY}`, ruleId);
+    assert.equal(other[0], `${label} ${SIX},${WHY}${added}`, ruleId);
     assert.ok(other.length > 1, ruleId);
     for (const row of other.slice(1)) assert.ok(row.includes(`,${since},`) && row.includes(`,${code},Fix in Epicor,Industrious (Epicor),`), row);
   }

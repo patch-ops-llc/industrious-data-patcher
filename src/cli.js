@@ -37,10 +37,9 @@ Commands
 Options
   --apply            Write changes to HubSpot. Without it every command is a dry run.
   --dry-run          Force a dry run even if DRY_RUN=false is set.
-  --limit <n>        Change at most n records per association (and n deals, or n quote
-                     headers for cleanup-contacts). For a first small live sample.
-  --deal-amounts     reconcile: one-off catch-up that sets every deal amount that differs
-                     from its quote header amount (not only headers whose amount changed).
+  --limit <n>        Change at most n records per association and per step (n archives,
+                     n deals created, n deal amounts), or n quote headers for
+                     cleanup-contacts. For a first small live sample.
   --restore <id|file>  cleanup-contacts: put back the associations a cleanup removed, by
                      cleanup run ID (from the staging database) or backup file.
   --output <dir>     Where to write report files (default: REPORTS_DIR, ./reports).
@@ -48,24 +47,35 @@ Options
 
 A dry run changes nothing in HubSpot. It still reads from HubSpot and refreshes
 the staging database.
+
+Archiving orphan lines and tasks, creating parts deals and setting deal amounts
+each have a mode of their own, "report" unless it is set to "apply"
+(ORPHAN_LINE_ARCHIVE_MODE, ORPHAN_TASK_ARCHIVE_MODE, PARTS_DEAL_MODE,
+DEAL_AMOUNT_MODE). In report mode a rule lists what it would do and writes
+nothing, with --apply as well.
 `;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function parseCli(argv) {
-  const { values, positionals } = parseArgs({
-    args: argv,
-    allowPositionals: true,
-    options: {
-      apply: { type: 'boolean', default: false },
-      'dry-run': { type: 'boolean', default: false },
-      limit: { type: 'string' },
-      'deal-amounts': { type: 'boolean', default: false },
-      restore: { type: 'string' },
-      output: { type: 'string' },
-      help: { type: 'boolean', default: false },
-    },
-  });
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: argv,
+      allowPositionals: true,
+      options: {
+        apply: { type: 'boolean', default: false },
+        'dry-run': { type: 'boolean', default: false },
+        limit: { type: 'string' },
+        restore: { type: 'string' },
+        output: { type: 'string' },
+        help: { type: 'boolean', default: false },
+      },
+    });
+  } catch (err) {
+    throw new ConfigError(`${String(err?.message || err).split('. ')[0]}. Run with --help for the commands and options.`);
+  }
+  const { values, positionals } = parsed;
   let limit = null;
   if (values.limit !== undefined) {
     limit = Number(values.limit);
@@ -133,11 +143,7 @@ async function commandRun(cli, mode) {
   const ctx = await buildContext(cli);
   try {
     print(modeBanner(ctx.settings.dryRun));
-    const summary = await executeRun(ctx, {
-      mode,
-      limit: cli.limit,
-      dealAmounts: cli.values['deal-amounts'] ? true : undefined,
-    });
+    const summary = await executeRun(ctx, { mode, limit: cli.limit });
     if (summary.status === 'skipped') {
       print('Nothing was done: another live run is in progress (run lock held).');
       return 1;

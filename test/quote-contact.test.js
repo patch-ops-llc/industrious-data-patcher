@@ -782,7 +782,7 @@ test('quote contacts: quotes staged before the new properties were mapped are re
   const first = await executeRun(h.ctx({ dryRun: true }), { mode: 'incremental' });
   assert.equal(first.ingest.quoteHeader.mode, 'full');
   const cursor = async (key) => (await h.db.query('SELECT properties_read, display_properties FROM ingest_cursors WHERE object_key = $1', [key])).rows[0];
-  assert.deepEqual((await cursor('quoteHeader')).properties_read, ['quote_number', 'customer_uid', 'shipping_customer_id', 'hubspot_deal_id', 'amount', 'ship_to', 'person_contact_number', 'date_quoted', 'parts_inquiry_y_n']);
+  assert.deepEqual((await cursor('quoteHeader')).properties_read, ['quote_number', 'customer_uid', 'shipping_customer_id', 'hubspot_deal_id', 'amount', 'ship_to', 'person_contact_number', 'date_quoted', 'parts_inquiry_y_n', 'name', 'hubspot_owner_id', 'percent_confidence']);
   assert.deepEqual((await cursor('contact')).properties_read, ['custnum', 'ship_to_number', 'contact_number', 'name', 'firstname', 'lastname', 'email']);
 
   // A staging database as it was before this change: no record of what was read, and quotes staged without the three properties.
@@ -916,7 +916,7 @@ test('quote contacts: preflight checks the properties and association type 148 a
   const broken = await makePortalHarness({
     seed: (fake) => {
       seedPortalSchema(fake);
-      fake.defineObject(P.quote, { name: 'epicor_quotes', properties: ['quote_number', 'customer_uid', 'shipping_customer_id', 'hubspot_deal_id', { name: 'amount', type: 'number' }, 'person_contact_number', 'date_quoted'] });
+      fake.defineObject(P.quote, { name: 'epicor_quotes', properties: ['quote_number', 'customer_uid', 'shipping_customer_id', 'hubspot_deal_id', { name: 'amount', type: 'number' }, 'person_contact_number', 'date_quoted', 'name', 'hubspot_owner_id'] });
     },
     mutateMapping: (m) => { m.rules.find((r) => r.id === RULE).association.typeId = 147; },
   });

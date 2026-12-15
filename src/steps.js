@@ -1,0 +1,265 @@
+// The four steps that do more than link records: orphan lines and tasks are
+// archived, parts deals are created for quotes with no deal, line confidence
+// is compared with deal confidence, and the deal amount follows the quote
+// amount. What is here is shared by the run report, the alerts and the admin
+// page: what each step found, in words, and what its Review list looks like.
+// Nothing in this file reads HubSpot or the staging database.
+
+import { DEAL_AMOUNT_LIST, dealAmountMode, isPlaceholder, LINE_CONFIDENCE_LIST, orphanArchivePolicy, PARTS_DEAL_LIST, partsDealPolicy, QUOTE_CONFIDENCE_LIST } from './config.js';
+
+const n = (value) => Number(value) || 0;
+const plural = (count, one, many) => `${n(count)} ${n(count) === 1 ? one : many}`;
+const money = (value) => n(value).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const signed = (value) => `${n(value) < 0 ? '-' : n(value) > 0 ? '+' : ''}${money(Math.abs(n(value)))}`;
+
+export const PARTS_CLASS_TITLES = { parts_flag: 'Flagged: parts flag is Yes', parts_line: 'Not flagged, has a parts line', neither: 'Not flagged, no parts line' };
+
+/** Flagged against not flagged, out of the three classes. */
+export const flaggedSplit = (counts) => ({ flagged: n(counts?.parts_flag), notFlagged: n(counts?.parts_line) + n(counts?.neither) });
+
+/** How a step's mode reads next to its name. */
+export function modeText(mode, dryRun) {
+  if (mode !== 'apply') return 'report only, nothing is written';
+  return dryRun ? 'switched on, and this was a dry run, so nothing was written' : 'switched on';
+}
+
+const orphanNames = { lines: 'Orphan lines', tasks: 'Orphan tasks' };
+
+/** One sentence block for one kind of orphan record (a target of summary.orphanArchive). */
+export function orphanText(t, dryRun) {
+  const applying = t.mode === 'apply';
+  const acted = applying && !dryRun
+    ? `${n(t.archived)} archived`
+    : `${n(applying ? t.planned : t.proposed)} would be archived`;
+  const blankCounts = t.archiveWhen?.includeBlank === true;
+  const condition = t.id === 'lines'
+    ? (t.flagMissing ? 'the Quoted flag is not mapped, so none qualifies' : `${n(t.flagFalse)} with Quoted false, ${n(t.flagBlank)} with a blank Quoted flag${blankCounts ? ', which counts as not quoted' : ''}`)
+    : (t.cutoff === null || t.cutoff === undefined ? 'every one qualifies' : `Key1 at or above ${t.cutoff}`);
+  const kept = [];
+  if (t.id === 'lines') {
+    if (n(t.kept?.flagNotFalse)) kept.push(`${n(t.kept.flagNotFalse)} ${blankCounts ? 'quoted' : 'quoted or with a blank Quoted flag'}`);
+    if (n(t.kept?.flagNotRead)) kept.push(`${n(t.kept.flagNotRead)} whose Quoted flag could not be read`);
+  } else {
+    if (n(t.kept?.keyNotANumber)) kept.push(`${n(t.kept.keyNotANumber)} whose Key1 is blank or not a number`);
+  }
+  if (n(t.kept?.blankQuoteNumber)) kept.push(`${n(t.kept.blankQuoteNumber)} with no quote number`);
+  const below = t.id === 'tasks' && t.cutoff !== null && t.cutoff !== undefined
+    ? ` ${n(t.kept?.belowCutoff)} more with no ${t.parentLabel} ${n(t.kept?.belowCutoff) === 1 ? 'is' : 'are'} below the Key1 cutoff of ${t.cutoff} and never archived.`
+    : '';
+  const extra = [
+    n(t.failed) ? `${n(t.failed)} failed` : '',
+    n(t.notAttempted) ? `${n(t.notAttempted)} left for the next run` : '',
+    n(t.noLongerOrphan) ? `${n(t.noLongerOrphan)} no longer orphans when read again` : '',
+  ].filter(Boolean);
+  return `${orphanNames[t.id] ?? t.id} (${modeText(t.mode, dryRun)}): ${plural(t.withoutParent, `${t.label} has`, `${t.label} records have`)} a quote number that matches no ${t.parentLabel} and no ${t.parentLabel} linked. ${n(t.candidates)} qualify (${condition}): ${acted}, ${n(t.inGrace)} inside the ${n(t.graceHours)}-hour grace period${extra.length ? `, ${extra.join(', ')}` : ''}.${kept.length ? ` Left alone: ${kept.join(', ')}.` : ''}${below}`;
+}
+
+export function partsDealText(p, dryRun) {
+  const applying = p.mode === 'apply';
+  const by = (counts) => {
+    const split = flaggedSplit(counts);
+    return `${split.flagged} flagged as parts inquiry, ${split.notFlagged} not flagged (${n(counts?.parts_line)} with a parts line, ${n(counts?.neither)} with none)`;
+  };
+  const acted = applying && !dryRun
+    ? `${n(p.created)} created (${by(p.createdByClass)})`
+    : `${n(applying ? p.planned : p.proposed)} would be created (${by(p.proposedByClass)})`;
+  const skipped = n(p.skipped?.quote_number_blank) + n(p.skipped?.quote_number_not_numeric) + n(p.skipped?.quote_number_on_multiple_quotes);
+  const backlog = n(p.quotesWithoutDeal) - n(p.notBacklog);
+  const extra = [
+    n(p.inGrace) ? `${n(p.inGrace)} inside the ${n(p.graceHours)}-hour grace period` : '',
+    n(p.existing?.byAssociation) + n(p.existing?.byQuoteNumber) ? `${n(p.existing.byAssociation) + n(p.existing.byQuoteNumber)} already have a deal in HubSpot (${n(p.existing.byAssociation)} associated, ${n(p.existing.byQuoteNumber)} by quote number)` : '',
+    n(p.notSelected) ? `${n(p.notSelected)} in a class that gets no deal` : '',
+    skipped ? `${skipped} that cannot get one (quote number blank, not a number, or on more than one quote)` : '',
+    n(p.failed) ? `${n(p.failed)} failed` : '',
+    n(p.notAttempted) ? `${n(p.notAttempted)} left for the next run` : '',
+  ].filter(Boolean);
+  const stage = p.undecided
+    ? ` No ${p.pipeline ? 'stage' : 'pipeline'} is chosen for these deals yet (PARTS_DEAL_${p.pipeline ? 'STAGE' : 'PIPELINE'}, or partsDeal.dealProperties in the mapping), so nothing is created whatever the mode.`
+    : p.pipelineFound === false || p.stageFound === false
+    ? ` The ${p.pipelineFound === false ? `pipeline ${p.pipeline}` : `stage ${p.dealstage}`} set for parts deals does not exist in HubSpot: no deal can be created until it is corrected (partsDeal.dealProperties in the mapping, or PARTS_DEAL_PIPELINE and PARTS_DEAL_STAGE).`
+    : '';
+  const scope = p.backlogBefore
+    ? `Backlog only: ${backlog} of them were created before ${p.backlogBefore} (${by(p.backlogByClass)}); the ${n(p.notBacklog)} created since are left to the portal's workflow and never get a deal from the service.`
+    : 'No backlog date is set, so no quote counts as backlog and none gets a deal.';
+  return `Parts deals (${modeText(p.mode, dryRun)}): ${plural(p.quotesWithoutDeal, 'quote has', 'quotes have')} no deal (${by(p.byClass)}). ${scope} ${acted}${extra.length ? `, ${extra.join(', ')}` : ''}.${stage}`;
+}
+
+export function confidenceText(c) {
+  const q = c.quotes || {};
+  const l = c.lines || {};
+  const quoteHop = c.quoteProperty
+    ? `${plural(q.compared, 'quote', 'quotes')} on a deal with a confidence: ${n(q.agree)} carry the same value, ${n(q.blank)} carry none (gap), ${n(q.differs)} carry a different one (mismatch). `
+    : '';
+  return `Confidence against the deal (monitoring only): ${quoteHop}${plural(l.compared, 'line', 'lines')} compared: ${n(l.agree)} agree, ${n(l.blank)} carry none where the deal has one (gap), ${n(l.differs)} differ (mismatch), ${n(l.dealBlank)} carry one where the deal has none, ${n(l.dealsDisagree)} whose quote is on deals that disagree. In all ${n(c.gaps)} gaps and ${n(c.mismatches)} mismatches; ${n(c.onClosedDeals)} of the exceptions are on closed deals.`;
+}
+
+export function dealAmountText(d, dryRun) {
+  const applying = d.mode === 'apply';
+  const side = (t) => `${n(t?.count)} (${n(t?.up)} up ${signed(t?.upTotal)}, ${n(t?.down)} down ${signed(t?.downTotal)}, net ${signed(t?.net)})`;
+  const acted = applying && !dryRun
+    ? `${n(d.updated)} set to the quote amount`
+    : `${n(applying ? d.planned : d.proposed)} would be set to the quote amount`;
+  const extra = [
+    n(d.failed) ? `${n(d.failed)} failed` : '',
+    n(d.notAttempted) ? `${n(d.notAttempted)} left for the next run` : '',
+    n(d.noLongerDiffers) ? `${n(d.noLongerDiffers)} no longer differed when read again` : '',
+  ].filter(Boolean);
+  return `Deal amounts (${modeText(d.mode, dryRun)}): ${plural(d.dealsWithQuote, 'deal has', 'deals have')} a quote; ${n(d.inSync)} carry the quote amount, ${n(d.differs)} differ: ${acted}${extra.length ? `, ${extra.join(', ')}` : ''}. Open deals ${side(d.open)}; closed deals ${side(d.closed)}; total change ${signed(d.all?.net)}. ${n(d.toZero)} of them have a quote amount of 0. Held, not changed: ${n(d.heldByReason?.multiple_quotes)} with more than one quote, ${n(d.heldByReason?.multiple_deals)} whose quote is on more than one deal. ${n(d.skipped?.quote_amount_blank)} left alone because the quote has no amount.`;
+}
+
+/**
+ * What each step found in a run, in words: [{ id, title, mode, text, list }].
+ * steps is { orphanArchive, partsDeal, confidenceCheck, dealAmount } as a run
+ * summary carries them; a step that did not run is left out. list is the
+ * Review list of the step, when it has one of its own.
+ */
+export function stepTexts(steps, dryRun) {
+  const out = [];
+  for (const target of steps?.orphanArchive?.targets || []) {
+    out.push({ id: `orphan_${target.id}`, title: orphanNames[target.id] ?? target.id, mode: target.mode, text: orphanText(target, dryRun), list: null, rule: target.rule });
+  }
+  if (steps?.partsDeal) out.push({ id: 'parts_deal', title: 'Parts deals', mode: steps.partsDeal.mode, text: partsDealText(steps.partsDeal, dryRun), list: PARTS_DEAL_LIST });
+  if (steps?.confidenceCheck) out.push({ id: 'line_confidence', title: 'Confidence', mode: null, text: confidenceText(steps.confidenceCheck), list: LINE_CONFIDENCE_LIST });
+  if (steps?.dealAmount && steps.dealAmount.mode) out.push({ id: 'deal_amount', title: 'Deal amounts', mode: steps.dealAmount.mode, text: dealAmountText(steps.dealAmount, dryRun), list: DEAL_AMOUNT_LIST });
+  return out;
+}
+
+/**
+ * The Review lists of the steps, for the admin page: [{ id, title, about,
+ * record, mode, statuses, reasons, columns, log }]. record is the kind of
+ * record a row is; statuses maps what a row can say to its title; reasons
+ * maps it to a Link Health reason; columns describe the cells after the
+ * record: { label, kind, value(item), object }, with kind text, money, when,
+ * change ([before, after]) or records (record IDs, linked to object). step
+ * is the id of the step's text in stepTexts; other is the kind of record on
+ * the other side.
+ */
+export function stepLists(mapping, settings = null) {
+  const object = (key) => {
+    const obj = mapping.objects[key] || {};
+    return { key, label: obj.label || key, objectType: obj.objectType ?? null };
+  };
+  const lists = [];
+  const parts = partsDealPolicy(mapping, settings);
+  if (parts) {
+    const cfg = mapping.partsDeal;
+    lists.push({
+      id: PARTS_DEAL_LIST,
+      title: 'Parts deals for quotes with no deal',
+      about: `A pass over the backlog: an ${object(cfg.header).label} created before ${parts.backlogBefore ?? '(no date set)'} that has no ${object(cfg.deal).label} gets a parts deal like the one the portal's parts inquiry workflow creates, when HubSpot has no deal for it by association or by quote number. Quotes created since are left to that workflow and never get a deal from the service.`,
+      sideEffects: cfg.sideEffects || [],
+      step: 'parts_deal',
+      record: object(cfg.header),
+      other: object(cfg.deal),
+      mode: parts.mode,
+      statuses: { proposed: 'Would be created', pending: 'Being created', in_grace: 'Inside the grace period', exists: 'A deal was found', not_selected: 'Class gets no deal', skipped: 'Cannot be created', failed: 'Failed' },
+      reasons: cfg.reasons,
+      columns: [
+        { label: 'Quote number', kind: 'text', value: (item) => item.key },
+        { label: 'Quote name', kind: 'text', value: (item) => item.context?.name },
+        { label: 'Quote amount', kind: 'money', value: (item) => item.context?.amount },
+        { label: 'Parts inquiry', kind: 'text', value: (item) => PARTS_CLASS_TITLES[item.context?.partsClass] ?? item.context?.partsClass },
+        { label: 'Quote created', kind: 'when', value: (item) => item.context?.createdAt },
+        { label: object(cfg.deal).label, kind: 'records', object: object(cfg.deal), value: (item) => item.context?.dealIds },
+      ],
+      log: { id: 'parts-deals', title: 'Download the deals created' },
+    });
+  }
+  const confidence = mapping.confidenceCheck;
+  if (confidence?.enabled) {
+    const quoteMapped = Boolean(confidence.quoteProperty && mapping.objects[confidence.header]?.properties?.[confidence.quoteProperty]);
+    const shared = [
+      { label: 'Deal confidence', kind: 'text', value: (item) => item.context?.dealConfidence },
+      { label: object(confidence.deal).label, kind: 'records', object: object(confidence.deal), value: (item) => item.context?.dealIds },
+    ];
+    const state = { label: 'Deal is', kind: 'text', value: (item) => (item.context?.dealClosed ? 'closed' : 'open') };
+    if (quoteMapped) {
+      lists.push({
+        id: QUOTE_CONFIDENCE_LIST,
+        title: 'Quote confidence against deal confidence',
+        about: `Monitoring only: nothing is changed. An ${object(confidence.header).label} is compared with the ${object(confidence.deal).label} it is on. A quote with no confidence is a gap; a quote with a different one is a mismatch. Only the exceptions are listed. Values are shown as percentages.`,
+        step: 'line_confidence',
+        record: object(confidence.header),
+        other: object(confidence.deal),
+        mode: null,
+        statuses: { quote_blank: 'Gap: quote has none', quote_differs: 'Mismatch' },
+        reasons: confidence.reasons,
+        columns: [
+          { label: 'Quote number', kind: 'text', value: (item) => item.key },
+          { label: 'Quote confidence', kind: 'text', value: (item) => item.context?.quoteConfidence },
+          ...shared,
+          state,
+        ],
+        log: null,
+      });
+    }
+    lists.push({
+      id: LINE_CONFIDENCE_LIST,
+      title: 'Line confidence against deal confidence',
+      about: `Monitoring only: nothing is changed. A line is compared with the ${object(confidence.deal).label} its quote is on. A line with no confidence is a gap; a line with a different one is a mismatch. Only the exceptions are listed. Values are shown as percentages.`,
+      step: 'line_confidence',
+      record: object(confidence.line),
+      other: object(confidence.deal),
+      mode: null,
+      statuses: { line_blank: 'Gap: line has none', differs: 'Mismatch', deal_blank: 'Deal has none', deals_disagree: "The quote's deals differ" },
+      reasons: confidence.reasons,
+      columns: [
+        { label: 'Quote number', kind: 'text', value: (item) => item.key },
+        { label: 'Line confidence', kind: 'text', value: (item) => item.context?.lineConfidence },
+        ...(quoteMapped ? [{ label: 'Quote confidence', kind: 'text', value: (item) => item.context?.quoteConfidence }] : []),
+        ...shared,
+        { label: object(confidence.header).label, kind: 'records', object: object(confidence.header), value: (item) => (item.context?.headerId ? [item.context.headerId] : []) },
+        state,
+      ],
+      log: null,
+    });
+  }
+  const amountMode = dealAmountMode(mapping, settings);
+  if (amountMode) {
+    const cfg = mapping.dealAmount;
+    lists.push({
+      id: DEAL_AMOUNT_LIST,
+      title: 'Deal amounts that differ from the quote',
+      about: `The ${object(cfg.header).label} amount is the source of truth: a ${object(cfg.deal).label} amount that differs from it is set to it, open and closed deals alike. A deal with more than one quote, and a quote on more than one deal, are held instead.`,
+      step: 'deal_amount',
+      record: object(cfg.deal),
+      other: object(cfg.header),
+      mode: amountMode,
+      // The statuses that wait for a decision by a person, counted with the records on the Review overview.
+      decisions: ['multiple_quotes', 'multiple_deals'],
+      statuses: { proposed: 'Would be set', pending: 'Being set', multiple_quotes: 'Held: more than one quote', multiple_deals: 'Held: quote on more than one deal', failed: 'Failed' },
+      reasons: cfg.reasons,
+      columns: [
+        { label: 'Quote number', kind: 'text', value: (item) => item.key },
+        { label: object(cfg.header).label, kind: 'records', object: object(cfg.header), value: (item) => (item.context?.quotes || []).map((q) => q.id) },
+        { label: 'Deal amount now', kind: 'money', value: (item) => item.context?.from },
+        { label: 'Quote amount', kind: 'money', value: (item) => (item.status === 'multiple_quotes' ? (item.context?.quotes || []).map((q) => q.amount) : item.context?.to) },
+        { label: 'Change', kind: 'change', value: (item) => (item.status === 'multiple_quotes' ? null : [item.context?.from, item.context?.to]) },
+        { label: 'Deal is', kind: 'text', value: (item) => (item.context?.dealClosed ? 'closed' : 'open') },
+      ],
+      log: { id: 'deal-amounts', title: 'Download the amounts changed' },
+    });
+  }
+  return lists;
+}
+
+/** Orphan archive as the admin page shows it: [{ id, title, mode, graceHours, rule, pair, label, flag }], or [] when it is off. */
+export function orphanTargets(mapping, settings = null) {
+  const policy = orphanArchivePolicy(mapping, settings);
+  if (!policy) return [];
+  return policy.targets.map((target) => ({
+    id: target.id,
+    title: orphanNames[target.id] ?? target.id,
+    mode: target.mode,
+    graceHours: policy.graceHours,
+    rule: target.rule.id,
+    pair: `${target.rule.from}-${target.rule.to}`.replace(/[^A-Za-z0-9_-]/g, ''),
+    objectKey: target.objectKey,
+    label: mapping.objects[target.objectKey]?.label || target.objectKey,
+    objectType: mapping.objects[target.objectKey]?.objectType ?? null,
+    reasons: policy.reasons,
+    flag: target.archiveWhen && !isPlaceholder(target.archiveWhen.property) ? target.archiveWhen.property : null,
+    includeBlank: target.archiveWhen?.includeBlank === true,
+    log: { id: `archived-${target.id}`, title: `Download the ${orphanNames[target.id].toLowerCase()} archived` },
+  }));
+}

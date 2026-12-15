@@ -8,8 +8,6 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const PLACEHOLDER_PREFIX = 'REPLACE_ME';
 const ASSOCIATION_CATEGORIES = new Set(['HUBSPOT_DEFINED', 'USER_DEFINED', 'INTEGRATOR_DEFINED']);
 const MULTI_TARGET_MODES = new Set(['skip', 'associate_all']);
-const DEAL_TRIGGERS = new Set(['header_amount_changed', 'any_difference']);
-const BACKLOG_MODES = new Set(['record_only', 'update_deals']);
 const STANDARD_OBJECT_TYPES = /^(contacts?|compan(y|ies)|deals?|tickets?|0-\d+)$/i;
 
 // Epicor Quote to Epicor Contact (Item B2, add-only). See src/engine/quoteContact.js.
@@ -21,11 +19,49 @@ export const DEFAULT_TIE_POLICY = 'hold';
 export const DEFAULT_SKIP_BELOW_CUTOFF = 6000;
 // The name the deals held by the deal quote number step are kept under in review_items.
 export const RESERVED_RULE_ID = 'deal_quote_number';
+// The names the lists of the other steps are kept under in review_items (src/lists.js).
+export const PARTS_DEAL_LIST = 'parts_deal';
+export const LINE_CONFIDENCE_LIST = 'line_confidence';
+export const QUOTE_CONFIDENCE_LIST = 'quote_confidence';
+export const DEAL_AMOUNT_LIST = 'deal_amount';
+export const RESERVED_RULE_IDS = [RESERVED_RULE_ID, PARTS_DEAL_LIST, LINE_CONFIDENCE_LIST, QUOTE_CONFIDENCE_LIST, DEAL_AMOUNT_LIST];
+// A step that writes more than associations has a mode of its own. "report" lists what it would do and writes
+// nothing, whatever DRY_RUN says; "apply" lets a live run write; "off" switches the step off.
+export const RULE_MODES = ['off', 'report', 'apply'];
+export const DEFAULT_RULE_MODE = 'report';
+export const DEFAULT_GRACE_HOURS = 24;
+export const PARTS_DEAL_CLASSES = ['parts_flag', 'parts_line', 'neither'];
 const DISPLAY_ROLES = ['name', 'firstName', 'lastName', 'email'];
 // Merged records: how many IDs that match no staged record a run looks up in HubSpot (rule option resolveMerged).
 export const DEFAULT_MERGED_LOOKUPS = 2000;
 // What the deal amount and deal quote number steps call the reason a deal is held (linkHealth.reasons).
-const DEFAULT_DEAL_AMOUNT_REASONS = { held: 'deal_amount_held', released: 'deal_amount_released' };
+const DEFAULT_DEAL_AMOUNT_REASONS = {
+  proposed: 'deal_amount_differs',
+  pending: 'deal_amount_pending',
+  multiple_quotes: 'deal_amount_multiple_quotes',
+  multiple_deals: 'deal_amount_multiple_deals',
+  failed: 'deal_amount_failed',
+};
+const DEFAULT_ORPHAN_REASONS = { proposed: 'orphan_archive_proposed', in_grace: 'orphan_in_grace', pending: 'orphan_archive_pending', failed: 'orphan_archive_failed' };
+const DEFAULT_PARTS_DEAL_REASONS = {
+  proposed: 'parts_deal_proposed',
+  in_grace: 'parts_deal_in_grace',
+  not_backlog: 'quote_without_deal',
+  pending: 'parts_deal_pending',
+  created: 'parts_deal_created',
+  exists: 'parts_deal_exists',
+  not_selected: 'quote_without_deal',
+  skipped: 'parts_deal_skipped',
+  failed: 'parts_deal_failed',
+};
+const DEFAULT_CONFIDENCE_REASONS = {
+  differs: 'line_confidence_differs',
+  line_blank: 'line_confidence_blank',
+  deal_blank: 'deal_confidence_blank',
+  deals_disagree: 'deal_confidences_disagree',
+  quote_differs: 'quote_confidence_differs',
+  quote_blank: 'quote_confidence_blank',
+};
 const DEFAULT_DEAL_QUOTE_NUMBER_REASONS = { multiple_quotes: 'deal_has_multiple_quotes', different_value: 'deal_quote_number_differs', not_a_number: 'quote_number_not_numeric' };
 
 /** True for a real calendar day written YYYY-MM-DD. */
@@ -49,6 +85,13 @@ function parseBool(value, fallback) {
   if (['false', '0', 'no', 'off'].includes(v)) return false;
   if (['true', '1', 'yes', 'on'].includes(v)) return true;
   throw new ConfigError(`Cannot read "${value}" as true or false`);
+}
+
+function parseMode(name, value) {
+  const mode = String(value ?? '').trim().toLowerCase();
+  if (mode === '') return null;
+  if (!RULE_MODES.includes(mode)) throw new ConfigError(`${name} must be one of ${RULE_MODES.join(', ')}`);
+  return mode;
 }
 
 function parseNumber(name, value, fallback, { min = 0 } = {}) {
@@ -108,6 +151,24 @@ export function loadSettings(env = process.env, overrides = {}) {
     },
     // When set, takes the place of skipBelow.cutoff on the rule that has one (Epicor Task to Epicor Quote, Key1).
     taskKey1Cutoff: parseNumber('TASK_KEY1_CUTOFF', (env.TASK_KEY1_CUTOFF || '').trim(), null),
+    // The mode of each step that archives, creates or changes records. When set, it takes the place of the mode
+    // in the mapping file. Without either, a step only reports.
+    ruleModes: {
+      orphanLines: parseMode('ORPHAN_LINE_ARCHIVE_MODE', env.ORPHAN_LINE_ARCHIVE_MODE),
+      orphanTasks: parseMode('ORPHAN_TASK_ARCHIVE_MODE', env.ORPHAN_TASK_ARCHIVE_MODE),
+      partsDeal: parseMode('PARTS_DEAL_MODE', env.PARTS_DEAL_MODE),
+      dealAmount: parseMode('DEAL_AMOUNT_MODE', env.DEAL_AMOUNT_MODE),
+    },
+    // Hours a record must have existed before it is archived, or a deal is created for it.
+    graceHours: {
+      orphanArchive: parseNumber('ORPHAN_ARCHIVE_GRACE_HOURS', (env.ORPHAN_ARCHIVE_GRACE_HOURS || '').trim(), null),
+      partsDeal: parseNumber('PARTS_DEAL_GRACE_HOURS', (env.PARTS_DEAL_GRACE_HOURS || '').trim(), null),
+    },
+    // Parts deals are a pass over the backlog: only quotes created before this day ever get one.
+    partsDealBacklogBefore: (env.PARTS_DEAL_BACKLOG_BEFORE || '').trim() || null,
+    partsDealPipeline: (env.PARTS_DEAL_PIPELINE || '').trim() || null,
+    partsDealStage: (env.PARTS_DEAL_STAGE || '').trim() || null,
+    partsDealCreateFor: (env.PARTS_DEAL_CREATE_FOR || '').trim() ? env.PARTS_DEAL_CREATE_FOR.split(/[\s,;]+/).map((v) => v.trim().toLowerCase()).filter(Boolean) : null,
     alerts: {
       slackWebhookUrl: env.ALERT_SLACK_WEBHOOK_URL || '',
       emailTo: recipients.addresses,
@@ -121,6 +182,9 @@ export function loadSettings(env = process.env, overrides = {}) {
   const { cutoverDate, tiePolicy } = settings.contactQuote || {};
   if (cutoverDate && !isDay(cutoverDate)) throw new ConfigError('CONTACT_QUOTE_CUTOVER_DATE must be a date written YYYY-MM-DD, such as 2025-01-01');
   if (tiePolicy && !TIE_POLICIES.includes(tiePolicy)) throw new ConfigError(`CONTACT_QUOTE_TIE_POLICY must be one of ${TIE_POLICIES.join(', ')}`);
+  if (settings.partsDealBacklogBefore && !isDay(settings.partsDealBacklogBefore)) throw new ConfigError('PARTS_DEAL_BACKLOG_BEFORE must be a date written YYYY-MM-DD, such as 2026-12-15');
+  const unknownClass = (settings.partsDealCreateFor || []).find((name) => !PARTS_DEAL_CLASSES.includes(name));
+  if (unknownClass) throw new ConfigError(`PARTS_DEAL_CREATE_FOR lists "${unknownClass}"; use any of ${PARTS_DEAL_CLASSES.join(', ')}`);
   if (!/^(legacy|\d{4}-\d{2})$/.test(settings.hubspotApiVersion)) {
     throw new ConfigError('HUBSPOT_API_VERSION must be "legacy" or a date version such as 2026-09');
   }
@@ -198,35 +262,73 @@ export function normalizeMapping(input) {
   }
   mapping.linkHealth = normalizeLinkHealth(mapping.linkHealth);
   const reasonMap = (given, defaults) => ({ ...defaults, ...(given && typeof given === 'object' && !Array.isArray(given) ? given : {}) });
+  const section = (value) => (value && typeof value === 'object' && !Array.isArray(value) ? value : {});
+  // Deal amount true-up: the deal amount follows the quote amount. Its old options (trigger, guard, requireNewLines
+  // and the like) are no longer read.
+  const amountCfg = section(mapping.dealAmount);
   mapping.dealAmount = {
+    item: amountCfg.item ?? 'B3',
+    enabled: amountCfg.enabled === true,
+    mode: amountCfg.mode ?? DEFAULT_RULE_MODE,
+    header: amountCfg.header ?? 'quoteHeader',
+    deal: amountCfg.deal ?? 'deal',
+    maxPerRun: amountCfg.maxPerRun ?? null,
+    reasons: reasonMap(amountCfg.reasons, DEFAULT_DEAL_AMOUNT_REASONS),
+    ...(amountCfg.notes ? { notes: amountCfg.notes } : {}),
+  };
+  const orphanCfg = section(mapping.orphanArchive);
+  const orphanTarget = (given, defaults) => ({ mode: DEFAULT_RULE_MODE, archiveWhen: null, keyProperty: null, ...defaults, ...section(given) });
+  mapping.orphanArchive = {
+    // Off unless the mapping switches it on: it archives records.
     enabled: false,
+    graceHours: DEFAULT_GRACE_HOURS,
+    maxPerRun: 5000,
+    ...orphanCfg,
+    lines: orphanTarget(orphanCfg.lines, { rule: 'lines_to_header' }),
+    tasks: orphanTarget(orphanCfg.tasks, { rule: 'tasks_to_header' }),
+    reasons: reasonMap(orphanCfg.reasons, DEFAULT_ORPHAN_REASONS),
+  };
+  const partsCfg = section(mapping.partsDeal);
+  mapping.partsDeal = {
+    // Off unless the mapping switches it on: it creates deals.
+    enabled: false,
+    mode: DEFAULT_RULE_MODE,
+    graceHours: DEFAULT_GRACE_HOURS,
+    maxPerRun: 500,
     header: 'quoteHeader',
     deal: 'deal',
-    trigger: 'header_amount_changed',
-    requireOneToOne: true,
-    skipClosedDeals: true,
-    requireNewLines: true,
-    newLinesWindowMinutes: 120,
-    backfillInFullRun: false,
-    amountDependsOnRule: null,
-    backlogLinkedLines: 'update_deals',
-    backlogSettleMinutes: 120,
-    ...(mapping.dealAmount || {}),
-    guard: {
-      holdZeroAmount: true,
-      holdLargeChange: true,
-      largeChangeThreshold: 1_000_000,
-      holdPercentChange: true,
-      percentChangeThreshold: 50,
-      releaseDealIds: [],
-      ...(mapping.dealAmount?.guard || {}),
-    },
-    projection: {
-      enabled: true,
-      lineAmount: 'amount',
-      ...(mapping.dealAmount?.projection || {}),
-    },
-    reasons: reasonMap(mapping.dealAmount?.reasons, DEFAULT_DEAL_AMOUNT_REASONS),
+    line: 'quoteLine',
+    forReasons: ['quote_without_deal'],
+    // Backlog only: a quote created on or after this day never gets a deal from the service. Required when enabled.
+    backlogCreatedBefore: null,
+    createFor: [...PARTS_DEAL_CLASSES],
+    // The workflows of the portal a created deal would set off; only shown in reports.
+    sideEffects: [],
+    numbersOnly: true,
+    partsFlag: { property: 'partsInquiry', values: ['true'] },
+    partsLine: { property: 'partsInquiry', values: ['true'] },
+    ...partsCfg,
+    dealProperties: { pipeline: null, dealstage: null, closeDateDays: 60, nameFrom: 'name', amountFrom: 'amount', ownerFrom: 'owner', static: {}, ...section(partsCfg.dealProperties) },
+    associations: { quote: null, company: null, contact: null, ...section(partsCfg.associations) },
+    reasons: reasonMap(partsCfg.reasons, DEFAULT_PARTS_DEAL_REASONS),
+  };
+  const confidenceCfg = section(mapping.confidenceCheck);
+  mapping.confidenceCheck = {
+    enabled: false,
+    line: 'quoteLine',
+    header: 'quoteHeader',
+    deal: 'deal',
+    // Each value is multiplied by its scale before it is compared, so all are percentages.
+    lineProperty: 'confidence',
+    lineScale: 1,
+    quoteProperty: null,
+    quoteScale: 100,
+    dealProperty: 'confidence',
+    dealScale: 1,
+    dealFallbackProperty: null,
+    dealFallbackScale: 1,
+    ...confidenceCfg,
+    reasons: reasonMap(confidenceCfg.reasons, DEFAULT_CONFIDENCE_REASONS),
   };
   mapping.dealQuoteNumber = {
     // Off unless the mapping switches it on: it writes a property on deals.
@@ -505,6 +607,73 @@ export function quoteContactPolicy(rule, settings) {
   };
 }
 
+/** The mode a step runs in: the environment variable when it is set, otherwise the mapping, otherwise report only. */
+export function ruleMode(configured, fromEnv = null) {
+  const mode = fromEnv || configured || DEFAULT_RULE_MODE;
+  return RULE_MODES.includes(mode) ? mode : DEFAULT_RULE_MODE;
+}
+
+/**
+ * Orphan archive as a run reads it: { graceHours, maxPerRun, reasons, targets }.
+ * A target is one kind of record: { id ('lines' or 'tasks'), mode, rule,
+ * objectKey, archiveWhen ({ property, values } as HubSpot names, or null),
+ * keyProperty (HubSpot name or null) }. Targets that are off are left out.
+ */
+export function orphanArchivePolicy(mapping, settings = null) {
+  const cfg = mapping.orphanArchive;
+  if (!cfg?.enabled) return null;
+  const envModes = { lines: settings?.ruleModes?.orphanLines, tasks: settings?.ruleModes?.orphanTasks };
+  const targets = [];
+  for (const id of ['lines', 'tasks']) {
+    const target = cfg[id];
+    const mode = ruleMode(target.mode, envModes[id]);
+    const rule = mapping.rules.find((r) => r.id === target.rule && r.enabled);
+    if (mode === 'off' || !rule) continue;
+    const name = (key) => {
+      const value = key ? mapping.objects[rule.from]?.properties?.[key] : null;
+      return value && !isPlaceholder(value) ? value : null;
+    };
+    const when = target.archiveWhen && name(target.archiveWhen.property)
+      ? { property: name(target.archiveWhen.property), values: target.archiveWhen.values.map((v) => String(v).trim().toLowerCase()), includeBlank: target.archiveWhen.includeBlank === true }
+      : null;
+    // A target that names a flag the mapping cannot resolve archives nothing rather than everything.
+    targets.push({ id, mode, rule, objectKey: rule.from, archiveWhen: when, flagMissing: Boolean(target.archiveWhen) && !when, keyProperty: name(target.keyProperty) });
+  }
+  return { graceHours: settings?.graceHours?.orphanArchive ?? cfg.graceHours, maxPerRun: cfg.maxPerRun ?? null, reasons: cfg.reasons, targets };
+}
+
+/** Parts deals as a run reads them: the mode, grace period and classes in force. Null when the step is off. */
+export function partsDealPolicy(mapping, settings = null) {
+  const cfg = mapping.partsDeal;
+  if (!cfg?.enabled) return null;
+  const asked = ruleMode(cfg.mode, settings?.ruleModes?.partsDeal);
+  if (asked === 'off') return null;
+  const day = settings?.partsDealBacklogBefore || cfg.backlogCreatedBefore;
+  const pipeline = settings?.partsDealPipeline || cfg.dealProperties.pipeline;
+  const dealstage = settings?.partsDealStage || cfg.dealProperties.dealstage;
+  // Where a created deal goes is a choice the configuration makes. Until it is made, the step only reports.
+  const undecided = !pipeline || !dealstage;
+  return {
+    mode: asked === 'apply' && undecided ? 'report' : asked,
+    undecided,
+    graceHours: settings?.graceHours?.partsDeal ?? cfg.graceHours,
+    maxPerRun: cfg.maxPerRun ?? null,
+    createFor: settings?.partsDealCreateFor || cfg.createFor,
+    // The start of that day, UTC. Without a usable day nothing counts as backlog.
+    backlogBefore: isDay(day) ? day : null,
+    pipeline: pipeline || null,
+    dealstage: dealstage || null,
+  };
+}
+
+/** The mode of the deal amount true-up, or null when it is off. */
+export function dealAmountMode(mapping, settings = null) {
+  const cfg = mapping.dealAmount;
+  if (!cfg?.enabled) return null;
+  const mode = ruleMode(cfg.mode, settings?.ruleModes?.dealAmount);
+  return mode === 'off' ? null : mode;
+}
+
 /**
  * Returns the list of problems that stop the mapping from being used.
  * Only the parts that are switched on are checked, so Item B2 or B3 can stay
@@ -516,7 +685,7 @@ export function mappingProblems(mapping, { forCleanup = false } = {}) {
   for (const rule of mapping.rules) {
     if (!rule.id) problems.push('every rule needs an id');
     if (ids.has(rule.id)) problems.push(`rule id "${rule.id}" is used more than once`);
-    if (rule.id === RESERVED_RULE_ID) problems.push(`rule id "${RESERVED_RULE_ID}" is kept for the deal quote number list; give the rule another id`);
+    if (RESERVED_RULE_IDS.includes(rule.id)) problems.push(`rule id "${rule.id}" is kept for ${rule.id === RESERVED_RULE_ID ? 'the deal quote number list' : 'a list of the service'}; give the rule another id`);
     ids.add(rule.id);
   }
   if (mapping.portalId !== null && !/^\d{1,15}$/.test(mapping.portalId)) problems.push('portalId must be the HubSpot portal (account) ID: digits only');
@@ -529,56 +698,127 @@ export function mappingProblems(mapping, { forCleanup = false } = {}) {
   }
 
 
+  const modeProblem = (mode, where) => {
+    if (!RULE_MODES.includes(mode)) problems.push(`${where} must be one of ${RULE_MODES.join(', ')}`);
+  };
+  const hoursProblem = (hours, where) => {
+    if (typeof hours !== 'number' || !Number.isFinite(hours) || hours < 0) problems.push(`${where} must be a number of hours, 0 or more`);
+  };
+  const capProblem = (cap, where) => {
+    if (cap !== null && (!Number.isInteger(cap) || cap < 1)) problems.push(`${where} must be null (no cap) or a whole number of 1 or more`);
+  };
+  const valueList = (list) => Array.isArray(list) && list.length > 0 && list.every((v) => typeof v === 'string' && v.trim() !== '');
+
   const deal = mapping.dealAmount;
   if (deal.enabled) {
     checkObject(mapping, deal.header, 'dealAmount', problems);
     checkObject(mapping, deal.deal, 'dealAmount', problems);
     checkProperty(mapping, deal.header, 'amount', 'dealAmount', problems);
+    checkProperty(mapping, deal.header, 'quoteNumber', 'dealAmount', problems);
     checkProperty(mapping, deal.deal, 'amount', 'dealAmount', problems);
-    if (deal.skipClosedDeals) checkProperty(mapping, deal.deal, 'isClosed', 'dealAmount', problems);
-    for (const flag of ['requireOneToOne', 'skipClosedDeals', 'requireNewLines', 'backfillInFullRun']) {
-      if (typeof deal[flag] !== 'boolean') problems.push(`dealAmount.${flag} must be true or false`);
+    checkProperty(mapping, deal.deal, 'isClosed', 'dealAmount', problems);
+    modeProblem(deal.mode, 'dealAmount.mode');
+    capProblem(deal.maxPerRun, 'dealAmount.maxPerRun');
+    checkReasonMap(mapping, deal.reasons, 'dealAmount.reasons', Object.keys(DEFAULT_DEAL_AMOUNT_REASONS), problems);
+  }
+
+  const orphan = mapping.orphanArchive;
+  if (typeof orphan.enabled !== 'boolean') problems.push('orphanArchive.enabled must be true or false');
+  if (orphan.enabled === true) {
+    hoursProblem(orphan.graceHours, 'orphanArchive.graceHours');
+    capProblem(orphan.maxPerRun, 'orphanArchive.maxPerRun');
+    checkReasonMap(mapping, orphan.reasons, 'orphanArchive.reasons', Object.keys(DEFAULT_ORPHAN_REASONS), problems);
+    for (const name of ['lines', 'tasks']) {
+      const target = orphan[name];
+      const where = `orphanArchive.${name}`;
+      modeProblem(target.mode, `${where}.mode`);
+      if (target.mode === 'off') continue;
+      const rule = mapping.rules.find((r) => r.id === target.rule);
+      if (!rule) {
+        problems.push(`${where}.rule "${target.rule}" does not match any rule id`);
+        continue;
+      }
+      if (!rule.enabled) problems.push(`${where}.rule "${target.rule}" must be enabled: the rule finds the records that have no ${mapping.objects[rule.to]?.label || rule.to}`);
+      if (rule.matcher) problems.push(`${where}.rule must be a rule that matches on Epicor IDs`);
+      if (target.keyProperty !== null) checkProperty(mapping, rule.from, target.keyProperty, where, problems);
+      if (target.archiveWhen !== null) {
+        if (!target.archiveWhen || typeof target.archiveWhen !== 'object' || !valueList(target.archiveWhen.values) || !['boolean', 'undefined'].includes(typeof target.archiveWhen.includeBlank)) {
+          problems.push(`${where}.archiveWhen must be null or { property, values, includeBlank }`);
+        } else {
+          checkProperty(mapping, rule.from, target.archiveWhen.property, `${where}.archiveWhen`, problems);
+        }
+      }
     }
-    if (!DEAL_TRIGGERS.has(deal.trigger)) {
-      problems.push(`dealAmount.trigger must be one of ${[...DEAL_TRIGGERS].join(', ')}`);
+  }
+
+  const parts = mapping.partsDeal;
+  if (typeof parts.enabled !== 'boolean') problems.push('partsDeal.enabled must be true or false');
+  if (parts.enabled === true) {
+    modeProblem(parts.mode, 'partsDeal.mode');
+    hoursProblem(parts.graceHours, 'partsDeal.graceHours');
+    capProblem(parts.maxPerRun, 'partsDeal.maxPerRun');
+    for (const key of ['header', 'deal', 'line']) checkObject(mapping, parts[key], 'partsDeal', problems);
+    checkProperty(mapping, parts.header, 'quoteNumber', 'partsDeal', problems);
+    checkProperty(mapping, parts.deal, 'quoteNumber', 'partsDeal', problems);
+    checkProperty(mapping, parts.line, 'quoteNumber', 'partsDeal', problems);
+    if (!mapping.rules.some((r) => r.enabled && r.from === parts.header && r.to === parts.deal)) {
+      problems.push('partsDeal needs an enabled rule that links the quote header to the deal: it finds the quotes that have no deal');
     }
-    if (!BACKLOG_MODES.has(deal.backlogLinkedLines)) {
-      problems.push(`dealAmount.backlogLinkedLines must be one of ${[...BACKLOG_MODES].join(', ')}`);
+    if (!isDay(parts.backlogCreatedBefore)) problems.push('partsDeal.backlogCreatedBefore must be a date written YYYY-MM-DD: only quotes created before it get a deal, so the service never creates one for a new quote');
+    if (!Array.isArray(parts.sideEffects) || parts.sideEffects.some((w) => !w || typeof w !== 'object' || typeof w.effect !== 'string')) problems.push('partsDeal.sideEffects must be a list of { workflow, name, effect }');
+    if (!valueList(parts.forReasons)) problems.push('partsDeal.forReasons must list the Link Health reasons of the quotes that get a deal');
+    if (!Array.isArray(parts.createFor) || parts.createFor.some((name) => !PARTS_DEAL_CLASSES.includes(name))) {
+      problems.push(`partsDeal.createFor must list any of ${PARTS_DEAL_CLASSES.join(', ')}`);
     }
-    checkReasonMap(mapping, deal.reasons, 'dealAmount.reasons', ['held', 'released'], problems);
-    if (!Number.isFinite(deal.backlogSettleMinutes) || deal.backlogSettleMinutes < 0) {
-      problems.push('dealAmount.backlogSettleMinutes must be a number of minutes, 0 or more');
+    if (typeof parts.numbersOnly !== 'boolean') problems.push('partsDeal.numbersOnly must be true or false');
+    for (const [key, object] of [['partsFlag', parts.header], ['partsLine', parts.line]]) {
+      if (!parts[key] || typeof parts[key] !== 'object' || !valueList(parts[key].values)) problems.push(`partsDeal.${key} must be { property, values }`);
+      else checkProperty(mapping, object, parts[key].property, `partsDeal.${key}`, problems);
     }
-    const dep = deal.amountDependsOnRule ? mapping.rules.find((r) => r.id === deal.amountDependsOnRule) : null;
-    if (deal.amountDependsOnRule) {
-      if (!dep) problems.push(`dealAmount.amountDependsOnRule "${deal.amountDependsOnRule}" does not match any rule id`);
-      else if (dep.to !== deal.header) problems.push('dealAmount.amountDependsOnRule must be a rule that associates records to the quote header');
+    const props = parts.dealProperties;
+    for (const key of ['pipeline', 'dealstage']) {
+      // null means not chosen yet: the step then only reports, whatever its mode.
+      if (props[key] !== null && (typeof props[key] !== 'string' || props[key].trim() === '' || isPlaceholder(props[key]))) problems.push(`partsDeal.dealProperties.${key} must be the ID of the ${key === 'pipeline' ? 'pipeline' : 'stage'} a created deal goes into`);
     }
-    if (deal.requireNewLines === true) {
-      if (!deal.amountDependsOnRule) problems.push('dealAmount.requireNewLines needs dealAmount.amountDependsOnRule, the rule that associates lines to the quote header');
-      else if (dep && !dep.enabled) problems.push(`dealAmount.requireNewLines needs the rule "${deal.amountDependsOnRule}" to be enabled`);
+    if (!Number.isFinite(props.closeDateDays) || props.closeDateDays < 0) problems.push('partsDeal.dealProperties.closeDateDays must be a number of days, 0 or more');
+    for (const key of ['nameFrom', 'amountFrom', 'ownerFrom']) {
+      if (props[key] !== null) checkProperty(mapping, parts.header, props[key], 'partsDeal.dealProperties', problems);
     }
-    if (!Number.isFinite(deal.newLinesWindowMinutes) || deal.newLinesWindowMinutes < 0) {
-      problems.push('dealAmount.newLinesWindowMinutes must be a number of minutes, 0 or more');
+    if (!props.static || typeof props.static !== 'object' || Array.isArray(props.static) || Object.values(props.static).some((v) => typeof v !== 'string')) {
+      problems.push('partsDeal.dealProperties.static must be an object of deal property names and text values');
     }
-    const guard = deal.guard;
-    for (const flag of ['holdZeroAmount', 'holdLargeChange', 'holdPercentChange']) {
-      if (typeof guard[flag] !== 'boolean') problems.push(`dealAmount.guard.${flag} must be true or false`);
+    // The deal has a text property quote_number that is never written; the quote number goes into the mapped number property.
+    const written = [...Object.keys(props.static || {}), mapping.objects[parts.deal]?.properties?.quoteNumber];
+    if (written.includes('quote_number')) problems.push('partsDeal must not write the deal property quote_number; the quote number is written to quote_num');
+    const assoc = parts.associations;
+    if (!assoc.quote || typeof assoc.quote !== 'object') problems.push('partsDeal.associations.quote must be { category, typeId }: the association from the deal to its quote');
+    for (const [name, value] of Object.entries(assoc)) {
+      if (name === 'notes' || value === null) continue;
+      const where = `partsDeal.associations.${name}`;
+      if (!value || typeof value !== 'object' || !ASSOCIATION_CATEGORIES.has(value.category) || !Number.isInteger(value.typeId)) {
+        problems.push(`${where} must be { category, typeId }`);
+        continue;
+      }
+      if (name !== 'quote') checkObject(mapping, value.object, where, problems);
+      if (value.onlyFromTypeIds !== undefined && value.onlyFromTypeIds !== null && !(Array.isArray(value.onlyFromTypeIds) && value.onlyFromTypeIds.every(Number.isInteger))) {
+        problems.push(`${where}.onlyFromTypeIds must be null or a list of association type IDs`);
+      }
     }
-    if (typeof guard.largeChangeThreshold !== 'number' || !Number.isFinite(guard.largeChangeThreshold) || guard.largeChangeThreshold <= 0) {
-      problems.push('dealAmount.guard.largeChangeThreshold must be a number above 0');
+    checkReasonMap(mapping, parts.reasons, 'partsDeal.reasons', Object.keys(DEFAULT_PARTS_DEAL_REASONS), problems);
+  }
+
+  const confidence = mapping.confidenceCheck;
+  if (typeof confidence.enabled !== 'boolean') problems.push('confidenceCheck.enabled must be true or false');
+  if (confidence.enabled === true) {
+    for (const key of ['line', 'header', 'deal']) checkObject(mapping, confidence[key], 'confidenceCheck', problems);
+    checkProperty(mapping, confidence.line, confidence.lineProperty, 'confidenceCheck', problems);
+    checkProperty(mapping, confidence.deal, confidence.dealProperty, 'confidenceCheck', problems);
+    if (confidence.dealFallbackProperty !== null) checkProperty(mapping, confidence.deal, confidence.dealFallbackProperty, 'confidenceCheck', problems);
+    if (confidence.quoteProperty !== null) checkProperty(mapping, confidence.header, confidence.quoteProperty, 'confidenceCheck', problems);
+    for (const key of ['lineScale', 'quoteScale', 'dealScale', 'dealFallbackScale']) {
+      if (typeof confidence[key] !== 'number' || !Number.isFinite(confidence[key]) || confidence[key] <= 0) problems.push(`confidenceCheck.${key} must be a number above 0`);
     }
-    if (typeof guard.percentChangeThreshold !== 'number' || !Number.isFinite(guard.percentChangeThreshold) || guard.percentChangeThreshold <= 0) {
-      problems.push('dealAmount.guard.percentChangeThreshold must be a percentage above 0');
-    }
-    if (!Array.isArray(guard.releaseDealIds) || !guard.releaseDealIds.every((id) => /^\d+$/.test(String(id)))) {
-      problems.push('dealAmount.guard.releaseDealIds must be a list of deal record IDs');
-    }
-    const projection = deal.projection;
-    if (typeof projection.enabled !== 'boolean') problems.push('dealAmount.projection.enabled must be true or false');
-    if (projection.enabled === true && dep?.enabled) {
-      checkProperty(mapping, dep.from, projection.lineAmount, 'dealAmount.projection', problems);
-    }
+    checkReasonMap(mapping, confidence.reasons, 'confidenceCheck.reasons', Object.keys(DEFAULT_CONFIDENCE_REASONS), problems);
   }
 
   const quoteNumber = mapping.dealQuoteNumber;

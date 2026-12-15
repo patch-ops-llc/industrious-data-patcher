@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { BUCKETS, fillAction, healthShare } from './linkReasons.js';
 import { dealQuoteNumberHoldText } from './review.js';
+import { flaggedSplit, modeText, PARTS_CLASS_TITLES, stepTexts } from './steps.js';
 import { runStamp } from './util.js';
 
 function csvCell(value) {
@@ -16,138 +17,233 @@ function table(headers, rows) {
 }
 
 const MAX_REPORT_ROWS = 500;
-const HOLD_REASONS = {
-  sets_deal_to_zero: () => 'would set the deal amount to 0',
-  change_over_threshold: (guard) => `moves the deal amount by more than ${guard?.largeChangeThreshold ?? 'the threshold'}`,
-  change_over_percent: (guard) => `changes the deal amount by more than ${guard?.percentChangeThreshold ?? 'the set'}%`,
-};
-
-export function holdReasonText(reasons, guard) {
-  return (reasons || []).map((reason) => (HOLD_REASONS[reason] ? HOLD_REASONS[reason](guard) : reason)).join('; ');
-}
 
 function amountChange(from, to) {
   const delta = Math.round((Number(to || 0) - Number(from || 0)) * 100) / 100;
   return Number.isFinite(delta) ? delta : '';
 }
 
-/** The change as a percentage of the deal's current amount; blank when that amount is 0 or blank. */
-export function changePercent(from, to) {
-  const before = Number(from || 0);
-  if (!Number.isFinite(before) || before === 0) return '';
-  const pct = (Math.abs(Number(to || 0) - before) / Math.abs(before)) * 100;
-  return Number.isFinite(pct) ? Math.round(pct * 10) / 10 : '';
-}
-
 const shown = (value) => (value === '' || value === null || value === undefined ? '(blank)' : value);
+const count = (value) => Number(value) || 0;
 
-/** Totals over a list of deal amount changes ({ from, to }). */
-export function changeTotals(changes) {
-  const totals = { count: changes.length, up: 0, upTotal: 0, down: 0, downTotal: 0, net: 0 };
-  for (const c of changes) {
-    const delta = Number(amountChange(c.from, c.to)) || 0;
-    if (delta > 0) {
-      totals.up += 1;
-      totals.upTotal += delta;
-    } else if (delta < 0) {
-      totals.down += 1;
-      totals.downTotal += delta;
+const ORPHAN_RESULTS = {
+  proposed: 'would be archived',
+  pending: 'is archived on a coming live run',
+  in_grace: 'inside the grace period',
+  archived: 'archived',
+  failed: 'failed',
+};
+
+/** Orphan lines and tasks: what qualifies, what was or would be archived, and what is left alone. */
+function orphanSection(o, dry) {
+  const lines = ['## Orphan lines and tasks', ''];
+  lines.push(`A line or task whose quote number is on no Epicor Quote, and that has no Epicor Quote linked, is an orphan. It is archived in HubSpot once it is older than ${o.graceHours} hours (the grace period, so a header arriving in the same sync is not raced). When Jitterbit sends the record again, HubSpot creates a new record, which is linked once its header exists. Every archive is logged in the staging database (record_archives) with the values the record had.`);
+  lines.push('');
+  for (const t of o.targets) {
+    const applying = t.mode === 'apply';
+    lines.push(`### ${t.id === 'lines' ? 'Orphan lines' : 'Orphan tasks'}: ${modeText(t.mode, dry)}`);
+    lines.push('');
+    const acted = applying && !dry ? ['Archived', t.archived] : ['Would be archived', applying ? t.planned : t.proposed];
+    if (t.id === 'lines') {
+      lines.push(table(
+        ['Lines with no header', 'Quoted is false', 'Quoted is blank', 'Qualify', acted[0], `Inside the ${t.graceHours}-hour grace period`, 'Left alone: quoted', 'Failed'],
+        [[t.withoutParent, t.flagFalse, t.flagBlank, t.candidates, acted[1], t.inGrace, count(t.kept?.flagNotFalse), t.failed]],
+      ));
+      lines.push('');
+      lines.push(t.flagMissing
+        ? 'The Quoted flag is not mapped, so no line qualifies.'
+        : t.archiveWhen?.includeBlank
+          ? 'A blank Quoted flag counts as not quoted (orphanArchive.lines.archiveWhen.includeBlank in the mapping); blank and false are counted apart.'
+          : 'A blank Quoted flag does not count as not quoted (orphanArchive.lines.archiveWhen.includeBlank in the mapping).');
+      if (count(t.kept?.flagNotRead)) lines.push(`${t.kept.flagNotRead} line(s) were left alone because their Quoted flag could not be read from HubSpot.`);
+    } else {
+      lines.push(table(
+        ['Tasks with no header, Key1 not below the cutoff', 'Qualify', acted[0], `Inside the ${t.graceHours}-hour grace period`, 'Below the Key1 cutoff (never archived)', 'Key1 blank or not a number (left alone)', 'Failed'],
+        [[t.withoutParent, t.candidates, acted[1], t.inGrace, count(t.kept?.belowCutoff), count(t.kept?.keyNotANumber), t.failed]],
+      ));
+      lines.push('');
+      lines.push(t.cutoff === null || t.cutoff === undefined
+        ? 'The task rule has no Key1 cutoff, so every orphan task qualifies.'
+        : `Only tasks whose Key1 is a number at or above ${t.cutoff} are archived. ${count(t.kept?.belowCutoff)} task(s) below it also carry a quote number that is on no Epicor Quote; they are reported here and never archived.`);
+    }
+    lines.push('');
+    const more = [
+      count(t.kept?.blankQuoteNumber) ? `${t.kept.blankQuoteNumber} record(s) with no quote number are not orphans by this rule and are left alone` : '',
+      count(t.notAttempted) ? `${t.notAttempted} more were left for the next run (orphanArchive.maxPerRun, or --limit)` : '',
+      count(t.noLongerOrphan) ? `${t.noLongerOrphan} were no longer orphans when HubSpot was read again, and were not archived` : '',
+    ].filter(Boolean);
+    if (more.length) {
+      lines.push(`${more.join('. ')}.`);
+      lines.push('');
+    }
+    if (t.items.length) {
+      const rows = t.items.slice(0, MAX_REPORT_ROWS);
+      lines.push(table(
+        [`${t.label} ID`, t.id === 'lines' ? 'Line item ID' : 'Task ID', 'Quote number', t.id === 'lines' ? 'Quoted' : 'Key1', 'Created', 'Result'],
+        rows.map((r) => [r.id, shown(r.recordKey), shown(r.quoteNumber), t.id === 'lines' ? shown(r.flag) : shown(r.key1), r.createdAt || '', `${ORPHAN_RESULTS[r.result] ?? r.result}${r.error ? `: ${r.error}` : ''}`]),
+      ));
+      lines.push('');
+      if (t.items.length > MAX_REPORT_ROWS || t.itemsTruncated) {
+        lines.push(`The first ${MAX_REPORT_ROWS} are shown; all of them are in the orphans CSV.`);
+        lines.push('');
+      }
     }
   }
-  for (const key of ['upTotal', 'downTotal']) totals[key] = Math.round(totals[key] * 100) / 100;
-  totals.net = Math.round((totals.upTotal + totals.downTotal) * 100) / 100;
-  return totals;
+  return lines;
 }
 
-function heldSection(d, dry) {
-  const lines = ['### Deal amount changes held for review', ''];
-  const guard = d.guard || {};
-  const rules = [
-    guard.holdZeroAmount ? 'it would set the deal amount to 0' : null,
-    guard.holdLargeChange ? `it moves the deal amount by more than ${guard.largeChangeThreshold}, up or down` : null,
-    guard.holdPercentChange ? `it changes the deal amount by more than ${guard.percentChangeThreshold}% of what the deal carries now (any change, when the deal carries 0 or nothing)` : null,
-  ].filter(Boolean);
-  lines.push(rules.length
-    ? `A deal amount change is held, not applied, when ${rules.join(', or ')} (dealAmount.guard in the mapping).`
-    : 'The guard on deal amount changes is switched off (dealAmount.guard in the mapping).');
+const PARTS_RESULTS = {
+  proposed: 'would be created',
+  pending: 'is created on a coming live run',
+  in_grace: 'inside the grace period',
+  exists: 'a deal was found',
+  not_selected: 'not in scope',
+  skipped: 'cannot be created',
+  created: 'created',
+  failed: 'failed',
+};
+
+/** Parts deals: the backlog by flag, what would be created, where, and which workflows a created deal sets off. */
+function partsDealSection(p, dry) {
+  const applying = p.mode === 'apply';
+  const lines = [`## Parts deals for quotes with no deal: ${modeText(p.mode, dry)}`, ''];
+  lines.push(`A pass over the backlog. The portal's workflow creates a parts deal when a quote is flagged as a parts inquiry, once per quote; the quotes it never picked up stay without a deal. Only an ${p.quoteLabel} created before ${p.backlogBefore ?? '(no date set)'} can get a deal from the service (partsDeal.backlogCreatedBefore, or PARTS_DEAL_BACKLOG_BEFORE). A quote created on or after that day never does, so the service and the workflow cannot both create a deal for one quote.`);
   lines.push('');
-  if (d.held.length === 0) {
-    lines.push('No deal amount change is held.');
-  } else {
-    lines.push(`${d.held.length} deal amount change(s) ${dry ? 'would be' : 'are'} held. The deals were not changed. Each one is looked at again on every run and stays on this list until it is released, on the admin page or in the mapping, or no longer applies.`);
+  const row = (name, counts) => {
+    const split = flaggedSplit(counts);
+    return [name, split.flagged + split.notFlagged, split.flagged, split.notFlagged, count(counts?.parts_line), count(counts?.neither)];
+  };
+  const acted = applying && !dry ? row('Created', p.createdByClass) : row('Would be created', p.proposedByClass);
+  lines.push(table(
+    ['', 'Quotes', 'Flagged as parts inquiry', 'Not flagged', 'Not flagged: has a parts line', 'Not flagged: no parts line'],
+    [row('No deal', p.byClass), row(`In the backlog (created before ${p.backlogBefore ?? 'n/a'})`, p.backlogByClass), acted],
+  ));
+  lines.push('');
+  const scope = PARTS_DEAL_ORDER.filter((name) => (p.createFor || []).includes(name)).map((name) => PARTS_CLASS_TITLES[name].toLowerCase());
+  lines.push(`In scope (partsDeal.createFor, or PARTS_DEAL_CREATE_FOR): ${scope.length ? scope.join('; ') : 'nothing'}. ${count(p.notSelected)} backlog quote(s) are outside it. ${count(p.notBacklog)} quote(s) with no deal were created on or after the backlog day and are left to the workflow.`);
+  lines.push('');
+  const found = count(p.existing?.byAssociation) + count(p.existing?.byQuoteNumber);
+  const skipped = p.skipped || {};
+  lines.push(`Before a deal is proposed or created, HubSpot is asked again whether the quote has a deal, by association and by quote number (${p.dealLabel} quote_num): ${found} quote(s) turned out to have one (${count(p.existing?.byAssociation)} associated, ${count(p.existing?.byQuoteNumber)} by quote number). ${count(p.inGrace)} are inside the ${p.graceHours}-hour grace period. Cannot get a deal: ${count(skipped.quote_number_blank)} with no quote number, ${count(skipped.quote_number_not_numeric)} whose quote number is not a number, ${count(skipped.quote_number_on_multiple_quotes)} whose quote number is on more than one quote without a deal.${count(p.failed) ? ` ${p.failed} failed.` : ''}${count(p.notAttempted) ? ` ${p.notAttempted} more were left for the next run (partsDeal.maxPerRun, or --limit).` : ''}`);
+  lines.push('');
+  const where = (id, label) => (id ? `${id}${label ? ` (${label})` : ''}` : 'not chosen');
+  lines.push(`Where a created deal would go: pipeline ${where(p.pipeline, p.pipelineLabel)}, stage ${where(p.dealstage, p.stageLabel)}, close date ${p.closeDateDays} days out. This is configuration, not a decision made by the service: partsDeal.dealProperties in the mapping, or PARTS_DEAL_PIPELINE and PARTS_DEAL_STAGE.${p.undecided ? ' Until both are set nothing is created, whatever the mode.' : ''}${!p.undecided && (p.pipelineFound === false || p.stageFound === false) ? ' That pipeline or stage does not exist in HubSpot, so nothing can be created until it is corrected.' : ''}`);
+  if ((p.stages || []).length) lines.push(`Stages of that pipeline: ${p.stages.map((s) => `${s.label} (${s.id})`).join('; ')}.`);
+  lines.push('');
+  if ((p.sideEffects || []).length) {
+    lines.push('Workflows a created deal would set off in HubSpot:');
     lines.push('');
+    lines.push(table(['Workflow', 'Effect on a created parts deal'], p.sideEffects.map((w) => [[w.workflow, w.name].filter(Boolean).join(' '), w.effect])));
+    lines.push('');
+  }
+  if (p.items.length) {
+    const order = ['failed', 'created', 'proposed', 'pending', 'exists', 'skipped', 'in_grace', 'not_selected'];
+    const rows = [...p.items].sort((a, b) => order.indexOf(a.result) - order.indexOf(b.result)).slice(0, MAX_REPORT_ROWS);
     lines.push(table(
-      ['Deal ID', 'Quote header ID', 'Deal amount now', 'Quote amount (not applied)', 'Why held', 'Held since'],
-      d.held.slice(0, MAX_REPORT_ROWS).map((c) => [c.dealId, c.headerId, shown(c.from), shown(c.to), holdReasonText(c.reasons, guard), c.heldSince || (dry ? 'not recorded (dry run)' : 'this run')]),
+      [`${p.quoteLabel} ID`, 'Quote number', 'Quote name', 'Quote amount', 'Parts inquiry', 'Quote created', 'Result'],
+      rows.map((r) => [r.id, shown(r.quoteNumber), r.name || '', shown(r.amount), PARTS_CLASS_TITLES[r.partsClass] ?? r.partsClass, r.createdAt || '', `${PARTS_RESULTS[r.result] ?? r.result}${r.detail ? `: ${r.detail}` : ''}${r.error ? `: ${r.error}` : ''}${r.dealIds?.length ? ` (${p.dealLabel} ${r.dealIds.join(', ')})` : ''}`]),
     ));
-    if (d.held.length > MAX_REPORT_ROWS) {
+    lines.push('');
+    if (p.items.length > MAX_REPORT_ROWS || p.itemsTruncated) {
+      lines.push(`The first ${MAX_REPORT_ROWS} are shown; all of them are in the parts deals CSV.`);
       lines.push('');
-      lines.push(`The first ${MAX_REPORT_ROWS} are shown; all of them are in the deal amounts CSV.`);
     }
   }
+  return lines;
+}
+
+const PARTS_DEAL_ORDER = ['parts_flag', 'parts_line', 'neither'];
+
+const CONFIDENCE_RESULTS = {
+  quote_blank: 'gap: the quote has none',
+  quote_differs: 'mismatch',
+  line_blank: 'gap: the line has none',
+  differs: 'mismatch',
+  deal_blank: 'the deal has none',
+  deals_disagree: "the quote's deals differ",
+};
+
+/** Confidence: monitoring only. Gaps (a blank value) apart from mismatches (a different value). */
+function confidenceSection(c) {
+  const lines = ['## Confidence against the deal (monitoring only)', ''];
+  lines.push(`Nothing is changed by this check. In HubSpot the confidence travels from the ${c.dealLabel} to its quote and from the quote to its lines, each hop a workflow. The first hop only runs when the confidence changes on the ${c.dealLabel}, so a quote linked afterwards never gets it. A missing value is counted as a gap, apart from a value that differs (a mismatch). Values are compared as percentages.`);
   lines.push('');
-  const lapsed = d.releasesLapsed || [];
-  if (lapsed.length) {
-    lines.push(`${lapsed.length} change(s) released on the admin page ${dry ? 'would stay' : 'stayed'} held: the quote amount is no longer the amount that was released, so the release ${dry ? 'would no longer apply' : 'no longer applies'}. Deal ID(s): ${lapsed.slice(0, MAX_REPORT_ROWS).map((hold) => hold.dealId).join(', ')}.`);
-    lines.push('');
-  }
-  const applied = (hold) => (hold.releasedOnPage ? 'released on the admin page' : 'the guard no longer holds it');
-  const ended = [
-    ...(d.holdsReleased || []).map((hold) => [hold, `${dry ? 'would be applied' : 'applied'}: ${applied(hold)}`]),
-    ...(d.holdsNoLongerApply || []).map((hold) => [hold, dry ? 'would be closed: it no longer applies' : 'closed: it no longer applies']),
-  ];
-  if (ended.length) {
-    lines.push(`${ended.length} change(s) held on earlier runs ${dry ? 'would come' : 'came'} off the list in this run:`);
+  const q = c.quotes || {};
+  const l = c.lines || {};
+  const rows = [];
+  if (c.quoteProperty) rows.push([`${c.quoteLabel} on a ${c.dealLabel} that has a confidence`, count(q.compared), count(q.agree), count(q.blank), count(q.differs)]);
+  rows.push([`${c.lineLabel} under those quotes, and lines that carry a confidence`, count(l.compared), count(l.agree), count(l.blank), count(l.differs)]);
+  lines.push(table(['', 'Compared', 'Agree', 'Gap: blank', 'Mismatch: different value'], rows));
+  lines.push('');
+  lines.push(`${count(c.dealsWithConfidence)} ${c.dealLabel} record(s) that are on a quote carry a confidence. In all ${count(c.gaps)} gap(s) and ${count(c.mismatches)} mismatch(es). Also listed: ${count(l.dealBlank)} line(s) that carry a confidence where the ${c.dealLabel} has none, and ${count(l.dealsDisagree)} whose quote is on deals with different confidences. ${count(c.onClosedDeals)} of the exceptions are on closed deals.`);
+  lines.push('');
+  const listed = [...(c.quoteItems || []).filter((r) => r.reason === 'quote_differs'), ...(c.items || []).filter((r) => r.reason !== 'line_blank')].slice(0, MAX_REPORT_ROWS);
+  if (listed.length) {
+    lines.push('Mismatches and other exceptions (the gaps are in the confidence CSV):');
     lines.push('');
     lines.push(table(
-      ['Deal ID', 'Quote header ID', 'Deal amount when held', 'Quote amount when held', 'Held since', 'Outcome'],
-      ended.slice(0, MAX_REPORT_ROWS).map(([hold, outcome]) => [hold.dealId, hold.headerId, shown(hold.from), shown(hold.to), hold.firstHeldAt, outcome]),
+      ['Record', 'Record ID', 'Quote number', 'Line confidence', 'Quote confidence', 'Deal confidence', `${c.dealLabel} ID`, 'Deal is', 'Exception'],
+      listed.map((r) => [r.reason.startsWith('quote_') ? c.quoteLabel : c.lineLabel, r.id, shown(r.quoteNumber), shown(r.lineConfidence), shown(r.quoteConfidence), shown(r.dealConfidence), r.dealIds.join(', '), r.dealClosed ? 'closed' : 'open', CONFIDENCE_RESULTS[r.reason] ?? r.reason]),
     ));
+    lines.push('');
+  }
+  if (c.itemsTruncated) {
+    lines.push('There are more exceptions than a run lists; the counts above are complete.');
     lines.push('');
   }
   return lines;
 }
 
-function projectionSection(d) {
-  const p = d.projection;
-  const guard = d.guard || {};
-  const lines = ['### Projected deal amount changes once lines are linked', ''];
-  lines.push(`A live run would link ${p.linesToLink} line(s) to ${p.headersGainingLines} quote header(s). HubSpot then recalculates those quote amounts, and the next run sets the deal amounts. The amounts below are worked out here as the sum of the amounts of each quote's lines (those it has now plus those that would be linked); nothing in HubSpot was changed to get them.`);
+const AMOUNT_RESULTS = {
+  proposed: 'would be set',
+  pending: 'is set on a coming live run',
+  updated: 'set',
+  failed: 'failed',
+  multiple_quotes: 'held: the deal has more than one quote',
+  multiple_deals: 'held: the quote is on more than one deal',
+};
+
+/** Deal amounts: the quote amount is the source of truth. Open against closed, the dollar change, and what is held. */
+function dealAmountSection(d, dry) {
+  const applying = d.mode === 'apply';
+  const lines = [`## Deal amounts${d.item ? ` (Item ${d.item})` : ''}: ${modeText(d.mode, dry)}`, ''];
+  lines.push(`The ${d.quoteLabel} amount is the source of truth for the amount of the ${d.dealLabel} it is on. Where the two differ, the ${d.dealLabel} amount is set to the quote amount: open and closed deals alike, whatever the size of the change. Every change is logged in the staging database (deal_amount_changes) with the amount before and after, so it can be put back.`);
   lines.push('');
-  if (p.linksTruncated) {
-    lines.push('This run had a --limit, so only the lines within the limit are projected.');
-    lines.push('');
-  }
-  const applied = p.changes.filter((c) => !c.held && !c.skippedClosed);
-  const held = p.changes.filter((c) => c.held);
-  const closed = p.changes.filter((c) => c.skippedClosed);
-  const t = changeTotals(applied);
   lines.push(table(
-    ['Quote headers gaining lines', 'Quote amount would change', 'Quote amount unchanged', 'Deals already equal to the new amount', 'Deals that would be updated', 'Deal changes the guard would hold', 'Closed deals left alone'],
-    [[p.headersGainingLines, p.headersWithAmountChange, p.headersUnchanged, p.inSync, p.wouldUpdate, p.heldCount, p.closedSkippedCount || 0]],
+    [`${d.dealLabel} records with a quote`, 'Carry the quote amount', 'Differ', applying && !dry ? 'Set to the quote amount' : 'Would be set', 'Held: more than one quote', 'Held: quote on more than one deal', 'Quote has no amount (left alone)', 'Failed'],
+    [[d.dealsWithQuote, d.inSync, d.differs, applying && !dry ? d.updated : (applying ? d.planned : d.proposed), count(d.heldByReason?.multiple_quotes), count(d.heldByReason?.multiple_deals), count(d.skipped?.quote_amount_blank), d.failed]],
   ));
   lines.push('');
-  lines.push(`Deals that would be updated: ${t.up} up (+${t.upTotal}), ${t.down} down (${t.downTotal}), net ${t.net}. Held changes and closed deals are not in these totals.`);
+  const side = (name, t) => [name, count(t?.count), count(t?.up), count(t?.upTotal), count(t?.down), count(t?.downTotal), count(t?.net)];
+  lines.push('The deals that differ, before anything is changed:');
   lines.push('');
-  const skipped = Object.entries(p.skipped).filter(([reason, n]) => n > 0 && reason !== 'deal_closed');
-  if (skipped.length) {
-    lines.push('Quotes whose amount would change without a deal update:');
-    for (const [reason, n] of skipped) lines.push(`- ${reason}: ${n}`);
+  lines.push(table(['', 'Deals', 'Amount goes up', 'Total up', 'Amount goes down', 'Total down', 'Net change'], [side('Open deals', d.open), side('Closed deals', d.closed), side('All', d.all)]));
+  lines.push('');
+  const more = [
+    count(d.toZero) ? `${d.toZero} of them have a quote amount of 0, so the deal amount ${applying && !dry ? 'goes' : 'would go'} to 0` : '',
+    count(d.notAttempted) ? `${d.notAttempted} more were left for the next run (dealAmount.maxPerRun, or --limit)` : '',
+    count(d.noLongerDiffers) ? `${d.noLongerDiffers} no longer differed, or were no longer one quote on one deal, when HubSpot was read again, and were not changed` : '',
+  ].filter(Boolean);
+  if (more.length) {
+    lines.push(`${more.join('. ')}.`);
     lines.push('');
   }
-  if (p.changes.length) {
-    const rows = [...held, ...applied, ...closed].slice(0, MAX_REPORT_ROWS);
-    const result = (c) => {
-      if (c.held) return `HELD: ${holdReasonText(c.reasons, guard)}`;
-      return c.skippedClosed ? 'not changed: the deal is closed' : 'would be updated';
-    };
+  if (d.heldCount > 0) {
+    lines.push(`Held, not changed, because there is no one amount to take: ${count(d.heldByReason?.multiple_quotes)} ${d.dealLabel} record(s) with more than one ${d.quoteLabel}, and ${count(d.heldByReason?.multiple_deals)} whose ${d.quoteLabel} is on more than one ${d.dealLabel}. They are in the deal amounts CSV and, after a live run, on the Review page.`);
+    lines.push('');
+  }
+  const rows = [...(d.failures || []).map((r) => ({ ...r, result: 'failed' })), ...(d.changes || []).map((r) => ({ ...r, result: applying && !dry ? 'updated' : (applying ? 'pending' : 'proposed') }))];
+  rows.sort((a, b) => (a.result === 'failed' ? 0 : 1) - (b.result === 'failed' ? 0 : 1) || Math.abs(Number(amountChange(b.from, b.to)) || 0) - Math.abs(Number(amountChange(a.from, a.to)) || 0));
+  if (rows.length) {
+    lines.push('Largest changes first:');
+    lines.push('');
     lines.push(table(
-      ['Deal ID', 'Quote header ID', 'Deal', 'Deal amount before', 'Deal amount after', 'Change', 'Change %', 'Result'],
-      rows.map((c) => [c.dealId, c.headerId, c.dealClosed === undefined ? '' : c.dealClosed ? 'closed' : 'open', shown(c.from), shown(c.to), amountChange(c.from, c.to), changePercent(c.from, c.to), result(c)]),
+      [`${d.dealLabel} ID`, `${d.quoteLabel} ID`, 'Quote number', 'Deal is', 'Deal amount before', 'Deal amount after', 'Change', 'Result'],
+      rows.slice(0, MAX_REPORT_ROWS).map((r) => [r.dealId, r.headerId, shown(r.quoteNumber), r.dealClosed ? 'closed' : 'open', shown(r.from), shown(r.to), amountChange(r.from, r.to), `${AMOUNT_RESULTS[r.result]}${r.error ? `: ${r.error}` : ''}`]),
     ));
     lines.push('');
-    if (p.changes.length > MAX_REPORT_ROWS) {
-      lines.push(`The first ${MAX_REPORT_ROWS} are shown; all ${p.changes.length} are in the projected deal amounts CSV.`);
+    if (rows.length > MAX_REPORT_ROWS) {
+      lines.push(`The first ${MAX_REPORT_ROWS} are shown; all ${rows.length} are in the deal amounts CSV.`);
       lines.push('');
     }
   }
@@ -284,16 +380,22 @@ export function compactSummary(summary) {
     ...rest,
     gapCount: (gaps || []).length,
     rules: (summary.rules || []).map(({ unresolved, links, ...counts }) => counts),
+    // The steps keep their counts; their lists are in the report files and, after a live run, on the Review page.
+    orphanArchive: summary.orphanArchive
+      ? { ...summary.orphanArchive, targets: summary.orphanArchive.targets.map(({ items, failures, ...counts }) => ({ ...counts, failures: (failures || []).slice(0, 20) })) }
+      : null,
+    partsDeal: summary.partsDeal
+      ? (({ items, changes, failures, ...counts }) => ({ ...counts, changes: (changes || []).slice(0, 200), failures: (failures || []).slice(0, 20) }))(summary.partsDeal)
+      : null,
+    confidenceCheck: summary.confidenceCheck
+      ? (({ items, quoteItems, ...counts }) => counts)(summary.confidenceCheck)
+      : null,
     dealAmount: summary.dealAmount
-      ? (({ changes, failures, held, closedSkipped, holdsReleased, holdsNoLongerApply, releasesLapsed, projection, ...counts }) => ({
+      ? (({ changes, items, failures, held, ...counts }) => ({
         ...counts,
-        closedSkipped: (closedSkipped || []).slice(0, 200),
+        changes: (changes || []).slice(0, 200),
         failures: (failures || []).slice(0, 20),
         held: (held || []).slice(0, 200),
-        holdsReleased: (holdsReleased || []).slice(0, 200),
-        holdsNoLongerApply: (holdsNoLongerApply || []).slice(0, 200),
-        releasesLapsed: (releasesLapsed || []).slice(0, 200),
-        projection: projection ? (({ changes: rows, ...totals }) => totals)(projection) : null,
       }))(summary.dealAmount)
       : null,
     dealQuoteNumber: summary.dealQuoteNumber
@@ -445,53 +547,10 @@ export function renderRunMarkdown(summary) {
     lines.push('');
   }
   for (const rule of contactRules) lines.push(...quoteContactSection(rule, dry));
-  if (summary.dealAmount) {
-    const d = summary.dealAmount;
-    lines.push('## Deal amounts (Item B3)');
-    lines.push('');
-    lines.push(table(
-      ['Quote headers checked', 'Seen for the first time (amount recorded)', 'Amount recorded without updating the deal (lines linked from the backlog)', d.backfill ? 'Compared with their deal (catch-up)' : 'Headers with an amount change', 'Deals already in sync', dry ? 'Deals that would be updated' : 'Deals updated', 'Held for review', 'Failed'],
-      [[d.headersChecked, d.headersFirstSeen, d.headersRecordedOnly || 0, d.backfill ? d.headersChecked : d.headersWithAmountChange, d.inSync, dry ? d.planned : d.updated, d.held.length, d.failed]],
-    ));
-    lines.push('');
-    if (dry) {
-      lines.push('In a dry run the recorded header amounts are not changed, so the same headers show up again until a live run records them.');
-      lines.push('');
-    }
-    if (d.headersWithLinesLinked > 0) {
-      const after = d.backlog
-        ? 'the new amount is recorded without changing the deal (backlogLinkedLines is "record_only")'
-        : 'the next run that sees the new amount sets the deal to it';
-      lines.push(dry
-        ? `${d.headersWithLinesLinked} quote header(s) would have lines linked by a live run. HubSpot recalculates a header's amount after its lines are linked, and ${after}. Those amounts are not known before the lines are linked, so they are not in the table above${d.projection ? '; the projection further down works them out from the line amounts' : ''}.`
-        : `${d.headersWithLinesLinked} quote header(s) had lines linked in this run. HubSpot recalculates a header's amount after its lines are linked, and ${after}.`);
-      lines.push('');
-    }
-    if (d.requireNewLines && !d.backfill) {
-      lines.push(`A deal amount only follows its quote when the quote gained a new line: a line this run linked, or a line that arrived since the previous run (dealAmount.requireNewLines). ${d.headersChangedWithoutNewLines || 0} quote header(s) changed amount without gaining a line; the new amount was recorded and the deal left alone.`);
-      lines.push('');
-      lines.push(d.arrivalsSince
-        ? `Lines first read after ${d.arrivalsSince}, the start of the last live run, count as arrived: ${d.headersWithArrivedLines || 0} quote header(s) have such a line.`
-        : 'No earlier live run is recorded in this staging database, so no line counts as arrived since the previous run; only lines linked by a run count until the first live run has finished.');
-      lines.push('');
-    }
-    if (d.skipClosedDeals) {
-      lines.push(`Closed deals are never changed (dealAmount.skipClosedDeals). ${d.skipped.deal_closed} deal amount change(s) were left alone for that reason${(d.closedSkipped || []).length ? '; they are in the deal amounts CSV' : ''}.`);
-      lines.push('');
-    }
-    if (d.notAttempted > 0) {
-      lines.push(`${d.notAttempted} more deal(s) need an amount update and were left for a run without --limit.`);
-      lines.push('');
-    }
-    const skipped = Object.entries(d.skipped).filter(([, n]) => n > 0);
-    if (skipped.length) {
-      lines.push('Skipped:');
-      for (const [reason, n] of skipped) lines.push(`- ${reason}: ${n}`);
-      lines.push('');
-    }
-    lines.push(...heldSection(d, dry));
-    if (d.projection) lines.push(...projectionSection(d));
-  }
+  if (summary.orphanArchive?.targets?.length) lines.push(...orphanSection(summary.orphanArchive, dry));
+  if (summary.partsDeal) lines.push(...partsDealSection(summary.partsDeal, dry));
+  if (summary.confidenceCheck) lines.push(...confidenceSection(summary.confidenceCheck));
+  if (summary.dealAmount) lines.push(...dealAmountSection(summary.dealAmount, dry));
   if (summary.dealQuoteNumber) lines.push(...dealQuoteNumberSection(summary.dealQuoteNumber, dry));
   return lines.join('\n');
 }
@@ -499,7 +558,8 @@ export function renderRunMarkdown(summary) {
 /**
  * Writes the report for a run: Markdown summary, full JSON, a CSV of records
  * that could not be associated, a CSV of every association created (or
- * planned), and a CSV of deal amount changes.
+ * planned), and one CSV per step: orphans, parts deals, confidence
+ * exceptions and deal amounts.
  */
 export function writeRunReport(dir, summary) {
   fs.mkdirSync(dir, { recursive: true });
@@ -551,25 +611,44 @@ export function writeRunReport(dir, summary) {
   }
   fs.writeFileSync(files.associations, linkRows.join('\n') + '\n');
 
-  if (summary.dealAmount) {
-    files.dealChanges = `${base}-deal-amounts.csv`;
-    const dealRows = ['deal_id,quote_header_id,amount_before,amount_after,result,held_since'];
-    const result = summary.dryRun ? 'planned' : 'updated';
-    for (const c of summary.dealAmount.changes) dealRows.push([c.dealId, c.headerId, c.from, c.to, result, ''].map(csvCell).join(','));
-    for (const c of summary.dealAmount.closedSkipped || []) dealRows.push([c.dealId, c.headerId, c.from, c.to, 'skipped: deal is closed', ''].map(csvCell).join(','));
-    for (const c of summary.dealAmount.held) dealRows.push([c.dealId, c.headerId, c.from, c.to, `held: ${c.reasons.join('; ')}`, c.heldSince || ''].map(csvCell).join(','));
-    for (const c of summary.dealAmount.failures) dealRows.push([c.dealId, c.headerId, c.from, c.to, `failed: ${c.error}`, ''].map(csvCell).join(','));
-    fs.writeFileSync(files.dealChanges, dealRows.join('\n') + '\n');
-    if (summary.dealAmount.projection) {
-      files.projectedDealChanges = `${base}-projected-deal-amounts.csv`;
-      const rows = ['deal_id,quote_header_id,deal_state,quote_amount_now,deal_amount_before,deal_amount_after,change,change_percent,result'];
-      for (const c of summary.dealAmount.projection.changes) {
-        const state = c.dealClosed === undefined ? '' : c.dealClosed ? 'closed' : 'open';
-        const result = c.held ? `held: ${c.reasons.join('; ')}` : c.skippedClosed ? 'skipped: deal is closed' : 'would_update';
-        rows.push([c.dealId, c.headerId, state, c.headerAmountNow, c.from, c.to, amountChange(c.from, c.to), changePercent(c.from, c.to), result].map(csvCell).join(','));
-      }
-      fs.writeFileSync(files.projectedDealChanges, rows.join('\n') + '\n');
+  if (summary.orphanArchive?.targets?.length) {
+    files.orphans = `${base}-orphans.csv`;
+    const rows = ['kind,record_id,record_key,quote_number,quoted,key1,created_at,mode,result,detail'];
+    for (const t of summary.orphanArchive.targets) {
+      for (const r of t.items) rows.push([t.id, r.id, r.recordKey, r.quoteNumber, t.id === 'lines' ? (r.flag === '' ? '(blank)' : r.flag) : '', r.key1, r.createdAt || '', t.mode, r.result, r.error || ''].map(csvCell).join(','));
     }
+    fs.writeFileSync(files.orphans, rows.join('\n') + '\n');
+  }
+  if (summary.partsDeal) {
+    const p = summary.partsDeal;
+    files.partsDeals = `${base}-parts-deals.csv`;
+    const rows = ['quote_id,quote_number,quote_name,quote_amount,flagged,parts_class,quote_created_at,mode,result,deal_ids,detail'];
+    for (const r of p.items) {
+      rows.push([r.id, r.quoteNumber, r.name, r.amount, r.partsClass === 'parts_flag' ? 'flagged' : 'not flagged', r.partsClass, r.createdAt || '', p.mode, r.result, (r.dealIds || []).join('; '), r.detail || r.error || ''].map(csvCell).join(','));
+    }
+    fs.writeFileSync(files.partsDeals, rows.join('\n') + '\n');
+  }
+  if (summary.confidenceCheck) {
+    const c = summary.confidenceCheck;
+    files.confidence = `${base}-confidence.csv`;
+    const rows = ['record,record_id,quote_number,quote_id,exception,kind,line_confidence,quote_confidence,deal_confidence,deal_ids,deal_state'];
+    const kind = { quote_blank: 'gap', line_blank: 'gap', quote_differs: 'mismatch', differs: 'mismatch' };
+    for (const [record, list] of [['quote', c.quoteItems || []], ['line', c.items || []]]) {
+      for (const r of list) rows.push([record, r.id, r.quoteNumber, r.headerId, r.reason, kind[r.reason] ?? 'other', r.lineConfidence, r.quoteConfidence, r.dealConfidence, r.dealIds.join('; '), r.dealClosed ? 'closed' : 'open'].map(csvCell).join(','));
+    }
+    fs.writeFileSync(files.confidence, rows.join('\n') + '\n');
+  }
+  if (summary.dealAmount) {
+    const d = summary.dealAmount;
+    files.dealChanges = `${base}-deal-amounts.csv`;
+    const rows = ['deal_id,quote_id,quote_number,deal_state,amount_before,amount_after,change,mode,result,detail'];
+    const done = d.mode === 'apply' && !summary.dryRun ? 'updated' : (d.mode === 'apply' ? 'pending' : 'proposed');
+    const line = (r, result, detail = '') => [r.dealId, r.quotes ? r.quotes.map((q) => q.id).join('; ') : r.headerId, r.quotes ? r.quotes.map((q) => q.quoteNumber).join('; ') : r.quoteNumber, r.dealClosed ? 'closed' : 'open', r.from, r.quotes && r.quotes.length > 1 ? r.quotes.map((q) => q.amount).join('; ') : r.to, r.quotes && r.quotes.length > 1 ? '' : amountChange(r.from, r.to), d.mode, result, detail].map(csvCell).join(',');
+    for (const r of d.changes) rows.push(line(r, done));
+    for (const r of d.items.filter((item) => item.result === 'pending' && done === 'updated')) rows.push(line(r, 'pending', 'left for the next run'));
+    for (const r of d.held) rows.push(line(r, `held: ${r.result}`));
+    for (const r of d.failures) rows.push(line(r, 'failed', r.error));
+    fs.writeFileSync(files.dealChanges, rows.join('\n') + '\n');
   }
   if (summary.dealQuoteNumber) {
     const q = summary.dealQuoteNumber;
@@ -601,11 +680,7 @@ export function summaryLines(summary) {
     }
     lines.push(`${rule.label}: checked ${c.checked}, ${rule.skip ? `${skipLine(rule)}, ` : ''}${summary.dryRun ? 'would fill' : 'filled'} ${c.filled}, no match ${c.noTarget}, held for review ${held}, failed ${c.failed}`);
   }
-  if (summary.dealAmount) {
-    const d = summary.dealAmount;
-    lines.push(`Deal amounts: ${summary.dryRun ? d.planned : d.updated} ${summary.dryRun ? 'would be updated' : 'updated'}, held for review ${d.heldCount ?? d.held.length}, failed ${d.failed}${d.skipClosedDeals ? `, closed deals left alone ${d.skipped.deal_closed}` : ''}${d.requireNewLines ? `, quote amount changes without a new line ${d.headersChangedWithoutNewLines || 0}` : ''}`);
-    if (d.projection) lines.push(`Projected once lines are linked: ${d.projection.wouldUpdate} deal amount(s) would be updated, ${d.projection.heldCount} held for review, ${d.projection.closedSkippedCount || 0} closed deal(s) left alone`);
-  }
+  for (const step of stepTexts(summary, summary.dryRun)) lines.push(step.text);
   if (summary.dealQuoteNumber) {
     const q = summary.dealQuoteNumber;
     lines.push(`Deal quote numbers (${q.dealProperty}): ${summary.dryRun ? q.planned : q.written} ${summary.dryRun ? 'would be written' : 'written'}, already there ${q.inSync}, held for review ${q.heldCount}, failed ${q.failed}`);

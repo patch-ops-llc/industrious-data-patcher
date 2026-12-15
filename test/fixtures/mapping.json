@@ -97,14 +97,9 @@
   "dealAmount": {
     "item": "B3",
     "enabled": true,
+    "mode": "apply",
     "header": "quoteHeader",
-    "deal": "deal",
-    "trigger": "header_amount_changed",
-    "requireOneToOne": true,
-    "skipClosedDeals": false,
-    "requireNewLines": false,
-    "backfillInFullRun": false,
-    "guard": { "holdPercentChange": false }
+    "deal": "deal"
   },
   "contactCleanup": {
     "enabled": true,

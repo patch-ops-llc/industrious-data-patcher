@@ -139,31 +139,6 @@ export async function getDisplayProperties(db, objectKey) {
   return rows[0]?.display_properties ?? null;
 }
 
-/**
- * Item B3, "a line that arrived since the last run". arrivalsSince is the
- * start of the last run that recorded its results and got as far as the deal
- * amounts. Records first copied into staging after it have arrived since.
- * Dry runs and failed runs do not move it, so they do not use up the signal.
- * Null until the first such run: on a new database nothing counts as arrived.
- */
-export async function getArrivalsSince(db, objectKey) {
-  const { rows } = await db.query('SELECT arrivals_since FROM ingest_cursors WHERE object_key = $1', [objectKey]);
-  return rows[0]?.arrivals_since ?? null;
-}
-
-export async function saveArrivalsSince(db, objectKey, at) {
-  await db.query('UPDATE ingest_cursors SET arrivals_since = $2::timestamptz WHERE object_key = $1', [objectKey, iso(at)]);
-}
-
-export async function recordsArrivedSince(db, { objectKey, since }) {
-  const { rows } = await db.query(
-    `SELECT hubspot_id FROM staging_records
-     WHERE object_key = $1 AND missing_since IS NULL AND first_ingested_at > $2::timestamptz`,
-    [objectKey, iso(since)],
-  );
-  return new Set(rows.map((row) => row.hubspot_id));
-}
-
 // ---- staging associations --------------------------------------------------
 
 /**
@@ -308,27 +283,22 @@ export async function lastRun(db, { modes = null } = {}) {
  */
 export async function lastLinkHealth(db) {
   const { rows } = await db.query(
-    `SELECT id, mode, dry_run, limit_n, finished_at, summary->'health' AS health
+    `SELECT id, mode, dry_run, limit_n, finished_at, summary->'health' AS health,
+            summary->'orphanArchive' AS orphan_archive, summary->'partsDeal' AS parts_deal,
+            summary->'confidenceCheck' AS confidence_check, summary->'dealAmount' AS deal_amount
      FROM runs
      WHERE mode IN ('incremental', 'full') AND finished_at IS NOT NULL AND jsonb_typeof(summary->'health') = 'array'
      ORDER BY started_at DESC, finished_at DESC LIMIT 1`,
   );
   const row = rows[0];
   if (!row) return null;
-  return { runId: row.id, mode: row.mode, dryRun: row.dry_run, limit: row.limit_n, finishedAt: row.finished_at, groups: row.health };
+  const steps = { orphanArchive: row.orphan_archive ?? null, partsDeal: row.parts_deal ?? null, confidenceCheck: row.confidence_check ?? null, dealAmount: row.deal_amount ?? null };
+  return { runId: row.id, mode: row.mode, dryRun: row.dry_run, limit: row.limit_n, finishedAt: row.finished_at, groups: row.health, steps };
 }
 
 export async function getRun(db, id) {
   const { rows } = await db.query('SELECT * FROM runs WHERE id = $1', [id]);
   return runRow(rows[0]);
-}
-
-/** True once a live run without a --limit has completed. Before that, the backlog has not been worked through. */
-export async function hasCompletedLiveRun(db) {
-  const { rows } = await db.query(
-    `SELECT 1 FROM runs WHERE state_saved AND NOT dry_run AND limit_n IS NULL AND mode IN ('incremental', 'full') LIMIT 1`,
-  );
-  return rows.length > 0;
 }
 
 export async function pruneRuns(db, before) {
@@ -532,245 +502,168 @@ export async function reviewListsAsOf(db) {
   return rows.length ? iso(rows[0].finished_at) : null;
 }
 
-// ---- deal amount baselines (Item B3) ---------------------------------------
+// ---- the steps that archive, create or change records ----------------------
 
-/** { headerId: { amount, recheck } } for the given headers, or for every header when ids is null. */
-export async function loadBaselines(db, ids = null) {
-  const out = {};
-  if (ids === null) {
-    const { rows } = await db.query('SELECT header_id, amount, recheck FROM deal_amount_baselines');
-    for (const row of rows) out[row.header_id] = { amount: row.amount, recheck: row.recheck };
-    return out;
-  }
-  for (const group of chunk([...ids].map(String), BULK * 5)) {
+/** Staged records by ID, with when HubSpot says each was created: Map(id -> { properties, createdAt }). Records that are gone are left out. */
+export async function stagedRecordInfo(db, { objectKey, ids }) {
+  const out = new Map();
+  for (const group of chunk([...ids], BULK * 5)) {
     const { rows } = await db.query(
-      `SELECT header_id, amount, recheck FROM deal_amount_baselines WHERE header_id = ANY(${ID_ARRAY(1)})`,
-      [idList(group)],
+      `SELECT hubspot_id, properties, hs_created_at FROM staging_records
+       WHERE object_key = $1 AND missing_since IS NULL AND hubspot_id = ANY(${ID_ARRAY(2)})`,
+      [objectKey, idList(group)],
     );
-    for (const row of rows) out[row.header_id] = { amount: row.amount, recheck: row.recheck };
+    for (const row of rows) out.set(row.hubspot_id, { properties: row.properties || {}, createdAt: row.hs_created_at ? iso(row.hs_created_at) : null });
   }
   return out;
 }
 
 /**
- * Quote headers whose deal amount may need a look: no amount recorded yet,
- * flagged for another look, amount different from the recorded one, or listed
- * in includeIds. With all = true every header is returned (catch-up run).
+ * The distinct values of one property (trimmed, lower case) among the staged
+ * records of an object whose other property holds one of the given values
+ * (compared trimmed, without regard to case). Blank values are left out.
  */
-export async function headerAmountCandidates(db, { objectKey, amountProperty, includeIds = [], all = false }) {
+export async function stagedValuesWhere(db, { objectKey, property, whereProperty, whereValues }) {
   const { rows } = await db.query(
-    `SELECT r.hubspot_id AS id, r.properties, b.amount AS baseline, b.recheck, b.recheck_until, b.new_lines_until, (b.header_id IS NOT NULL) AS known
-     FROM staging_records r
-     LEFT JOIN deal_amount_baselines b ON b.header_id = r.hubspot_id
-     WHERE r.object_key = $1 AND r.hubspot_id IS NOT NULL AND r.missing_since IS NULL
-       AND ($4::boolean OR b.header_id IS NULL OR b.recheck IS NOT NULL OR b.new_lines_until IS NOT NULL
-            OR COALESCE(btrim(r.properties->>$2), '') <> b.amount
-            OR r.hubspot_id = ANY(${ID_ARRAY(3)}))
-     ORDER BY length(r.hubspot_id), r.hubspot_id`,
-    [objectKey, amountProperty, idList(includeIds), all],
+    `SELECT DISTINCT lower(btrim(properties->>$2)) AS value FROM staging_records
+     WHERE object_key = $1 AND hubspot_id IS NOT NULL AND missing_since IS NULL
+       AND coalesce(btrim(properties->>$2), '') <> ''
+       AND lower(btrim(properties->>$3)) = ANY(${ID_ARRAY(4)})`,
+    [objectKey, property, whereProperty, idList(whereValues.map((v) => String(v).trim().toLowerCase()))],
   );
+  return new Set(rows.map((row) => row.value));
+}
+
+/**
+ * Every staged quote that is on a deal, with the confidence each carries and
+ * the quote's lines: one row per quote, deal and line (line_id is null for a
+ * quote without lines), from the staged associations. Used by the confidence
+ * check; reads nothing from HubSpot. A property that is not mapped is passed
+ * as null and read as blank.
+ */
+export async function confidenceRows(db, { lineKey, lineType, headerKey, headerType, dealKey, dealType, lineProperty, quoteProperty = null, dealProperty, dealFallbackProperty = null, quoteNumberProperty = null, closedProperty = null }) {
+  // Single-table reads, joined here. One statement that joins records to associations to records
+  // takes minutes on a portal of this size: associations are keyed by their from side only.
+  const records = async (objectKey, properties) => {
+    const names = properties.map((name) => name ?? '');
+    const { rows } = await db.query(
+      `SELECT hubspot_id, ${names.map((_, i) => `properties->>$${i + 2} AS p${i}`).join(', ')}
+       FROM staging_records WHERE object_key = $1 AND hubspot_id IS NOT NULL AND missing_since IS NULL`,
+      [objectKey, ...names],
+    );
+    return new Map(rows.map((row) => [row.hubspot_id, names.map((_, i) => row[`p${i}`])]));
+  };
+  const byId = (a, b) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0);
+  const headers = await records(headerKey, [quoteNumberProperty, quoteProperty]);
+  const deals = await records(dealKey, [dealProperty, dealFallbackProperty, closedProperty]);
+  const lines = await records(lineKey, [lineProperty]);
+
+  const linesOf = new Map();
+  for (const { fromId, toId } of await stagedAssociationPairs(db, { fromType: lineType, toType: headerType })) {
+    if (!lines.has(fromId)) continue;
+    if (!linesOf.has(toId)) linesOf.set(toId, []);
+    linesOf.get(toId).push(fromId);
+  }
+  for (const list of linesOf.values()) list.sort(byId);
+
+  const pairs = (await stagedAssociationPairs(db, { fromType: headerType, toType: dealType }))
+    .filter(({ fromId, toId }) => headers.has(fromId) && deals.has(toId))
+    .sort((a, b) => byId(a.fromId, b.fromId) || byId(a.toId, b.toId));
+  const rows = [];
+  for (const { fromId, toId } of pairs) {
+    const [quoteNumber, quoteValue] = headers.get(fromId);
+    const [dealValue, dealFallback, dealClosed] = deals.get(toId);
+    const base = { headerId: fromId, quoteNumber, quoteValue, dealId: toId, dealValue, dealFallback, dealClosed: String(dealClosed).toLowerCase() === 'true' };
+    const own = linesOf.get(fromId);
+    if (!own) rows.push({ ...base, lineId: null, lineValue: null });
+    else for (const lineId of own) rows.push({ ...base, lineId, lineValue: lines.get(lineId)[0] });
+  }
   return rows;
 }
 
-/** Headers flagged for another look, and headers that gained a line and whose amount may still be catching up. */
-export async function headersToRecheck(db, now) {
-  const { rows } = await db.query(
-    'SELECT header_id FROM deal_amount_baselines WHERE recheck IS NOT NULL OR new_lines_until > $1::timestamptz',
-    [iso(now)],
-  );
-  return rows.map((row) => row.header_id);
-}
-
-/**
- * Flags headers for another look on the next run, as soon as their lines were
- * linked, so the flag survives a run that stops before it reaches the deal
- * amounts. A header with no recorded amount gets its current staging amount.
- */
-export async function flagHeaders(db, { objectKey, amountProperty, ids, recheck, until = null, now }) {
-  for (const group of chunk([...ids].map(String), BULK * 5)) {
-    // A record_only flag that is still within its settle time is not replaced by a plain "check".
+/** Keeps every record a live run archived: which record, its key values as they were, why, by which run. rows: [{ objectKey, objectType, id, recordKey, quoteNumber, reason, properties, createdAt }]. */
+export async function insertRecordArchives(db, { runId, rows, now }) {
+  for (const group of chunk(rows, BULK)) {
+    const data = group.map((r) => ({ object_key: r.objectKey, object_type: r.objectType, hubspot_id: String(r.id), record_key: String(r.recordKey ?? ''), quote_number: String(r.quoteNumber ?? ''), reason: r.reason, properties: r.properties || {}, created: r.createdAt || null }));
     await db.query(
-      `INSERT INTO deal_amount_baselines AS b (header_id, amount, recheck, recheck_until, updated_at)
-       SELECT r.hubspot_id, COALESCE(btrim(r.properties->>$2), ''), $4, $6::timestamptz, $5::timestamptz
-       FROM staging_records r
-       WHERE r.object_key = $1 AND r.hubspot_id = ANY(${ID_ARRAY(3)})
-       ON CONFLICT (header_id) DO UPDATE SET recheck = EXCLUDED.recheck, recheck_until = EXCLUDED.recheck_until, updated_at = EXCLUDED.updated_at
-         WHERE NOT (b.recheck = 'record_only' AND b.recheck_until > $5::timestamptz AND EXCLUDED.recheck <> 'record_only')`,
-      [objectKey, amountProperty, idList(group), recheck, iso(now), until ? iso(until) : null],
+      `INSERT INTO record_archives (run_id, object_key, object_type, hubspot_id, record_key, quote_number, reason, properties, hs_created_at, archived_at)
+       SELECT $1, x.object_key, x.object_type, x.hubspot_id, x.record_key, x.quote_number, x.reason, x.properties, x.created, $3::timestamptz
+       FROM jsonb_to_recordset($2::jsonb) AS x(object_key text, object_type text, hubspot_id text, record_key text, quote_number text, reason text, properties jsonb, created timestamptz)`,
+      [runId, JSON.stringify(data), iso(now)],
     );
   }
 }
 
-/**
- * Marks headers that gained a line in this run (linked by the run, or created
- * since the previous run) as soon as that is known, so the mark survives a
- * run that stops before it reaches the deal amounts. Only headers that
- * already have a recorded amount are marked here; the others get the mark
- * when their amount is first recorded.
- */
-export async function markNewLines(db, { ids, until }) {
-  for (const group of chunk([...ids].map(String), BULK * 5)) {
+/** How many records the service archived, by object: { objectKey: count }. */
+export async function recordArchiveCounts(db) {
+  const { rows } = await db.query('SELECT object_key, count(*)::int AS n FROM record_archives GROUP BY object_key');
+  return Object.fromEntries(rows.map((row) => [row.object_key, row.n]));
+}
+
+/** The records the service archived, newest first. */
+export async function recordArchives(db, { limit = 100_000 } = {}) {
+  const { rows } = await db.query(
+    `SELECT run_id, object_key, object_type, hubspot_id, record_key, quote_number, reason, properties, hs_created_at, archived_at FROM record_archives
+     ORDER BY archived_at DESC, length(hubspot_id), hubspot_id LIMIT $1`,
+    [limit],
+  );
+  return rows.map((row) => ({ runId: row.run_id, objectKey: row.object_key, objectType: row.object_type, id: row.hubspot_id, recordKey: row.record_key, quoteNumber: row.quote_number, reason: row.reason, properties: row.properties || {}, createdAt: row.hs_created_at ? iso(row.hs_created_at) : null, archivedAt: iso(row.archived_at) }));
+}
+
+/** Keeps every deal a live run created: which deal, for which quote, with which values and associations. rows: [{ dealId, headerId, quoteNumber, partsClass, properties, associations }]. */
+export async function insertPartsDealsCreated(db, { runId, rows, now }) {
+  for (const group of chunk(rows, BULK)) {
+    const data = group.map((r) => ({ deal_id: String(r.dealId), header_id: String(r.headerId ?? ''), quote_number: String(r.quoteNumber ?? ''), parts_class: r.partsClass ?? '', properties: r.properties || {}, associations: r.associations || [] }));
     await db.query(
-      `UPDATE deal_amount_baselines SET new_lines_until = GREATEST(new_lines_until, $2::timestamptz)
-       WHERE header_id = ANY(${ID_ARRAY(1)})`,
-      [idList(group), iso(until)],
+      `INSERT INTO parts_deals_created (run_id, deal_id, header_id, quote_number, parts_class, properties, associations, created_at)
+       SELECT $1, x.deal_id, x.header_id, x.quote_number, x.parts_class, x.properties, x.associations, $3::timestamptz
+       FROM jsonb_to_recordset($2::jsonb) AS x(deal_id text, header_id text, quote_number text, parts_class text, properties jsonb, associations jsonb)`,
+      [runId, JSON.stringify(data), iso(now)],
     );
   }
 }
 
-/**
- * entries: [{ id, amount, recheck, until, newLinesUntil }] where recheck is
- * null, "check" or "record_only" (kept until `until`), and newLinesUntil is
- * how long an amount change still counts as caused by a new line (or null).
- */
-export async function saveBaselines(db, { entries, now }) {
-  for (const group of chunk(entries, BULK * 5)) {
+export async function partsDealsCreatedCount(db) {
+  const { rows } = await db.query('SELECT count(*)::int AS n FROM parts_deals_created');
+  return rows[0].n;
+}
+
+/** The deals the service created, newest first. */
+export async function partsDealsCreated(db, { limit = 100_000 } = {}) {
+  const { rows } = await db.query(
+    `SELECT run_id, deal_id, header_id, quote_number, parts_class, properties, associations, created_at FROM parts_deals_created
+     ORDER BY created_at DESC, length(deal_id), deal_id LIMIT $1`,
+    [limit],
+  );
+  return rows.map((row) => ({ runId: row.run_id, dealId: row.deal_id, headerId: row.header_id, quoteNumber: row.quote_number, partsClass: row.parts_class, properties: row.properties || {}, associations: row.associations || [], createdAt: iso(row.created_at) }));
+}
+
+/** Keeps every deal amount a live run changed, with the amount before, so a change can be put back. rows: [{ dealId, headerId, quoteNumber, from, to, dealClosed }]. */
+export async function insertDealAmountChanges(db, { runId, rows, now }) {
+  for (const group of chunk(rows, BULK)) {
+    const data = group.map((r) => ({ deal_id: String(r.dealId), header_id: String(r.headerId), quote_number: String(r.quoteNumber ?? ''), amount_before: String(r.from ?? ''), amount_after: String(r.to ?? ''), deal_closed: Boolean(r.dealClosed) }));
     await db.query(
-      `INSERT INTO deal_amount_baselines (header_id, amount, recheck, recheck_until, new_lines_until, updated_at)
-       SELECT x.id, COALESCE(x.amount, ''), x.recheck, x.until, x."newLinesUntil", $2::timestamptz
-       FROM jsonb_to_recordset($1::jsonb) AS x(id text, amount text, recheck text, until timestamptz, "newLinesUntil" timestamptz)
-       ON CONFLICT (header_id) DO UPDATE SET amount = EXCLUDED.amount, recheck = EXCLUDED.recheck, recheck_until = EXCLUDED.recheck_until, new_lines_until = EXCLUDED.new_lines_until, updated_at = EXCLUDED.updated_at`,
-      [JSON.stringify(group), iso(now)],
+      `INSERT INTO deal_amount_changes (run_id, deal_id, header_id, quote_number, amount_before, amount_after, deal_closed, changed_at)
+       SELECT $1, x.deal_id, x.header_id, x.quote_number, x.amount_before, x.amount_after, x.deal_closed, $3::timestamptz
+       FROM jsonb_to_recordset($2::jsonb) AS x(deal_id text, header_id text, quote_number text, amount_before text, amount_after text, deal_closed boolean)`,
+      [runId, JSON.stringify(data), iso(now)],
     );
   }
 }
 
-// ---- deal amount changes held by the guard (Item B3) ------------------------
+export async function dealAmountChangeCount(db) {
+  const { rows } = await db.query('SELECT count(*)::int AS n FROM deal_amount_changes');
+  return rows[0].n;
+}
 
-/** Changes still held for review, oldest first. */
-export async function openDealAmountHolds(db) {
+/** The deal amounts the service changed, newest first. */
+export async function dealAmountChanges(db, { limit = 100_000 } = {}) {
   const { rows } = await db.query(
-    `SELECT id, deal_id, header_id, amount_before, amount_after, reasons, first_held_at, last_seen_at, released_at, released_amount
-     FROM deal_amount_holds WHERE resolved_at IS NULL ORDER BY first_held_at, id`,
+    `SELECT run_id, deal_id, header_id, quote_number, amount_before, amount_after, deal_closed, changed_at FROM deal_amount_changes
+     ORDER BY changed_at DESC, id DESC LIMIT $1`,
+    [limit],
   );
-  return rows.map(holdRow);
-}
-
-function holdRow(row) {
-  return {
-    id: String(row.id),
-    dealId: row.deal_id,
-    headerId: row.header_id,
-    from: row.amount_before,
-    to: row.amount_after,
-    reasons: row.reasons,
-    firstHeldAt: iso(row.first_held_at),
-    lastSeenAt: iso(row.last_seen_at),
-    // Set when the change was released on the admin page; the release is for releasedAmount only.
-    releasedAt: row.released_at ? iso(row.released_at) : null,
-    releasedAmount: row.released_at ? row.released_amount : null,
-  };
-}
-
-/**
- * Releases held changes (admin page). items: [{ id, amount }], where amount is
- * the quote amount the person saw. A hold is only released while it is still
- * open, not released yet, and still for that amount. Returns the holds released.
- */
-export async function releaseDealAmountHolds(db, { items, now }) {
-  if (items.length === 0) return [];
-  const { rows } = await db.query(
-    `UPDATE deal_amount_holds h SET released_at = $2::timestamptz, released_amount = h.amount_after
-     FROM jsonb_to_recordset($1::jsonb) AS x(id text, amount text)
-     WHERE h.id = x.id::bigint AND h.resolved_at IS NULL AND h.released_at IS NULL AND h.amount_after = x.amount
-     RETURNING h.id, h.deal_id, h.header_id, h.amount_before, h.amount_after, h.reasons, h.first_held_at, h.last_seen_at, h.released_at, h.released_amount`,
-    [JSON.stringify(items.map((item) => ({ id: String(item.id), amount: String(item.amount ?? '') }))), iso(now)],
-  );
-  return rows.map(holdRow);
-}
-
-const HOLD_COLUMNS = 'h.id, h.deal_id, h.header_id, h.amount_before, h.amount_after, h.reasons, h.first_held_at, h.last_seen_at, h.released_at, h.released_amount';
-
-/** { open, released }: changes held now, and how many of them are released and waiting for a run. */
-export async function dealAmountHoldCounts(db) {
-  const { rows } = await db.query(
-    'SELECT count(*)::int AS open, count(released_at)::int AS released FROM deal_amount_holds WHERE resolved_at IS NULL',
-  );
-  return { open: rows[0].open, released: rows[0].released };
-}
-
-/**
- * Changes held now, oldest first, each with the quote number of its quote
- * header from the staging copy (admin page). ids: only these holds.
- * waiting: only holds that are not released yet. limit null returns them all, up to max.
- */
-export async function dealAmountHoldsList(db, { headerKey = null, quoteNumberProperty = null, ids = null, waiting = false, limit = null, offset = 0, max = 100_000 } = {}) {
-  const { rows } = await db.query(
-    `SELECT ${HOLD_COLUMNS}, s.properties ->> $2 AS quote_number
-     FROM deal_amount_holds h
-     LEFT JOIN staging_records s ON s.object_key = $1 AND s.hubspot_id = h.header_id
-     WHERE h.resolved_at IS NULL
-       AND ($3::jsonb IS NULL OR h.id::text = ANY(ARRAY(SELECT jsonb_array_elements_text($3::jsonb))))
-       AND (NOT $4::boolean OR h.released_at IS NULL)
-     ORDER BY h.first_held_at, h.id LIMIT $5 OFFSET $6`,
-    [headerKey, quoteNumberProperty, ids ? idList(ids) : null, waiting, limit ?? max, offset],
-  );
-  return rows.map((row) => ({ ...holdRow(row), quoteNumber: row.quote_number ?? '' }));
-}
-
-/** The changes released on the admin page that a run has applied, latest first: what became of a release. */
-export async function appliedDealAmountReleases(db, { headerKey = null, quoteNumberProperty = null, limit = 20 } = {}) {
-  const { rows } = await db.query(
-    `SELECT ${HOLD_COLUMNS}, h.resolved_at, s.properties ->> $2 AS quote_number
-     FROM deal_amount_holds h
-     LEFT JOIN staging_records s ON s.object_key = $1 AND s.hubspot_id = h.header_id
-     WHERE h.resolution = 'applied' AND h.released_at IS NOT NULL
-     ORDER BY h.resolved_at DESC, h.id DESC LIMIT $3`,
-    [headerKey, quoteNumberProperty, limit],
-  );
-  return rows.map((row) => ({ ...holdRow(row), quoteNumber: row.quote_number ?? '', appliedAt: iso(row.resolved_at) }));
-}
-
-/** Takes a release back, as long as no run has applied it. Returns the hold, or null when there was nothing to take back. */
-export async function cancelDealAmountRelease(db, id) {
-  const { rows } = await db.query(
-    `UPDATE deal_amount_holds SET released_at = NULL, released_amount = NULL
-     WHERE id = $1::bigint AND resolved_at IS NULL AND released_at IS NOT NULL
-     RETURNING id, deal_id, header_id, amount_before, amount_after, reasons, first_held_at, last_seen_at, released_at, released_amount`,
-    [String(id)],
-  );
-  return rows.length ? holdRow(rows[0]) : null;
-}
-
-/** A release that no longer matches the quote amount lapses: the change is held again. */
-export async function lapseDealAmountReleases(db, ids) {
-  for (const group of chunk([...ids], BULK)) {
-    await db.query(
-      `UPDATE deal_amount_holds SET released_at = NULL, released_amount = NULL
-       WHERE resolved_at IS NULL AND id::text = ANY(${ID_ARRAY(1)})`,
-      [idList(group)],
-    );
-  }
-}
-
-/**
- * held: [{ dealId, headerId, from, to, reasons }] changes held in this run; a
- * change that was already held keeps its first_held_at.
- * resolved: [{ id, resolution }] holds that ended in this run.
- */
-export async function saveDealAmountHolds(db, { held = [], resolved = [], runId, now }) {
-  for (const group of chunk(held, BULK)) {
-    await db.query(
-      `INSERT INTO deal_amount_holds (deal_id, header_id, amount_before, amount_after, reasons, first_held_at, first_run_id, last_seen_at, last_run_id)
-       SELECT x."dealId", x."headerId", COALESCE(x."from", ''), COALESCE(x."to", ''), x.reasons, $3::timestamptz, $2, $3::timestamptz, $2
-       FROM jsonb_to_recordset($1::jsonb) AS x("dealId" text, "headerId" text, "from" text, "to" text, reasons jsonb)
-       ON CONFLICT (deal_id, header_id) WHERE resolved_at IS NULL DO UPDATE SET
-         amount_before = EXCLUDED.amount_before,
-         amount_after = EXCLUDED.amount_after,
-         reasons = EXCLUDED.reasons,
-         last_seen_at = EXCLUDED.last_seen_at,
-         last_run_id = EXCLUDED.last_run_id`,
-      [JSON.stringify(group), runId, iso(now)],
-    );
-  }
-  for (const group of chunk(resolved, BULK)) {
-    await db.query(
-      `UPDATE deal_amount_holds h SET resolved_at = $3::timestamptz, resolution = x.resolution, resolved_run_id = $2
-       FROM jsonb_to_recordset($1::jsonb) AS x(id text, resolution text)
-       WHERE h.id = x.id::bigint AND h.resolved_at IS NULL`,
-      [JSON.stringify(group), runId, iso(now)],
-    );
-  }
+  return rows.map((row) => ({ runId: row.run_id, dealId: row.deal_id, headerId: row.header_id, quoteNumber: row.quote_number, from: row.amount_before, to: row.amount_after, dealClosed: row.deal_closed, changedAt: iso(row.changed_at) }));
 }
 
 // ---- run lock --------------------------------------------------------------

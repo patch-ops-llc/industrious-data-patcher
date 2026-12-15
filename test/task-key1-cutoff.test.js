@@ -56,6 +56,10 @@ const gap = (run, id) => run.gaps.find((g) => g.line === 'quoteTask-quoteHeader'
 
 const SKIPPED = ['below', 'belowLinked', 'belowNoMatch', 'belowNoId', 'belowZero', 'belowDecimal', 'belowSpaced'];
 
+// The cutoff of the rule itself. The orphan archive step, which gives a task without a quote a reason of its own, is off here
+// (test/orphan-archive.test.js covers the two together).
+const withoutOrphanStep = (m) => { m.orphanArchive.enabled = false; };
+
 test('Key1 cutoff: what counts as a number below the cutoff', () => {
   assert.equal(isBelowCutoff('5999', 6000), true);
   assert.equal(isBelowCutoff('6000', 6000), false);
@@ -108,7 +112,7 @@ test('Key1 cutoff: the shipped mapping skips Epicor Tasks whose key1 is a number
 });
 
 test('Key1 cutoff: 5999 is skipped and 6000 is evaluated; blank and non-numeric Key1 are evaluated; skipped tasks are not no match, no ID or held', async () => {
-  const h = await makePortalHarness();
+  const h = await makePortalHarness({ mutateMapping: withoutOrphanStep });
   const { fake } = h;
   const { t, quotes } = seedTasks(fake);
   const skipped = SKIPPED.map((name) => t[name]);
@@ -206,7 +210,7 @@ test('Key1 cutoff: 5999 is skipped and 6000 is evaluated; blank and non-numeric 
 });
 
 test('Key1 cutoff: the cutoff is configurable, and tasks that were on the review list as a problem are listed as expected once they are skipped', async () => {
-  const h = await makePortalHarness({ settings: { taskKey1Cutoff: 0 } });
+  const h = await makePortalHarness({ settings: { taskKey1Cutoff: 0 }, mutateMapping: withoutOrphanStep });
   const { fake } = h;
   const { t } = seedTasks(fake);
   fake.advance(10);
@@ -253,7 +257,7 @@ test('Key1 cutoff: the cutoff is configurable, and tasks that were on the review
 });
 
 test('Key1 cutoff: a staging database from before the change reads every task again once, so Key1 is known before anything is skipped', async () => {
-  const h = await makePortalHarness();
+  const h = await makePortalHarness({ mutateMapping: withoutOrphanStep });
   const { fake } = h;
   const { t } = seedTasks(fake);
   fake.advance(10);
@@ -267,7 +271,7 @@ test('Key1 cutoff: a staging database from before the change reads every task ag
   assert.equal(h.rule(old, RULE).skip, undefined);
   assert.equal(h.rule(old, RULE).skipped, undefined);
   assert.ok(!('skipped' in taskGroup(old)));
-  assert.deepEqual((await getCursor(h.db, 'quoteTask')).propertiesRead, ['quote_id']);
+  assert.deepEqual((await getCursor(h.db, 'quoteTask')).propertiesRead, ['quote_id', 'task_id']);
   assert.equal((await h.db.query(`SELECT properties ? 'key1' AS has FROM staging_records WHERE object_key = 'quoteTask' AND hubspot_id = $1`, [t.below])).rows[0].has, false);
 
   // The new version: no task has changed in HubSpot, and all of them are read again because Key1 is new.
@@ -277,7 +281,7 @@ test('Key1 cutoff: a staging database from before the change reads every task ag
   const run = await executeRun(h.ctx({ dryRun: true }), { mode: 'incremental' });
   assert.equal(run.ingest.quoteTask.mode, 'full');
   assert.equal(run.ingest.quoteTask.records, 18);
-  assert.deepEqual((await getCursor(h.db, 'quoteTask')).propertiesRead, ['quote_id', 'key1']);
+  assert.deepEqual((await getCursor(h.db, 'quoteTask')).propertiesRead, ['quote_id', 'task_id', 'key1']);
   assert.equal(h.rule(run, RULE).skipped, 7);
   // After that only changed tasks are read.
   fake.advance(30);
@@ -305,7 +309,7 @@ test('Key1 cutoff: a mapping without the option skips nothing', async () => {
 });
 
 test('Key1 cutoff: the admin page shows the skipped count with the last run and in Link health', async () => {
-  const h = await makePortalHarness();
+  const h = await makePortalHarness({ mutateMapping: withoutOrphanStep });
   const { fake } = h;
   seedTasks(fake);
   fake.advance(10);

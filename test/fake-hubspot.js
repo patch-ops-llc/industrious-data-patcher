@@ -45,6 +45,10 @@ export class FakeHubSpot {
     this.failures = [];
     // HubSpot answers a read by the ID of a merged record with the record it was merged into.
     this.resolveMergedOnRead = true;
+    // HubSpot echoes objectWriteTraceId on a created record; switch off to test the fallback.
+    this.echoWriteTraceId = true;
+    this.pipelines = new Map();
+    this.archived = [];
     this.nextId = 1000;
     this.fetch = this.fetch.bind(this);
     for (const type of ['contacts', 'companies', 'deals']) this.defineObject(type, { custom: false });
@@ -65,6 +69,13 @@ export class FakeHubSpot {
     for (const p of builtIn) props.set(p, { name: p, label: p, type: 'string', hubspotDefined: true });
     for (const p of properties) props.set(p.name ?? p, { name: p.name ?? p, label: p.label ?? p.name ?? p, type: p.type ?? 'string', hubspotDefined: false });
     this.types.set(type, { type, custom, name, dates, props, records: new Map(), merged: new Map(), primaryDisplayProperty, secondaryDisplayProperties });
+  }
+
+  /** A pipeline of an object type with its stages: stages is [{ id, label }]. */
+  definePipeline(type, { id, label, stages = [] }) {
+    const key = canon(type);
+    if (!this.pipelines.has(key)) this.pipelines.set(key, []);
+    this.pipelines.get(key).push({ id: String(id), label, displayOrder: this.pipelines.get(key).length, stages: stages.map((stage, index) => ({ id: String(stage.id), label: stage.label, displayOrder: index })) });
   }
 
   defineAssociation(typeA, typeB, { aToB, bToA, label = null, category = 'USER_DEFINED', unlabeled = false }) {
@@ -226,6 +237,15 @@ export class FakeHubSpot {
     }
     if ((m = path.match(/^\/crm\/(?:v3\/objects|objects\/\d{4}-\d{2})\/([^/]+)\/batch\/update$/)) && method === 'POST') {
       return this.#batchUpdate(decodeURIComponent(m[1]), body, path);
+    }
+    if ((m = path.match(/^\/crm\/(?:v3\/objects|objects\/\d{4}-\d{2})\/([^/]+)\/batch\/create$/)) && method === 'POST') {
+      return this.#batchCreate(decodeURIComponent(m[1]), body, path);
+    }
+    if ((m = path.match(/^\/crm\/(?:v3\/objects|objects\/\d{4}-\d{2})\/([^/]+)\/batch\/archive$/)) && method === 'POST') {
+      return this.#batchArchive(decodeURIComponent(m[1]), body);
+    }
+    if ((m = path.match(/^\/crm\/(?:v3\/pipelines|pipelines\/\d{4}-\d{2})\/([^/]+)$/)) && method === 'GET') {
+      return json(200, { results: this.pipelines.get(canon(decodeURIComponent(m[1]))) || [] });
     }
     if ((m = path.match(/^\/crm\/(?:v4\/associations|associations\/\d{4}-\d{2})\/([^/]+)\/([^/]+)\/(batch\/read|batch\/create|batch\/associate\/default|batch\/archive|labels)$/))) {
       const from = decodeURIComponent(m[1]);
@@ -404,6 +424,69 @@ export class FakeHubSpot {
     }
     const base = { status: 'COMPLETE', results, startedAt: new Date().toISOString(), completedAt: new Date().toISOString() };
     return errors.length ? json(207, { ...base, numErrors: errors.length, errors }) : json(200, base);
+  }
+
+  /**
+   * Batch create, as documented: every input is validated before any record
+   * is created (an unknown property or association type rejects the whole
+   * batch), each record is created with its associations, and
+   * objectWriteTraceId is echoed on the result.
+   */
+  #batchCreate(type, body, path) {
+    const t = this.types.get(canon(type));
+    if (!t) return bad(`Unable to infer object type from: ${type}`);
+    if (!Array.isArray(body.inputs)) return bad('inputs is required');
+    if (body.inputs.length > 100) return bad('batch create is limited to 100 inputs');
+    const reject = this.#partialFailure(path);
+    const resolved = [];
+    for (const input of body.inputs) {
+      for (const name of Object.keys(input.properties || {})) {
+        if (!t.props.has(name)) return bad(`Property ${name} does not exist`);
+      }
+      if (reject?.(input)) return bad(`could not create ${input.objectWriteTraceId ?? 'a record'}`);
+      const links = [];
+      for (const assoc of input.associations || []) {
+        const target = [...this.types.values()].find((other) => other.records.has(String(assoc.to?.id))
+          && (assoc.types || []).every((x) => this.#definition(type, other.type, x.associationTypeId)?.forward.category === x.associationCategory));
+        if (!target || !(assoc.types || []).length) return bad(`association to ${assoc.to?.id} is not valid from ${type}`);
+        for (const x of assoc.types) links.push({ toType: target.type, toId: String(assoc.to.id), def: this.#definition(type, target.type, x.associationTypeId) });
+      }
+      resolved.push({ input, links });
+    }
+    this.writes.push({ kind: 'create', type: canon(type), inputs: body.inputs });
+    const results = [];
+    for (const { input, links } of resolved) {
+      const id = this.addRecord(type, input.properties || {});
+      for (const link of links) {
+        this.#link(type, id, link.toType, link.toId, link.def.forward);
+        this.#link(link.toType, link.toId, type, id, link.def.reverse);
+      }
+      const view = this.#view(t.records.get(id), Object.keys(input.properties || {}));
+      if (this.echoWriteTraceId && input.objectWriteTraceId !== undefined) view.objectWriteTraceId = input.objectWriteTraceId;
+      results.push(view);
+    }
+    return json(201, { status: 'COMPLETE', results, startedAt: new Date().toISOString(), completedAt: new Date().toISOString() });
+  }
+
+  /** Batch archive: the records go to the recycling bin, with their associations. Unknown IDs are ignored, as HubSpot does. */
+  #batchArchive(type, body) {
+    const t = this.types.get(canon(type));
+    if (!t) return bad(`Unable to infer object type from: ${type}`);
+    if (!Array.isArray(body.inputs)) return bad('inputs is required');
+    if (body.inputs.length > 100) return bad('batch archive is limited to 100 inputs');
+    this.writes.push({ kind: 'archive-records', type: canon(type), inputs: body.inputs });
+    for (const { id } of body.inputs) {
+      const record = t.records.get(String(id));
+      if (!record) continue;
+      this.archived.push({ type: canon(type), id: String(id), properties: { ...record.properties } });
+      t.records.delete(String(id));
+      for (const [key, byFrom] of this.links) {
+        const [fromType, toType] = key.split('>');
+        if (fromType === canon(type)) byFrom.delete(String(id));
+        if (toType === canon(type)) for (const byTo of byFrom.values()) byTo.delete(String(id));
+      }
+    }
+    return json(204, null);
   }
 
   // ---- associations -------------------------------------------------------

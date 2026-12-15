@@ -1,5 +1,6 @@
 import { enabledRules, isPlaceholder, listedQuoteNumberProperty, QUOTE_CONTACT_MATCHER, quoteContactPolicy, RESERVED_RULE_ID, skipBelowPolicy } from './config.js';
 import { extraColumns, normalizeLinkHealth } from './linkReasons.js';
+import { orphanTargets, stepLists } from './steps.js';
 import { isBlank } from './util.js';
 
 /**
@@ -94,19 +95,9 @@ export function reviewCatalog(mapping, settings = null) {
     const property = mapping.objects[pair.from.key]?.properties?.quoteNumber;
     pair.quoteNumber = pair.from.hasQuoteNumber && !pair.rules.every((rule) => rule.keys.length === 1 && rule.keys[0] === property);
   }
-  const cfg = mapping.dealAmount;
-  const dealAmount = cfg?.enabled
-    ? {
-      header: object(cfg.header),
-      deal: object(cfg.deal),
-      quoteNumberProperty: mapping.objects[cfg.header]?.properties?.quoteNumber ?? null,
-      guard: {
-        largeChangeThreshold: cfg.guard?.largeChangeThreshold ?? null,
-        percentChangeThreshold: cfg.guard?.percentChangeThreshold ?? null,
-      },
-      reasons: cfg.reasons || {},
-    }
-    : null;
+  // The steps beyond linking, as the page lists them: the Review lists of parts deals, confidence and deal amounts, and the orphan targets.
+  const lists = stepLists(mapping, settings);
+  const orphans = orphanTargets(mapping, settings);
   // The quote number written onto deals: the deals held for review are listed on a page of their own.
   const number = mapping.dealQuoteNumber;
   const dealQuoteNumber = number?.enabled
@@ -118,5 +109,5 @@ export function reviewCatalog(mapping, settings = null) {
       reasons: number.reasons || {},
     }
     : null;
-  return { portalId: mapping.portalId ?? null, rules, pairs, dealAmount, dealQuoteNumber, linkHealth };
+  return { portalId: mapping.portalId ?? null, rules, pairs, lists, orphans, dealQuoteNumber, linkHealth };
 }

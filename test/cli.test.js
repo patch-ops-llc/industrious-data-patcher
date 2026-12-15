@@ -157,7 +157,7 @@ test('CLI: with the shipped mapping, every command is a dry run unless --apply i
     assert.deepEqual(await sql(`SELECT mode, dry_run, status, state_saved FROM runs`), [{ mode: 'full', dry_run: true, status: 'ok', state_saved: false }]);
     assert.equal((await sql(`SELECT count(*)::int AS n FROM staging_records`))[0].n, 5);
     assert.deepEqual(await sql(`SELECT DISTINCT result FROM association_actions`), [{ result: 'planned' }]);
-    assert.equal((await sql(`SELECT count(*)::int AS n FROM deal_amount_baselines`))[0].n, 0);
+    assert.equal((await sql(`SELECT count(*)::int AS n FROM deal_amount_changes`))[0].n, 0);
 
     const report = await runCli(['report'], { ...env, HUBSPOT_PRIVATE_APP_TOKEN: '' });
     assert.equal(report.code, 0, report.stdout + report.stderr);
@@ -180,7 +180,12 @@ test('CLI: with the shipped mapping, every command is a dry run unless --apply i
     assert.deepEqual(fake.associated(P.task, ids.task, P.quote), [ids.quote]);
     assert.deepEqual(fake.associated(P.quote, ids.quote, P.deal), [ids.deal]);
     assert.deepEqual(fake.associated(P.quote, ids.quote, P.company), [ids.company]);
-    assert.equal(fake.record(P.deal, ids.deal).properties.amount, '900', 'existing amount differences are left alone');
+    // The write rules ship report-only: a live run lists the deal whose amount differs and leaves it alone.
+    assert.equal(fake.record(P.deal, ids.deal).properties.amount, '900', 'the deal amount true-up only reports until its mode is apply');
+    assert.match(live.stdout, /Deal amounts \(report only, nothing is written\): 1 deal has a quote; 0 carry the quote amount, 1 differ: 1 would be set to the quote amount\./);
+    assert.ok(fake.writes.every((w) => ['associate', 'associate-default', 'update'].includes(w.kind)), 'no record is created or archived');
+    assert.ok(fake.writes.filter((w) => w.kind === 'update').every((w) => w.inputs.every((input) => !('amount' in input.properties))), 'no amount is written');
+    assert.equal((await sql(`SELECT count(*)::int AS n FROM deal_amount_changes`))[0].n, 0);
     assert.equal((await sql(`SELECT count(*)::int AS n FROM run_lock`))[0].n, 0);
     assert.equal((await sql(`SELECT count(*)::int AS n FROM association_actions WHERE result = 'created'`))[0].n, 4);
     assert.equal((await sql(`SELECT count(*)::int AS n FROM runs WHERE NOT dry_run AND state_saved`))[0].n, 1);
@@ -189,9 +194,16 @@ test('CLI: with the shipped mapping, every command is a dry run unless --apply i
     assert.match(byId.stdout, /LIVE RUN/);
     assert.equal((await runCli(['report', 'not-a-run-id'], env)).code, 2);
 
-    const catchUp = await runCli(['reconcile', '--apply', '--deal-amounts'], env);
+    // The option of the earlier rule is gone; the true-up is switched on with its own mode.
+    assert.equal((await runCli(['reconcile', '--apply', '--deal-amounts'], env)).code, 2);
+    assert.equal((await runCli(['reconcile'], { ...env, DEAL_AMOUNT_MODE: 'yes' })).code, 2, 'a mode that is not off, report or apply is a configuration error');
+    const stillDry = await runCli(['reconcile'], { ...env, DEAL_AMOUNT_MODE: 'apply' });
+    assert.equal(stillDry.code, 0, stillDry.stdout + stillDry.stderr);
+    assert.equal(fake.record(P.deal, ids.deal).properties.amount, '900', 'apply mode in a dry run writes nothing');
+    const catchUp = await runCli(['reconcile', '--apply'], { ...env, DEAL_AMOUNT_MODE: 'apply' });
     assert.equal(catchUp.code, 0, catchUp.stdout + catchUp.stderr);
     assert.equal(fake.record(P.deal, ids.deal).properties.amount, '1000');
+    assert.deepEqual(await sql(`SELECT deal_id, amount_before, amount_after, deal_closed FROM deal_amount_changes`), [{ deal_id: ids.deal, amount_before: '900', amount_after: '1000', deal_closed: false }]);
 
     for (const result of [preflight, dry, sample, live, catchUp, report]) {
       assert.ok(!(result.stdout + result.stderr).includes(TOKEN), 'the token never appears in the output');
@@ -338,9 +350,16 @@ test('CLI: the service answers the health check and the admin page, runs straigh
       const reviewText = await review.text();
       assert.match(reviewText, /As of the live run finished/);
       assert.match(reviewText, /<section class="review-pair" id="quoteHeader-deal">\n<h3>Epicor Quote <span class="health-to">to<\/span> Deal<\/h3>/);
-      assert.match(reviewText, /No deal amount change is held\./);
-      const heldPage = await fetch(`${base}/review/deal-amounts`, { headers: { cookie } });
-      assert.equal(heldPage.status, 200);
+      // The checks and write rules are listed with their mode; as shipped, every one only reports.
+      const checks = reviewText.slice(reviewText.indexOf('<section class="card" id="checks">'));
+      for (const name of ['Orphan lines', 'Orphan tasks', 'Parts deals for quotes with no deal', 'Deal amounts that differ from the quote']) {
+        assert.match(checks, new RegExp(`<p class="check-name">${name} <span class="badge[^"]*">Report only</span></p>`), name);
+      }
+      assert.match(checks, /Deal amounts \(report only, nothing is written\): 1 deal has a quote; 0 carry the quote amount, 1 differ: 1 would be set to the quote amount\. Open deals 1 \(1 up \+100\.00, 0 down 0\.00, net \+100\.00\)/);
+      // The address of the page of the earlier rule leads to the list of the deal amount true-up.
+      const listPage = await fetch(`${base}/review/deal-amounts`, { headers: { cookie } });
+      assert.equal(listPage.status, 200);
+      assert.match(listPage.url, /\/review\/list\?list=deal_amount$/);
       assert.ok(!reviewText.includes(TOKEN) && !reviewText.includes(password));
     } finally {
       service.child.kill('SIGTERM');

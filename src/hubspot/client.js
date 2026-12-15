@@ -63,13 +63,19 @@ export class HubSpotClient {
     return this.#send(method, path, { body, query, search });
   }
 
-  async write(method, path, { body } = {}) {
+  /**
+   * once: for a request that must not be sent twice (creating records). It
+   * is only tried again when HubSpot answered that it did not take it (429);
+   * after a timeout or a server error nobody knows whether it went through,
+   * so the error is returned to the caller instead.
+   */
+  async write(method, path, { body, once = false } = {}) {
     if (this.dryRun) {
       this.stats.writesSkippedInDryRun += 1;
       return null;
     }
     this.stats.writes += 1;
-    return this.#send(method, path, { body, isWrite: true });
+    return this.#send(method, path, { body, isWrite: true, once });
   }
 
   async #throttle(search) {
@@ -81,7 +87,7 @@ export class HubSpotClient {
     if (search) this.nextSearchAllowedAt = sentAt + this.searchMinIntervalMs;
   }
 
-  async #send(method, path, { body, query, search = false, isWrite = false }) {
+  async #send(method, path, { body, query, search = false, isWrite = false, once = false }) {
     if (isWrite && this.dryRun) throw new DryRunViolation(method, path);
     if (!this.token) throw new Error('HUBSPOT_PRIVATE_APP_TOKEN is not set');
 
@@ -106,7 +112,7 @@ export class HubSpotClient {
         });
       } catch (err) {
         lastError = err;
-        if (attempt === this.maxAttempts) break;
+        if (once || attempt === this.maxAttempts) break;
         await this.#backoff(attempt, null, method, path, err.message);
         continue;
       }
@@ -127,7 +133,7 @@ export class HubSpotClient {
       lastError = new HubSpotApiError({ status: response.status, method, path, body: parsed });
       // The daily quota only resets at midnight, so waiting a few seconds cannot help.
       const dailyLimit = response.status === 429 && parsed?.policyName === 'DAILY';
-      if (!RETRYABLE.has(response.status) || dailyLimit || attempt === this.maxAttempts) break;
+      if (!RETRYABLE.has(response.status) || dailyLimit || attempt === this.maxAttempts || (once && response.status !== 429)) break;
       await this.#backoff(attempt, response.headers.get('retry-after'), method, path, `status ${response.status}`);
     }
     throw lastError;

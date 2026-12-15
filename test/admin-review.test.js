@@ -12,17 +12,9 @@ const withPortal = { mutateMapping: (raw) => { raw.portalId = PORTAL; } };
 const browser = (a) => ({ origin: a.base, 'sec-fetch-site': 'same-origin' });
 const link = (type, id) => `<a class="ext" href="https://app.hubspot.com/contacts/${PORTAL}/record/${type}/${id}" target="_blank" rel="noopener noreferrer">${id}</a>`;
 const rowsOf = (text) => text.split('<tbody>')[1].split('</tbody>')[0].trim().split('\n');
-const dealAmount = (h, ids) => h.fake.record(T.deal, ids.deal).properties.amount;
 // The action sentences of the reasons every mapping has, as the lists show them.
 const reasonAction = (code, vars) => describeReason(normalizeLinkHealth(), code, vars).action;
-// A held deal amount change is a decision: the row says so, who makes it, and what to do.
-const heldCells = (dealId, from) => `<td data-label="Reason" class="detail">Deal amount change held<span class="sub">Needs decision</span></td><td data-label="Owner">Industrious, with PatchOps</td><td data-label="Action" class="detail">${reasonAction('deal_amount_held', { dealId, from, to: '0' })}</td>`;
 const NO_MATCH_ACTION = reasonAction('no_match', { fromLabel: 'Quote line', toLabel: 'Quote header', key: 'NOPE' });
-
-async function holdRows(h) {
-  const { rows } = await h.db.query('SELECT id, deal_id, amount_after, resolved_at, resolution, released_at, released_amount FROM deal_amount_holds ORDER BY id');
-  return rows;
-}
 
 test('review: the portal ID is a mapping setting; record links are built from it and from the object type', () => {
   const shipped = loadMapping(SHIPPED_MAPPING_FILE);
@@ -62,8 +54,15 @@ test('review: the portal ID is a mapping setting; record links are built from it
     assert.ok(recordUrl(catalog.portalId, rule.from.objectType, '1'), rule.id);
     assert.ok(recordUrl(catalog.portalId, rule.to.objectType, '1'), rule.id);
   }
-  assert.equal(catalog.dealAmount.quoteNumberProperty, 'quote_number');
-  assert.equal(recordUrl(catalog.portalId, catalog.dealAmount.deal.objectType, '5'), `https://app.hubspot.com/contacts/${PORTAL}/record/0-3/5`);
+  // The lists of the checks and write rules: each names the record it lists, and the deal amount list lists deals.
+  assert.deepEqual(catalog.lists.map((l) => [l.id, l.record.objectType]), [
+    ['parts_deal', '2-45361208'],
+    ['quote_confidence', '2-45361208'],
+    ['line_confidence', '2-45402132'],
+    ['deal_amount', 'deals'],
+  ]);
+  assert.deepEqual(catalog.orphans.map((o) => [o.id, o.pair, o.log.id]), [['lines', 'quoteLine-quoteHeader', 'archived-lines'], ['tasks', 'quoteTask-quoteHeader', 'archived-tasks']]);
+  assert.equal(recordUrl(catalog.portalId, catalog.lists.at(-1).record.objectType, '5'), `https://app.hubspot.com/contacts/${PORTAL}/record/0-3/5`);
 });
 
 test('review: the held and unmatched records are listed per kind of record, paged, with links to HubSpot and a CSV download; the pages only read the staging database', async () => {
@@ -266,202 +265,9 @@ test('review: without a portal ID the lists show the record IDs as text; without
   for (const url of ['/review', '/review/records?rule=lines_to_header&status=no_target', '/review/deal-amounts']) {
     assert.equal((await b.request('GET', url, { cookie: signedIn.cookie })).status, 404, url);
   }
+  // The page that released held deal amount changes is gone with the rule it belonged to.
   assert.equal((await b.request('POST', '/review/deal-amounts/release', { cookie: signedIn.cookie, form: { csrf: signedIn.csrf, hold: '1:0' } })).status, 404);
   assert.doesNotMatch((await b.request('GET', '/', { cookie: signedIn.cookie })).text, /\/review|class="nav"/);
   await b.close();
-  await h.cleanup();
-});
-
-/** Two quotes with a deal each, requoted to 0, so the guard holds both changes. */
-async function twoHeldChanges(h, [first, second] = ['H1', 'H2']) {
-  const one = addQuoteFamily(h.fake, { quote: first, customer: 'C', contactNumber: '1', lines: 0, tasks: 0, withContact: false, amount: '500' });
-  const two = addQuoteFamily(h.fake, { quote: second, customer: 'C', contactNumber: '1', lines: 0, tasks: 0, withContact: false, amount: '2500000' });
-  h.fake.advance(10);
-  await executeRun(h.ctx(), { mode: 'incremental' });
-  h.fake.advance(30);
-  h.fake.updateRecord(T.header, one.header, { quote_amount: '0' });
-  h.fake.updateRecord(T.header, two.header, { quote_amount: '0' });
-  h.fake.advance(10);
-  const held = await executeRun(h.ctx(), { mode: 'incremental' });
-  assert.equal(held.dealAmount.heldCount, 2);
-  h.fake.advance(30);
-  return [one, two];
-}
-
-test('review: a held deal amount change is released on the page after a confirmation step; the release is recorded in the staging database and the next live run applies it', async () => {
-  const h = await makeHarness(withPortal);
-  const { fake } = h;
-  const [one, two] = await twoHeldChanges(h);
-  const [holdOne, holdTwo] = (await holdRows(h)).map((row) => String(row.id));
-  const state = { running: false };
-  const a = await startAdmin(h, { mapping: h.mapping, env: { DRY_RUN: 'false' }, now: () => new Date(fake.clock), runs: { status: () => state, runNow: () => ({ started: false, reason: 'running' }), setSchedule() {} } });
-  const { cookie, csrf } = await a.login();
-  const requestsBefore = fake.requests.length;
-  const writesBefore = fake.writes.length;
-
-  // The list: deal, quote, the amount on the deal, the quote amount that was not applied, why, since when.
-  let page = await a.request('GET', '/review/deal-amounts', { cookie });
-  assert.equal(page.status, 200);
-  assert.match(page.text, /2 changes not applied\. The deal still carries the amount under Deal amount now\./);
-  assert.doesNotMatch(page.text, /Released and applied/);
-  assert.deepEqual(rowsOf(page.text), [
-    `<tr><td data-label="Deal">${link('0-3', one.deal)}</td><td data-label="Quote header">${link('2-1001', one.header)}<span class="sub">Quote H1</span></td><td class="num" data-label="Deal amount now">500.00</td><td class="num" data-label="Quote amount, not applied">0.00</td><td class="num" data-label="Difference">&minus;500.00</td><td data-label="Why held" class="detail">Would set the deal amount to 0</td>${heldCells(one.deal, '500')}<td data-label="Held since" class="nowrap">2026-11-01 00:50 UTC</td><td data-label="Release" class="act"><label class="check pick"><input type="checkbox" name="hold" value="${holdOne}" form="release"> Select</label></td></tr>`,
-    `<tr><td data-label="Deal">${link('0-3', two.deal)}</td><td data-label="Quote header">${link('2-1001', two.header)}<span class="sub">Quote H2</span></td><td class="num" data-label="Deal amount now">2,500,000.00</td><td class="num" data-label="Quote amount, not applied">0.00</td><td class="num" data-label="Difference">&minus;2,500,000.00</td><td data-label="Why held" class="detail">Would set the deal amount to 0; Moves the deal amount by more than 1,000,000</td>${heldCells(two.deal, '2500000')}<td data-label="Held since" class="nowrap">2026-11-01 00:50 UTC</td><td data-label="Release" class="act"><label class="check pick"><input type="checkbox" name="hold" value="${holdTwo}" form="release"> Select</label></td></tr>`,
-  ]);
-  assert.match(page.text, /<form id="release" method="get" action="\/review\/deal-amounts\/release"><\/form>/);
-  assert.match(page.text, /The next run, scheduled or started with Sync now, then sets the deal amount in HubSpot\./);
-  const overview = await a.request('GET', '/review', { cookie });
-  assert.match(overview.text, /<strong>2 changes are held\.<\/strong>/);
-
-  // Choosing changes leads to a page that lists them. Nothing is released by looking at it.
-  let confirm = await a.request('GET', `/review/deal-amounts/release?hold=${holdOne}`, { cookie });
-  assert.equal(confirm.status, 200);
-  assert.match(confirm.text, /<h2>Release 1 deal amount change<\/h2>/);
-  assert.equal(rowsOf(confirm.text).length, 1);
-  assert.match(rowsOf(confirm.text)[0], new RegExp(`${one.deal}</a></td>.*data-label="Deal amount now">500.00</td><td class="num" data-label="Will be set to">0.00</td>`));
-  assert.match(confirm.text, new RegExp(`<form method="post" action="/review/deal-amounts/release" class="release-bar">\\n<input type="hidden" name="csrf" value="[^"]+"><input type="hidden" name="hold" value="${holdOne}:0">\\n<button type="submit">Release 1 change</button>`));
-  const everything = await a.request('GET', '/review/deal-amounts/release?all=1', { cookie });
-  assert.match(everything.text, /<h2>Release 2 deal amount changes<\/h2>/);
-  const nothing = await a.request('GET', '/review/deal-amounts/release', { cookie });
-  assert.match(nothing.text, /Nothing was chosen\./);
-  assert.doesNotMatch(nothing.text, /action="\/review\/deal-amounts\/release"/);
-  const unknown = await a.request('GET', `/review/deal-amounts/release?hold=999999&hold=abc&hold=${holdTwo}`, { cookie });
-  assert.match(unknown.text, /1 chosen change is left out: already released, applied, or no longer held\./);
-  assert.match(unknown.text, /<h2>Release 1 deal amount change<\/h2>/);
-  assert.ok((await holdRows(h)).every((row) => row.released_at === null));
-
-  // A release needs the session, its form token and a request from this site.
-  const form = { csrf, hold: `${holdOne}:0` };
-  assert.equal((await a.request('POST', '/review/deal-amounts/release', { form })).status, 401);
-  assert.equal((await a.request('POST', '/review/deal-amounts/release', { cookie, form: { ...form, csrf: 'wrong' } })).status, 403);
-  assert.equal((await a.request('POST', '/review/deal-amounts/release', { cookie, form, headers: { origin: 'https://evil.example', 'sec-fetch-site': 'cross-site' } })).status, 403);
-  assert.equal((await a.request('POST', '/review/deal-amounts/release', { cookie, form: { csrf } })).status, 400);
-  assert.equal((await a.request('POST', '/review/deal-amounts/release', { cookie, form: { csrf, hold: 'x:0' } })).status, 400);
-  assert.ok((await holdRows(h)).every((row) => row.released_at === null));
-
-  // An amount that is not the one held now is not released (the page was out of date).
-  const stale = await a.request('POST', '/review/deal-amounts/release', { cookie, form: { csrf, hold: `${holdOne}:499` }, headers: browser(a) });
-  assert.equal(stale.headers.get('location'), '/review/deal-amounts?notice=released&n=0&left=1');
-  const told = await a.request('GET', stale.headers.get('location'), { cookie });
-  assert.match(told.text, /<p class="notice bad" role="alert">1 change was not released: no longer held, already released, or the quote amount changed\. Check the list\.<\/p>/);
-  assert.doesNotMatch(told.text, /notice good/);
-  assert.ok((await holdRows(h)).every((row) => row.released_at === null));
-
-  // Releasing one change records it in the staging database. HubSpot is not called and the deal is not touched.
-  const released = await a.request('POST', '/review/deal-amounts/release', { cookie, form, headers: browser(a) });
-  assert.equal(released.status, 303);
-  assert.equal(released.headers.get('location'), '/review/deal-amounts?notice=released&n=1&left=0');
-  assert.deepEqual((await holdRows(h)).map((row) => [String(row.id), row.released_amount, row.resolved_at]), [[holdOne, '0', null], [holdTwo, null, null]]);
-  assert.equal(fake.requests.length, requestsBefore);
-  assert.equal(fake.writes.length, writesBefore);
-  assert.equal(dealAmount(h, one), '500');
-  assert.ok(h.logs.some((l) => l.msg === 'deal amount changes released on the admin page' && l.released === 1 && l.dealIds[0] === one.deal));
-
-  page = await a.request('GET', released.headers.get('location'), { cookie });
-  assert.match(page.text, /<p class="notice good" role="status">1 deal amount change released\. The next run applies it\.<\/p>/);
-  assert.match(page.text, /2 changes not applied; 1 released and waiting for a run, 1 waiting for a decision\./);
-  assert.match(rowsOf(page.text)[0], new RegExp(`<span class="badge good">Released</span><span class="sub">2026-11-01 01:20 UTC, waiting for the next run</span><form method="post" action="/review/deal-amounts/cancel"><input type="hidden" name="csrf" value="[^"]+"><input type="hidden" name="hold" value="${holdOne}"><button type="submit" class="quiet">Cancel release</button></form>`));
-  assert.doesNotMatch(rowsOf(page.text)[0], /type="checkbox"/);
-  assert.match(rowsOf(page.text)[1], /type="checkbox"/);
-  // Released once: it cannot be chosen or released again.
-  confirm = await a.request('GET', `/review/deal-amounts/release?hold=${holdOne}`, { cookie });
-  assert.match(confirm.text, /Nothing was chosen\./);
-  const again = await a.request('POST', '/review/deal-amounts/release', { cookie, form, headers: browser(a) });
-  assert.equal(again.headers.get('location'), '/review/deal-amounts?notice=released&n=0&left=1');
-
-  // The release can be taken back, but not while a run is in progress, and not twice.
-  const cancel = { csrf, hold: holdOne };
-  assert.equal((await a.request('POST', '/review/deal-amounts/cancel', { cookie, form: { ...cancel, csrf: 'wrong' } })).status, 403);
-  state.running = true;
-  const during = await a.request('POST', '/review/deal-amounts/cancel', { cookie, form: cancel, headers: browser(a) });
-  assert.equal(during.status, 409);
-  assert.match(during.text, /Not cancelled: a run is in progress and may already be applying this release\. Try again when it has finished\./);
-  assert.equal((await holdRows(h))[0].released_amount, '0');
-  state.running = false;
-  const cancelled = await a.request('POST', '/review/deal-amounts/cancel', { cookie, form: cancel, headers: browser(a) });
-  assert.equal(cancelled.headers.get('location'), '/review/deal-amounts?notice=release_cancelled');
-  assert.match((await a.request('GET', cancelled.headers.get('location'), { cookie })).text, /Release cancelled\. The change is held again\./);
-  assert.ok((await holdRows(h)).every((row) => row.released_at === null));
-  assert.equal((await a.request('POST', '/review/deal-amounts/cancel', { cookie, form: cancel, headers: browser(a) })).status, 409);
-  assert.equal((await a.request('POST', '/review/deal-amounts/cancel', { cookie, form: { csrf, hold: 'abc' }, headers: browser(a) })).status, 400);
-
-  // A run with nothing released changes no deal.
-  let run = await executeRun(h.ctx(), { mode: 'incremental' });
-  assert.equal(run.dealAmount.updated, 0);
-  assert.equal(run.dealAmount.heldCount, 2);
-  assert.equal(dealAmount(h, one), '500');
-
-  // Released again: the next live run sets that deal, and only that deal, to the quote amount.
-  fake.advance(30);
-  await a.request('POST', '/review/deal-amounts/release', { cookie, form, headers: browser(a) });
-  assert.equal(dealAmount(h, one), '500');
-  run = await executeRun(h.ctx(), { mode: 'incremental' });
-  assert.equal(run.dealAmount.updated, 1);
-  assert.equal(dealAmount(h, one), '0');
-  assert.equal(dealAmount(h, two), '2500000');
-  assert.deepEqual((await holdRows(h)).map((row) => row.resolution), ['applied', null]);
-
-  page = await a.request('GET', '/review/deal-amounts', { cookie });
-  assert.equal(rowsOf(page.text).length, 1);
-  assert.match(page.text, /1 change not applied\./);
-  assert.ok(rowsOf(page.text)[0].includes(link('0-3', two.deal)));
-  // What became of the release is kept on the page.
-  const applied = page.text.slice(page.text.indexOf('<h2>Released and applied</h2>'));
-  assert.deepEqual(rowsOf(applied), [
-    `<tr><td data-label="Deal">${link('0-3', one.deal)}</td><td data-label="Quote header">${link('2-1001', one.header)}<span class="sub">Quote H1</span></td><td class="num" data-label="Deal amount before">500.00</td><td class="num" data-label="Set to">0.00</td><td data-label="Released" class="nowrap">2026-11-01 01:50 UTC</td><td data-label="Applied by a run" class="nowrap">2026-11-01 01:50 UTC</td></tr>`,
-  ]);
-  assert.equal((await a.request('POST', '/review/deal-amounts/cancel', { cookie, form: cancel, headers: browser(a) })).status, 409);
-
-  // The download has what is held now.
-  const csv = await a.request('GET', '/review/deal-amounts.csv', { cookie });
-  assert.equal(csv.headers.get('content-disposition'), 'attachment; filename="held-deal-amounts-2026-11-01.csv"');
-  assert.deepEqual(csv.text.replace(/^\uFEFF/, '').trimEnd().split('\r\n'), [
-    'Deal ID,Deal link,Quote record ID,Quote link,Quote number,Deal amount now,Quote amount (not applied),Why held,Held since,Released,Gap reason,Reason code,Bucket,Owner,Action',
-    `${two.deal},https://app.hubspot.com/contacts/${PORTAL}/record/0-3/${two.deal},${two.header},https://app.hubspot.com/contacts/${PORTAL}/record/2-1001/${two.header},H2,2500000,0,"Would set the deal amount to 0; Moves the deal amount by more than 1,000,000",2026-11-01T00:50:00.000Z,,Deal amount change held,deal_amount_held,Needs decision,"Industrious, with PatchOps","${reasonAction('deal_amount_held', { dealId: two.deal, from: '2500000', to: '0' })}"`,
-  ]);
-
-  // The only forms on these pages: sign out, the release form and the cancel buttons.
-  for (const text of [page.text, confirm.text, everything.text, overview.text]) {
-    const actions = new Set([...text.matchAll(/<form [^>]*action="([^"]+)"/g)].map((m) => m[1]));
-    for (const action of actions) assert.ok(['/logout', '/review/deal-amounts/release', '/review/deal-amounts/cancel'].includes(action), action);
-    assert.doesNotMatch(text, /<script|<[^>]*\sstyle=|<[^>]*\son\w+=/i);
-  }
-  await a.close();
-  await h.cleanup();
-});
-
-test('review: in a dry-run service a release is recorded and waits for the first live run', async () => {
-  const h = await makeHarness(withPortal);
-  const [one, two] = await twoHeldChanges(h, ['H1', '@SUM(1+1)<b>x</b>']);
-  const [holdOne] = (await holdRows(h)).map((row) => String(row.id));
-  const a = await startAdmin(h, { mapping: h.mapping, env: { DRY_RUN: 'true' } });
-  const { cookie, csrf } = await a.login();
-
-  const page = await a.request('GET', '/review/deal-amounts', { cookie });
-  assert.match(page.text, /The service is in dry-run mode, so a release is recorded now and applied by the first live run\./);
-  const released = await a.request('POST', '/review/deal-amounts/release', { cookie, form: { csrf, hold: `${holdOne}:0` }, headers: browser(a) });
-  assert.match((await a.request('GET', released.headers.get('location'), { cookie })).text, /1 deal amount change released\. The first live run applies it\./);
-
-  // Dry runs leave the deal and the release as they are.
-  const dry = await executeRun(h.ctx({ dryRun: true }), { mode: 'incremental' });
-  assert.equal(dry.dealAmount.planned, 1);
-  assert.equal(dealAmount(h, one), '500');
-  assert.equal((await holdRows(h))[0].released_amount, '0');
-  assert.match((await a.request('GET', '/review/deal-amounts', { cookie })).text, /waiting for the next live run/);
-
-  h.fake.advance(30);
-  const live = await executeRun(h.ctx(), { mode: 'incremental' });
-  assert.equal(live.dealAmount.updated, 1);
-  assert.equal(dealAmount(h, one), '0');
-
-  // A quote number that a spreadsheet would run as a formula is written as text in the download, and as text on the page.
-  const csv = (await a.request('GET', '/review/deal-amounts.csv', { cookie })).text;
-  assert.ok(csv.includes(`${two.header},'@SUM(1+1)<b>x</b>,2500000,0,`), csv);
-  const listed = (await a.request('GET', '/review/deal-amounts', { cookie })).text;
-  assert.ok(listed.includes('<span class="sub">Quote @SUM(1+1)&lt;b&gt;x&lt;/b&gt;</span>'));
-  const chosen = (await a.request('GET', '/review/deal-amounts/release?all=1', { cookie })).text;
-  assert.ok(chosen.includes('<span class="sub">Quote @SUM(1+1)&lt;b&gt;x&lt;/b&gt;</span>'));
-  assert.doesNotMatch(listed + chosen, /<b>/);
-  await a.close();
   await h.cleanup();
 });

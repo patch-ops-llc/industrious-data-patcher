@@ -1,37 +1,26 @@
 import crypto from 'node:crypto';
-import { enabledRules, isPlaceholder, propertiesFor } from '../config.js';
+import { enabledRules, isPlaceholder } from '../config.js';
 import {
   acquireRunLock,
   closeAbandonedRuns,
-  countRecords,
   finishRun,
-  flagHeaders,
-  hasCompletedLiveRun,
-  headerAmountCandidates,
-  headersToRecheck,
-  lapseDealAmountReleases,
-  getArrivalsSince,
   insertRun,
-  markNewLines,
-  openDealAmountHolds,
-  recordsArrivedSince,
-  saveArrivalsSince,
   pruneRuns,
   releaseRunLock,
-  saveBaselines,
-  saveDealAmountHolds,
   saveReviewItems,
   stagedProperties,
   touchRunLock,
-  upsertRecords,
 } from '../db/store.js';
 import { BUCKETS, describeReason, extraColumns } from '../linkReasons.js';
 import { compactSummary, renderRunMarkdown } from '../report.js';
 import { newRuleStats, processRule } from './associate.js';
-import { newDealAmountStats, projectLinkedLineAmounts, sameAmount, syncDealAmounts } from './dealAmount.js';
+import { checkConfidence, newConfidenceStats } from './confidence.js';
+import { newDealAmountStats, syncDealAmounts } from './dealAmount.js';
 import { newDealQuoteNumberStats, syncDealQuoteNumbers } from './dealQuoteNumber.js';
 import { classifyLinks } from './health.js';
 import { ingestAll, objectsToIngest, resolveMergedTargets } from './ingest.js';
+import { archiveOrphans, newOrphanStats } from './orphans.js';
+import { newPartsDealStats, syncPartsDeals } from './partsDeals.js';
 
 const MAX_LINK_ROWS = 200_000;
 const MS_PER_DAY = 86_400_000;
@@ -47,163 +36,13 @@ export function startLockHeartbeat(db, holder, now) {
   return timer;
 }
 
-function isDealLinkRule(mapping, rule) {
-  return rule.from === mapping.dealAmount.header && rule.to === mapping.dealAmount.deal;
-}
-
-/** The dry-run projection needs the line amount, which the mapping may not name. */
-function canProject(mapping) {
-  const cfg = mapping.dealAmount;
-  if (!cfg.projection.enabled || !cfg.amountDependsOnRule) return false;
-  const rule = mapping.rules.find((r) => r.id === cfg.amountDependsOnRule);
-  const name = mapping.objects[rule?.from]?.properties?.[cfg.projection.lineAmount];
-  return Boolean(name) && !isPlaceholder(name);
-}
-
-function backlogSettleUntil(cfg, startedAt) {
-  return new Date(startedAt.getTime() + (cfg.backlogSettleMinutes || 0) * 60_000).toISOString();
-}
-
-/** How long after a header gained a line an amount change still counts as caused by it. */
-function newLinesUntil(cfg, startedAt) {
-  return new Date(startedAt.getTime() + (cfg.newLinesWindowMinutes || 0) * 60_000).toISOString();
-}
-
 function summarizeStatus(summary) {
-  const ruleFailures = summary.rules.reduce((n, r) => n + r.failed, 0);
-  const dealFailures = summary.dealAmount ? summary.dealAmount.failed : 0;
-  const quoteNumberFailures = summary.dealQuoteNumber ? summary.dealQuoteNumber.failed : 0;
-  return ruleFailures + dealFailures + quoteNumberFailures > 0 ? 'completed_with_errors' : 'ok';
-}
-
-/**
- * Item B3 for one run. Headers are compared with the amount recorded for them
- * in the staging database, so a change is found no matter which run (dry or
- * live) first copied it into staging.
- */
-async function runDealAmounts(ctx, run, { touchedHeaderIds, headersWithNewLinks, gainedLines, plannedDealLinks, backfill, backlog }, stats) {
-  const { api, db, mapping } = ctx;
-  const cfg = mapping.dealAmount;
-  const headerObj = mapping.objects[cfg.header];
-  const amountProperty = headerObj.properties.amount;
-
-  // Changes the guard held on earlier runs are looked at again on every run,
-  // whether or not the header amount moved since, so a held change is either
-  // still held, applied (guard released) or closed as no longer applying.
-  const openHolds = await openDealAmountHolds(db);
-  const forced = new Set(openHolds.map((hold) => hold.headerId));
-  // Held changes someone released on the admin page: let through for the approved amount only.
-  const released = new Map(openHolds.filter((hold) => hold.releasedAt).map((hold) => [hold.dealId, { headerId: hold.headerId, amount: hold.releasedAmount }]));
-
-  // The header amount can be a rollup that HubSpot recalculates after lines
-  // change, so headers whose lines changed, and headers flagged by the
-  // previous run, are read again instead of trusting the staging copy.
-  const reread = [...new Set([...(await headersToRecheck(db, run.startedAt)), ...touchedHeaderIds, ...forced])];
-  if (reread.length) {
-    const records = await api.batchRead(headerObj.objectType, reread, propertiesFor(mapping, cfg.header));
-    await upsertRecords(db, { objectKey: cfg.header, objectType: headerObj.objectType, records, runId: run.runId, now: run.startedAt });
-  }
-
-  const candidates = await headerAmountCandidates(db, {
-    objectKey: cfg.header,
-    amountProperty,
-    includeIds: [...headersWithNewLinks, ...gainedLines, ...forced],
-    all: backfill || cfg.trigger === 'any_difference',
-  });
-  const baseline = {};
-  const recordOnly = new Set(backlog ? headersWithNewLinks : []);
-  // Headers that gained a line in this run, or in an earlier run recently
-  // enough that HubSpot may only now have recalculated their amount.
-  const newLines = new Set(gainedLines);
-  const stillMarked = (row) => Boolean(row.new_lines_until) && new Date(row.new_lines_until) > run.startedAt;
-  for (const row of candidates) {
-    if (row.known) baseline[row.id] = row.baseline;
-    if (row.recheck === 'record_only') recordOnly.add(row.id);
-    if (stillMarked(row)) newLines.add(row.id);
-  }
-
-  const outcome = await syncDealAmounts(
-    ctx,
-    candidates.map((row) => ({ id: row.id, properties: row.properties })),
-    { baseline, recordOnly, newLines, forced, released, backfill, plannedLinks: plannedDealLinks, limit: run.limit },
-    stats,
-  );
-  stats.headersChecked = await countRecords(db, cfg.header);
-  stats.headersCompared = candidates.length;
-
-  const pairKey = (change) => `${change.headerId}:${change.dealId}`;
-  const heldBefore = new Map(openHolds.map((hold) => [pairKey(hold), hold]));
-  const heldNow = new Set(stats.held.map(pairKey));
-  for (const change of stats.held) change.heldSince = heldBefore.get(pairKey(change))?.firstHeldAt ?? null;
-  // An update that failed or was held back by the limit is tried again next
-  // run; its hold stays open until the deal is really updated.
-  const pending = new Set(outcome.recheck);
-  const appliedAmount = new Map(stats.changes.map((change) => [change.dealId, change.to]));
-  const resolved = [];
-  // Releases made on the admin page that this run did not use: the release is
-  // for one amount, and it is dropped when the hold ends or goes on without it.
-  const unusedReleases = [];
-  for (const hold of openHolds) {
-    if (heldNow.has(pairKey(hold))) {
-      // Released, and held all the same: the quote amount is no longer the one that was approved.
-      if (hold.releasedAt) {
-        stats.releasesLapsed.push(hold);
-        unusedReleases.push(hold.id);
-      }
-      continue;
-    }
-    if (outcome.applied.has(hold.dealId)) {
-      const releasedOnPage = Boolean(hold.releasedAt)
-        && (!appliedAmount.has(hold.dealId) || sameAmount(appliedAmount.get(hold.dealId), hold.releasedAmount));
-      if (hold.releasedAt && !releasedOnPage) unusedReleases.push(hold.id);
-      resolved.push({ id: hold.id, resolution: 'applied' });
-      stats.holdsReleased.push({ ...hold, releasedOnPage });
-    } else if (!pending.has(hold.headerId)) {
-      if (hold.releasedAt) unusedReleases.push(hold.id);
-      resolved.push({ id: hold.id, resolution: 'no_longer_applies' });
-      stats.holdsNoLongerApply.push(hold);
-    }
-  }
-
-  if (run.persist) {
-    await lapseDealAmountReleases(db, unusedReleases);
-    await saveDealAmountHolds(db, { held: stats.held, resolved, runId: run.runId, now: run.startedAt });
-    const again = new Set(outcome.recheck);
-    const settleUntil = backlogSettleUntil(cfg, run.startedAt);
-    const markUntil = newLinesUntil(cfg, run.startedAt);
-    // The mark "gained a new line". A header that gained a line in this run
-    // keeps it for the whole window, because HubSpot may not have
-    // recalculated its amount yet. A mark from an earlier run ends once the
-    // amount change it explains has been looked at, or when its time runs
-    // out. It is renewed for an update that has to be retried.
-    const markFor = (row) => {
-      if (again.has(row.id) || gainedLines.has(row.id)) return markUntil;
-      if (outcome.evaluated.has(row.id)) return null;
-      return stillMarked(row) ? new Date(row.new_lines_until).toISOString() : null;
-    };
-    const entries = candidates.map((row) => {
-      let recheck = null;
-      let until = null;
-      // The header amount is a rollup that HubSpot recalculates some time after
-      // lines are linked. A header whose backlog lines were just linked stays
-      // "record only" until the settle time has passed, so the recalculated
-      // amount is recorded without reaching the deal whichever run sees it.
-      const held = row.recheck === 'record_only' && row.recheck_until && new Date(row.recheck_until) > run.startedAt;
-      if (again.has(row.id)) {
-        recheck = 'check';
-      } else if (backlog && headersWithNewLinks.has(row.id)) {
-        recheck = 'record_only';
-        until = settleUntil;
-      } else if (held) {
-        recheck = 'record_only';
-        until = new Date(row.recheck_until).toISOString();
-      } else if (headersWithNewLinks.has(row.id)) {
-        recheck = 'check';
-      }
-      return { id: row.id, amount: outcome.baseline[row.id] ?? '', recheck, until, newLinesUntil: markFor(row) };
-    });
-    await saveBaselines(db, { entries, now: run.startedAt });
-  }
+  const failures = summary.rules.reduce((n, r) => n + r.failed, 0)
+    + (summary.orphanArchive ? summary.orphanArchive.targets.reduce((n, t) => n + t.failed, 0) : 0)
+    + (summary.partsDeal ? summary.partsDeal.failed : 0)
+    + (summary.dealAmount ? summary.dealAmount.failed : 0)
+    + (summary.dealQuoteNumber ? summary.dealQuoteNumber.failed : 0);
+  return failures > 0 ? 'completed_with_errors' : 'ok';
 }
 
 const MAX_VALUE_CHARS = 200;
@@ -217,7 +56,7 @@ const MAX_VALUE_CHARS = 200;
 async function recordLinkHealth(ctx, run, summary, { stamped = null, values }) {
   const { db, mapping, settings } = ctx;
   const rules = enabledRules(mapping);
-  const { groups, gaps } = classifyLinks(mapping, rules, run.outcomes, { settings, stamped });
+  const { groups, gaps } = classifyLinks(mapping, rules, run.outcomes, { settings, stamped, overrides: run.overrides });
 
   // The mapped values of each record with a gap, read from staging once per run.
   const wanted = new Map();
@@ -257,7 +96,11 @@ async function recordLinkHealth(ctx, run, summary, { stamped = null, values }) {
   const codes = new Set(groups.flatMap((group) => Object.keys(group.reasons)));
   summary.linkHealth = {
     buckets: Object.fromEntries(BUCKETS.map((name) => [name, mapping.linkHealth.buckets[name].label])),
-    columns: Object.fromEntries([...new Set(groups.map((group) => group.from))].map((object) => [object, extraColumns(mapping.linkHealth, object)]).filter(([, list]) => list.length)),
+    // In the order the mapping lists them, so a column that is added comes after the ones there were.
+    columns: Object.fromEntries(Object.keys(mapping.linkHealth?.columns || {})
+      .filter((object) => groups.some((group) => group.from === object))
+      .map((object) => [object, extraColumns(mapping.linkHealth, object)])
+      .filter(([, list]) => list.length)),
     reasons: Object.fromEntries([...codes].sort().map((code) => {
       const { title, bucket, owner } = describeReason(mapping.linkHealth, code, null);
       return [code, { title, bucket, owner, action: String(mapping.linkHealth.reasons[code]?.action ?? mapping.linkHealth.reasons.unclassified.action) }];
@@ -284,12 +127,23 @@ async function recordLinkHealth(ctx, run, summary, { stamped = null, values }) {
  * 2. Association rules, in the order listed in the mapping file (lines to
  *    header, tasks to header, header to deal, header to company, IC codes to
  *    company, quote to Epicor Contact). Matching happens in the staging database.
- * 3. Deal amounts (Item B3).
- * 4. Deal quote numbers: the quote number of an Epicor Quote is written onto
+ * 3. Orphan lines and tasks (orphans.js): a line that is not quoted, or a
+ *    task at or above the Key1 cutoff, whose quote is not in HubSpot is
+ *    archived once it is older than the grace period.
+ * 4. Parts deals (partsDeals.js): a quote with no deal gets one.
+ * 5. Line confidence against deal confidence (confidence.js): monitoring
+ *    only, exceptions are listed.
+ * 6. Deal amounts (dealAmount.js): a deal amount that differs from its
+ *    quote's amount is set to it.
+ * 7. Deal quote numbers: the quote number of an Epicor Quote is written onto
  *    the deal it is associated with, when the deal has exactly one quote and
  *    no quote number yet (dealQuoteNumber.js).
  *
- * After step 2 every record is put under one Link Health reason per line
+ * Steps 3, 4 and 6 each have a mode of their own, "report" unless it is set
+ * to "apply": in report mode a step lists what it would do and writes
+ * nothing, in a live run as well.
+ *
+ * After step 4 every record is put under one Link Health reason per line
  * (health.js), and a live run brings the review list in line with it.
  *
  * mode "incremental" is the scheduled run. mode "full" (the reconcile
@@ -297,18 +151,14 @@ async function recordLinkHealth(ctx, run, summary, { stamped = null, values }) {
  * Both look at every record in staging, so a record that could not be
  * associated earlier is picked up as soon as its counterpart arrives.
  *
- * limit: create at most this many records' associations per rule, update at
- * most this many deal amounts and write at most this many deal quote numbers.
- *
- * dealAmounts: true makes the run set every deal amount that differs from its
- * header amount (a one-off catch-up). Without it, deals are only updated when
- * a header amount has changed since the middleware last recorded it.
+ * limit: create at most this many records' associations per rule, and
+ * archive, create, update or write at most this many records per step.
  *
  * A dry run sends nothing to HubSpot. It still refreshes the staging copy and
  * stores the run and what it would have done, with the Link Health reasons;
- * it does not touch the review list or the recorded header amounts.
+ * it does not touch the review lists.
  */
-export async function executeRun(ctx, { mode = 'incremental', limit = null, dealAmounts } = {}) {
+export async function executeRun(ctx, { mode = 'incremental', limit = null } = {}) {
   const { api, db, mapping, settings, logger } = ctx;
   const now = ctx.now || (() => new Date());
   const startedAt = now();
@@ -326,6 +176,9 @@ export async function executeRun(ctx, { mode = 'incremental', limit = null, deal
     health: null,
     linkHealth: null,
     gaps: [],
+    orphanArchive: null,
+    partsDeal: null,
+    confidenceCheck: null,
     dealAmount: null,
     dealQuoteNumber: null,
     api: null,
@@ -343,8 +196,8 @@ export async function executeRun(ctx, { mode = 'incremental', limit = null, deal
     planned: new Map(),
     refreshed: new Map(),
     outcomes: new Map(),
+    overrides: new Map(),
     changed: {},
-    arrived: {},
   };
   let locked = false;
   let heartbeat = null;
@@ -369,8 +222,6 @@ export async function executeRun(ctx, { mode = 'incremental', limit = null, deal
     recorded = true;
 
     const dealCfg = mapping.dealAmount;
-    const backlog = dealCfg.enabled && dealCfg.backlogLinkedLines === 'record_only'
-      && (mode === 'full' || !(await hasCompletedLiveRun(db)));
 
     const ingested = await ingestAll(ctx, objectsToIngest(mapping), { full: mode === 'full', runId: summary.runId, startedAt });
     for (const [key, result] of Object.entries(ingested)) {
@@ -383,26 +234,9 @@ export async function executeRun(ctx, { mode = 'incremental', limit = null, deal
       if (looked) summary.merged.push(looked);
     }
 
-    // Lines that arrived since the last recording run that reached the deal
-    // amounts. On a new database nothing counts as arrived.
-    const lineRule = dealCfg.enabled && dealCfg.requireNewLines
-      ? mapping.rules.find((r) => r.id === dealCfg.amountDependsOnRule && r.enabled)
-      : null;
-    let arrivalsSince = null;
-    if (lineRule) {
-      arrivalsSince = await getArrivalsSince(db, lineRule.from);
-      run.arrived[lineRule.from] = arrivalsSince ? await recordsArrivedSince(db, { objectKey: lineRule.from, since: arrivalsSince }) : new Set();
-    }
-
     const plannedDealLinks = [];
     const quoteNumberCfg = mapping.dealQuoteNumber;
     const plannedQuoteNumberLinks = [];
-    const touchedHeaderIds = new Set();
-    const headersWithNewLinks = new Set();
-    const headersGainingLines = new Set();
-    const headersWithArrivedLines = new Set();
-    let lineLinks = [];
-    let lineLinksTruncated = false;
 
     for (const rule of enabledRules(mapping)) {
       const stats = newRuleStats(rule);
@@ -411,33 +245,11 @@ export async function executeRun(ctx, { mode = 'incremental', limit = null, deal
       const outcome = await processRule(ctx, rule, run, stats);
       stats.links = outcome.links.slice(0, MAX_LINK_ROWS);
       stats.linksTruncated = outcome.links.length > MAX_LINK_ROWS;
-      if (isDealLinkRule(mapping, rule)) {
+      if (dealCfg.enabled && rule.from === dealCfg.header && rule.to === dealCfg.deal) {
         plannedDealLinks.push(...outcome.links.filter((link) => link.planned));
       }
       if (quoteNumberCfg.enabled && rule.from === quoteNumberCfg.header && rule.to === quoteNumberCfg.deal) {
         plannedQuoteNumberLinks.push(...outcome.links.filter((link) => link.planned));
-      }
-      if (dealCfg.enabled && dealCfg.amountDependsOnRule === rule.id) {
-        for (const id of outcome.touchedTargets) touchedHeaderIds.add(id);
-        for (const id of outcome.newLinkTargets) headersWithNewLinks.add(id);
-        for (const link of outcome.links) headersGainingLines.add(link.toId);
-        for (const id of outcome.arrivedTargets) headersWithArrivedLines.add(id);
-        lineLinks = outcome.links.filter((link) => link.planned);
-        lineLinksTruncated = Boolean(limit) && stats.notAttempted > 0;
-        if (run.persist && outcome.newLinkTargets.size) {
-          await flagHeaders(db, {
-            objectKey: dealCfg.header,
-            amountProperty: mapping.objects[dealCfg.header].properties.amount,
-            ids: outcome.newLinkTargets,
-            recheck: backlog ? 'record_only' : 'check',
-            until: backlog ? backlogSettleUntil(dealCfg, startedAt) : null,
-            now: startedAt,
-          });
-        }
-        const gained = new Set([...outcome.newLinkTargets, ...outcome.arrivedTargets]);
-        if (run.persist && gained.size) {
-          await markNewLines(db, { ids: gained, until: newLinesUntil(dealCfg, startedAt) });
-        }
       }
       const { unresolved, links, quoteContact: q, ...counts } = stats;
       log.info('rule processed', counts);
@@ -455,32 +267,32 @@ export async function executeRun(ctx, { mode = 'incremental', limit = null, deal
         });
       }
     }
+    summary.orphanArchive = newOrphanStats(mapping, settings);
+    if (summary.orphanArchive) {
+      await archiveOrphans(ctx, run, summary.orphanArchive);
+      for (const { items, failures, ...counts } of summary.orphanArchive.targets) log.info('orphan records processed', counts);
+    }
+    summary.partsDeal = newPartsDealStats(mapping, settings);
+    if (summary.partsDeal) {
+      await syncPartsDeals(ctx, run, summary.partsDeal);
+      const { items, changes, failures, ...counts } = summary.partsDeal;
+      log.info('parts deals processed', counts);
+    }
+
     const values = new Map();
     await recordLinkHealth(ctx, run, summary, { values });
 
-    if (dealCfg.enabled) {
-      const stats = newDealAmountStats();
-      summary.dealAmount = stats;
-      stats.backfill = Boolean(dealAmounts ?? (mode === 'full' && dealCfg.backfillInFullRun));
-      stats.backlog = backlog;
-      stats.headersWithLinesLinked = headersGainingLines.size;
-      stats.headersWithArrivedLines = headersWithArrivedLines.size;
-      stats.requireNewLines = dealCfg.requireNewLines;
-      stats.arrivalsSince = arrivalsSince ? new Date(arrivalsSince).toISOString() : null;
-      stats.skipClosedDeals = dealCfg.skipClosedDeals;
-      const gainedLines = new Set([...headersGainingLines, ...headersWithArrivedLines]);
-      stats.guard = { ...dealCfg.guard, releaseDealIds: dealCfg.guard.releaseDealIds.map(String) };
-      delete stats.guard.notes;
-      await runDealAmounts(ctx, run, { touchedHeaderIds, headersWithNewLinks, gainedLines, plannedDealLinks, backfill: stats.backfill, backlog }, stats);
-      if (run.persist && lineRule) await saveArrivalsSince(db, lineRule.from, startedAt);
-      if (api.dryRun && lineLinks.length && canProject(mapping)) {
-        stats.projection = await projectLinkedLineAmounts(ctx, { lineLinks, plannedDealLinks });
-        stats.projection.linksTruncated = lineLinksTruncated;
-      }
-      const { changes, failures, held, closedSkipped, holdsReleased, holdsNoLongerApply, releasesLapsed, projection, ...counts } = stats;
-      counts.releasedOnAdminPage = holdsReleased.filter((hold) => hold.releasedOnPage).length;
-      counts.releasesLapsed = releasesLapsed.length;
-      counts.projected = projection ? { wouldUpdate: projection.wouldUpdate, held: projection.heldCount } : null;
+    summary.confidenceCheck = newConfidenceStats(mapping);
+    if (summary.confidenceCheck) {
+      await checkConfidence(ctx, run, summary.confidenceCheck);
+      const { items, quoteItems, ...counts } = summary.confidenceCheck;
+      log.info('confidence checked', counts);
+    }
+
+    summary.dealAmount = newDealAmountStats(mapping, settings);
+    if (summary.dealAmount) {
+      await syncDealAmounts(ctx, run, { plannedLinks: plannedDealLinks }, summary.dealAmount);
+      const { changes, items, held, failures, ...counts } = summary.dealAmount;
       log.info('deal amounts processed', counts);
     }
 

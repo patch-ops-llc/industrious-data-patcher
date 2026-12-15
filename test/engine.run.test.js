@@ -265,7 +265,10 @@ test('dry run sends no writes to HubSpot, fills the staging copy, keeps run stat
   assert.equal(await h.count('association_actions', "result = 'planned'"), 6);
   assert.equal(await h.count('association_actions', "result = 'created'"), 0);
   assert.equal(await h.count('review_items'), 0);
-  assert.equal(await h.count('deal_amount_baselines'), 0);
+  // The deal the quote would be linked to carries another amount: the dry run says it would be set, and logs no change.
+  assert.equal(dry.dealAmount.planned, 1);
+  assert.deepEqual(dry.dealAmount.changes, [{ dealId: ids.deal, headerId: ids.header, quoteNumber: 'Q600', from: '400', to: '500', dealClosed: false }]);
+  assert.equal(await h.count('deal_amount_changes'), 0);
   assert.equal(await h.count('run_lock'), 0);
   // A planned association is not stored as an existing one.
   assert.equal(await h.count('staging_associations'), 0);
@@ -279,7 +282,9 @@ test('dry run sends no writes to HubSpot, fills the staging copy, keeps run stat
   assert.deepEqual(fake.associated(T.header, ids.header, T.deal), [ids.deal]);
   assert.equal(live.stateSaved, true);
   assert.equal(await h.count('run_lock'), 0);
-  assert.equal(await h.count('deal_amount_baselines'), 1);
+  assert.equal(live.dealAmount.updated, 1);
+  assert.equal(fake.record(T.deal, ids.deal).properties.amount, '500');
+  assert.equal(await h.count('deal_amount_changes', "amount_before = '400' AND amount_after = '500'"), 1);
   await h.cleanup();
 });
 

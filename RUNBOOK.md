@@ -29,19 +29,19 @@ The service works only in HubSpot. It does not connect to Epicor or Jitterbit. I
 | Draining time | 120 seconds |
 | Overlap time | 0 seconds |
 | Replicas | 1 |
-| Variables | `DATABASE_URL=${{Postgres.DATABASE_URL}}`, `HUBSPOT_PRIVATE_APP_TOKEN`, `ADMIN_PASSWORD`, `DRY_RUN`, and the alert settings. Optional: `CONTACT_QUOTE_CUTOVER_DATE` and `CONTACT_QUOTE_TIE_POLICY` (see "Epicor Quote to Epicor Contact"), `TASK_KEY1_CUTOFF` (see "The client review changes of 2026-12-02"). See `.env.example` |
+| Variables | `DATABASE_URL=${{Postgres.DATABASE_URL}}`, `HUBSPOT_PRIVATE_APP_TOKEN`, `ADMIN_PASSWORD`, `DRY_RUN`, and the alert settings. Optional: `CONTACT_QUOTE_CUTOVER_DATE` and `CONTACT_QUOTE_TIE_POLICY` (see "Epicor Quote to Epicor Contact"), `TASK_KEY1_CUTOFF` (see "The client review changes of 2026-12-02"), and the modes and settings of the write rules: `ORPHAN_LINE_ARCHIVE_MODE`, `ORPHAN_TASK_ARCHIVE_MODE`, `PARTS_DEAL_MODE`, `DEAL_AMOUNT_MODE`, `ORPHAN_ARCHIVE_GRACE_HOURS`, `PARTS_DEAL_GRACE_HOURS`, `PARTS_DEAL_STAGE`, `PARTS_DEAL_PIPELINE`, `PARTS_DEAL_CREATE_FOR`, `PARTS_DEAL_BACKLOG_BEFORE` (see "The checks and write rules of 2026-12-15"). See `.env.example` |
 | Public domain | Needed for the admin page |
 
 The start command, pre-deploy command, health check, restart policy, draining time and overlap time are settings on the middleware service in Railway, not files in the repository. Railway has deprecated `railway.json` (Config as Code) and ignores it on new services, so the repository has none. If the service is ever recreated, enter these values by hand in the service's settings before the first deploy; without them a deploy runs with no pre-deploy step and no health check.
 
-`DRY_RUN` controls whether the service's runs write, scheduled or started with "Sync now". Leave it unset or `true` to watch what the service would do; set it to `false` to go live.
+`DRY_RUN` controls whether the service's runs write, scheduled or started with "Sync now". Leave it unset or `true` to watch what the service would do; set it to `false` to go live. Three kinds of write need a second switch as well: orphan lines and tasks are archived, parts deals are created and deal amounts are set only when the mode of that rule is `apply`. Each mode is `report` as shipped, so going live with `DRY_RUN=false` does none of the three.
 
 On a deploy the old copy is told to stop and is given two minutes to finish its current run. If a run is cut off, its lock is taken over after `RUN_LOCK_STALE_MINUTES` (15); until then live runs report `skipped`.
 
 ## Where to look
 
-- **Admin page** (the service's public address): link health (per kind of record, the percentage that is healthy and the number of records in each bucket: Expected, Fix in Epicor, Fix in HubSpot, Needs decision, Next run), status and counts of the last run, "Sync now", the schedule, alert settings, test alert, and changing the page's password. Under **Review**: every record that is not linked, per kind of record, with its reason, its owner and what to do, a filter per bucket, a link that opens the record in HubSpot and a CSV download, the deal amount changes the guard holds, which can be released there, and the deals whose quote number the service did not write ("Deal quote numbers"), with a download of every quote number it has written. The lists are as the last live run left them.
-- **Service log:** JSON lines in Railway under the service. Each run logs `run started`, one `rule processed` line per association with its counts, a `quote contacts processed` line for Epicor Quote to Epicor Contact (`evaluated`, `skippedBlankOrZero`, `alreadyLinked`, `linked` or `wouldLink`, `heldForReview`, `unmatched`, `cutoverDate`, `tiePolicy`), one `link health` line per kind of record (`records`, `withKey`, `linked`, `pending`, `failed`, `held`, `noMatch`, `noKey`, `healthy`, `counted`, `buckets`, and for Epicor Task to Epicor Quote `skipped` and `skip`), a `merged records looked up` line when deal IDs were read by ID (`lookedUp`, `survivors`, `foundAsIs`, `notFound`, `notLookedUp`), `deal amounts processed`, `deal quote numbers processed` (`dealsWithQuote`, `inSync`, `written` or `planned`, `heldCount`, `heldByReason`, `failed`), and `run finished` with the status. The `rule processed` line of `tasks_to_header` carries `skipped` and `skip` (the property and the cutoff).
+- **Admin page** (the service's public address): link health (per kind of record, the percentage that is healthy and the number of records in each bucket: Expected, Fix in Epicor, Fix in HubSpot, Needs decision, Next run), status and counts of the last run, "Sync now", the schedule, alert settings, test alert, and changing the page's password. Under **Review**: every record that is not linked, per kind of record, with its reason, its owner and what to do, a filter per bucket, a link that opens the record in HubSpot and a CSV download, the checks and write rules (orphan lines and tasks, parts deals, confidence, deal amounts) each with its mode, its counts, its list and, once it has written, a download of everything it archived, created or changed, and the deals whose quote number the service did not write ("Deal quote numbers"), with a download of every quote number it has written. The lists are as the last live run left them.
+- **Service log:** JSON lines in Railway under the service. Each run logs `run started`, one `rule processed` line per association with its counts, a `quote contacts processed` line for Epicor Quote to Epicor Contact (`evaluated`, `skippedBlankOrZero`, `alreadyLinked`, `linked` or `wouldLink`, `heldForReview`, `unmatched`, `cutoverDate`, `tiePolicy`), one `link health` line per kind of record (`records`, `withKey`, `linked`, `pending`, `failed`, `held`, `noMatch`, `noKey`, `healthy`, `counted`, `buckets`, and for Epicor Task to Epicor Quote `skipped` and `skip`), a `merged records looked up` line when deal IDs were read by ID (`lookedUp`, `survivors`, `foundAsIs`, `notFound`, `notLookedUp`), `orphan records processed` (one for lines, one for tasks: `mode`, `withoutParent`, `candidates`, `flagFalse`, `flagBlank`, `inGrace`, `proposed`, `planned`, `archived`, `failed`, `kept`), `parts deals processed` (`mode`, `quotesWithoutDeal`, `byClass`, `notBacklog`, `backlogByClass`, `notSelected`, `proposed`, `created`, `failed`), `confidence checked` (`gaps`, `mismatches`, and the counts per exception), `deal amounts processed` (`mode`, `dealsWithQuote`, `inSync`, `differs`, `proposed`, `updated`, `heldCount`, `heldByReason`, `open`, `closed`, `all`), `deal quote numbers processed` (`dealsWithQuote`, `inSync`, `written` or `planned`, `heldCount`, `heldByReason`, `failed`), and `run finished` with the status. The `rule processed` line of `tasks_to_header` carries `skipped` and `skip` (the property and the cutoff).
 - **Last report:** `node src/cli.js report` in a shell on the service (`railway ssh`), or `report <run id>` for an earlier run.
 - **Staging database** (Railway's data view, or any Postgres client):
 
@@ -95,25 +95,41 @@ FROM (SELECT started_at, dry_run, summary FROM runs WHERE finished_at IS NOT NUL
      jsonb_array_elements(r.summary->'rules') rule
 WHERE rule->>'id' = 'quote_to_epicor_contact';
 
--- quotes with more than one deal (Item B3 does not update either deal)
+-- quotes with more than one deal (the deal amount rule holds their deals and changes neither)
 SELECT from_id AS quote_id, count(*) AS deals, string_agg(to_id, ', ') AS deal_ids
 FROM staging_associations
 WHERE from_object_type = '2-45361208' AND to_object_type = 'deals'
 GROUP BY from_id HAVING count(*) > 1;
 
--- deal amount changes held for review by the guard (still open)
-SELECT deal_id, header_id AS quote_id, amount_before AS deal_amount, amount_after AS quote_amount, reasons, first_held_at,
-       released_at, released_amount  -- set when the change was released on the admin page and waits for a live run
-FROM deal_amount_holds WHERE resolved_at IS NULL ORDER BY first_held_at;
+-- what each check and write rule found in the last finished run: mode and counts
+SELECT started_at, dry_run,
+       (summary->'orphanArchive'->'targets'->0) - 'items' - 'failures' AS orphan_lines,
+       (summary->'orphanArchive'->'targets'->1) - 'items' - 'failures' AS orphan_tasks,
+       (summary->'partsDeal') - 'items' - 'changes' - 'failures' - 'sideEffects' AS parts_deals,
+       (summary->'confidenceCheck') - 'items' - 'quoteItems' AS confidence,
+       (summary->'dealAmount') - 'items' - 'changes' - 'held' - 'failures' AS deal_amounts
+FROM runs WHERE finished_at IS NOT NULL AND jsonb_typeof(summary->'rules') = 'array' ORDER BY started_at DESC LIMIT 1;
 
--- quotes that gained a line recently: read again on every run, and an amount change still reaches the deal
-SELECT header_id AS quote_id, amount AS recorded_quote_amount, new_lines_until
-FROM deal_amount_baselines WHERE new_lines_until > now() ORDER BY new_lines_until;
+-- the lists of the checks and write rules, as the last live run left them
+SELECT rule_id AS list, status, reason, count(*) FROM review_items
+WHERE rule_id IN ('parts_deal', 'quote_confidence', 'line_confidence', 'deal_amount') AND resolved_at IS NULL
+GROUP BY 1, 2, 3 ORDER BY 1, 4 DESC;
 
--- held changes that came off the list, and how
-SELECT deal_id, header_id AS quote_id, amount_before, amount_after, resolution, resolved_at,
-       released_at  -- set: it was released on the admin page and applied for released_amount
-FROM deal_amount_holds WHERE resolved_at IS NOT NULL ORDER BY resolved_at DESC;
+-- every orphan line and task the service archived, with the values the record had
+SELECT archived_at, reason, hubspot_id, record_key, quote_number, hs_created_at, properties, run_id
+FROM record_archives ORDER BY archived_at DESC;
+
+-- every parts deal the service created, with what it was created with
+SELECT created_at, deal_id, header_id AS quote_id, quote_number, parts_class, properties, associations, run_id
+FROM parts_deals_created ORDER BY created_at DESC;
+
+-- every deal amount the service changed; amount_before is the value to put back
+SELECT changed_at, deal_id, header_id AS quote_id, quote_number, amount_before, amount_after, deal_closed, run_id
+FROM deal_amount_changes ORDER BY changed_at DESC;
+
+-- deal amount changes: how many, open against closed, and the total change
+SELECT deal_closed, count(*), sum(amount_after::numeric - NULLIF(amount_before, '')::numeric) AS total_change
+FROM deal_amount_changes GROUP BY 1;
 
 -- Epicor Tasks skipped because key1 is a number below the cutoff, per run (the last 10 runs)
 SELECT r.started_at, r.dry_run, rule->>'sources' AS tasks_checked, rule->>'skipped' AS skipped, rule->'skip'->>'cutoff' AS cutoff,
@@ -216,23 +232,33 @@ After changing a Resend or Slack variable, use "Send test alert" to confirm deli
 
 **A deal has the wrong quote number.** The service only writes into a blank `quote_num` and never changes a value, so either the number was typed by hand or it was written when the deal had a different quote. `deal_quote_number_writes` (query above, or the "written" download on the Review page) says whether the service wrote it, when, and from which quote. Correct the number on the deal in HubSpot. If the deal should have no number, clear it and remove the quote association that should not be there; while the deal has exactly one Epicor Quote and a blank `quote_num`, the next run writes that quote's number again.
 
-**A deal amount did not follow its quote.** Check these in order; the run report's "Deal amounts (Item B3)" section has the count for each.
+**A deal amount did not follow its quote.** Check these in order; the run report's "Deal amounts (Item B3)" section, and the entry "Deal amounts" under Link health on the admin page, have the count for each.
 
-- The deal is closed. Closed deals, won or lost, are never changed (`dealAmount.skipClosedDeals`). The `-deal-amounts.csv` of that run lists it as `skipped: deal is closed` with the amount it would have been set to.
-- The quote did not gain a new line. A deal only follows when the quote gained a line that the service linked or that arrived since the previous live run (`dealAmount.requireNewLines`). A price change on an existing line, or an amount edited in HubSpot, is recorded and left alone. The same goes for a quote whose new amount showed up more than `newLinesWindowMinutes` (120) after it gained the line; raise that setting if HubSpot's recalculation is seen to take longer.
-- The change is held by the guard: see "The report lists deal amount changes held for review" below.
-- The quote has more than one deal, or the deal more than one quote. Item B3 only updates a deal when the quote has exactly one deal and that deal exactly one quote. The run report lists the others under "Skipped" (`header_has_multiple_deals`, `deal_has_multiple_headers`); the query above lists the quotes with more than one deal. A quote gets a second deal when it already had one and its quote number is typed on another. To bring such a quote back under Item B3, remove the association that should not be there in HubSpot, and clear the value that points to it (the quote number typed on the deal, or the deal ID on the quote), otherwise the next run adds it again. The skipped change is not replayed: the deal follows the next time the quote gains a line and changes amount.
+- The rule is in `report` mode, which is how it ships. The deal is then on the list "Deal amounts that differ from the quote" under Review as "Would be set", and nothing is written. It is switched on with `DEAL_AMOUNT_MODE=apply`; see "The checks and write rules of 2026-12-15".
+- The service is in dry run (`DRY_RUN` is not `false`). A mode of `apply` writes nothing in a dry run.
+- The deal has more than one Epicor Quote, or its quote is on more than one deal. Those are held, never changed, and listed with the reason (`Held: more than one quote`, `Held: quote on more than one deal`). To settle one, remove the association that should not be there in HubSpot, and clear the value that points to it (the quote number typed on the deal, or the deal ID on the quote), otherwise the next run adds it again. The deal follows its quote on the next live run after that. Or set the amount by hand; the service leaves a held deal alone.
+- The quote has no amount. Such a deal is left alone and counted in the report.
+- The association between the quote and the deal was made in HubSpot since the last full refresh. The deal is picked up by the first run after the next refresh (every `FULL_REFRESH_HOURS`, 24) or by a `reconcile`.
+- HubSpot refused the write: the run report and the list say "Failed", with the error. It is tried again on every run.
+- More deals differed than `dealAmount.maxPerRun` (5000) or a `--limit`: the rest follow on the next run.
 
-To bring one deal in line with its quote by hand, set the deal amount in HubSpot. To do it for every differing pair, see the catch-up (`reconcile --deal-amounts`) in the README; it leaves closed deals alone and holds what the guard catches.
+**A closed deal changed amount.** Expected once the deal amount rule is switched on: from 2026-12-15 the quote amount is the source of truth for closed deals as well. `deal_amount_changes` (query above, or the "amounts changed" download under Review) has the amount it had before, with `deal_closed` true.
 
-**Deal amounts changed right after a reconcile.** Expected. Linking lines that were sitting unassociated changes the quote amount, and the deal follows. The `reconcile` dry run lists these changes in advance ("Projected deal amount changes once lines are linked" and `-projected-deal-amounts.csv`). The `-deal-amounts.csv` of the live run has every deal with its amount before and after. Closed deals are left alone, and a change to 0, of more than 1,000,000, or of more than 50% of the deal's amount is held instead.
+**A deal amount someone set by hand went back to the quote amount.** Expected once the rule is switched on: every run compares every deal that has one quote with that quote. To keep a different amount on a deal, the quote has to carry it; the only deals the rule leaves alone are the held ones.
 
-**The report lists deal amount changes held for review.** The guard held them: the change would set the deal to 0, move it by more than 1,000,000, or change it by more than 50% of what the deal carries now (`dealAmount.guard` in `config/mapping.json`). A deal that carries 0 or no amount is always held, because no percentage can be worked out for it. The deals were not changed. Each held change is listed in every run report with the deal, the quote, the deal amount now, the quote amount that was not applied, the reason and the date it was first held; the alert and log summary of each run gives the count, and the query above lists them. For each one, decide:
+**Deal amounts changed right after a reconcile.** Expected once the rule is switched on. Linking lines that were sitting unassociated changes the quote amount (a HubSpot rollup of the lines), and the deal follows on the first run that sees the new quote amount. The `-deal-amounts.csv` of that run, and `deal_amount_changes`, have every deal with its amount before and after.
 
-- The quote amount is right: release it. On the admin page, under Review, open "Deal amount changes held", tick the change, choose "Release selected" and confirm; the next live run (or "Sync now") sets the deal to that amount. The release is for the amount shown: if the quote amount changes first, the change is held again. It can be cancelled on the same list until a run has applied it. To release without the page, or a whole kind at once: add the deal record ID to `dealAmount.guard.releaseDealIds`, or release a whole kind by setting `holdZeroAmount`, `holdLargeChange` or `holdPercentChange` to `false` or raising `largeChangeThreshold` or `percentChangeThreshold`. Deploy, run `reconcile` as a dry run to see what would be applied, and let the next live run apply it. A switch that is turned off stays off for later changes too; `releaseDealIds` releases only the deals listed, for as long as they are listed.
-- The deal amount is right: leave it. The change stays on the list. It comes off by itself when the quote and the deal agree again, the deal is closed, or the quote amount changes to one the guard does not catch.
+**A line or task disappeared from HubSpot.** If the orphan rules are switched on, the service archives lines (Quoted false or blank) and tasks (Key1 6000 or above) whose quote number is on no Epicor Quote, once they are older than the grace period. `record_archives` (query above, or the downloads under Review) says whether the service archived a record, when, and every value it had. The record is in HubSpot's recycling bin for 90 days. When Jitterbit sends it again, HubSpot creates a new record with a new ID.
 
-A held change that comes off the list is named in that run's report as applied or as no longer applying, and its row in `deal_amount_holds` is kept with `resolution` filled in.
+**The same orphan keeps coming back.** Expected while its quote header is not in HubSpot: Jitterbit sends the line or task again, HubSpot creates a new record, and it is archived again once it is older than the grace period. `record_archives` then has several rows with the same `record_key`. It ends when the header arrives (the new record is linked) or when Epicor stops sending the record.
+
+**An orphan was not archived.** In order: the rule is in `report` mode (as shipped); the record is newer than the grace period (`ORPHAN_ARCHIVE_GRACE_HOURS`, 24), or HubSpot gave no creation time for it; a line's Quoted flag is `true`, or could not be read; a task's Key1 is below 6000, blank or not a number; the record has no quote number at all; HubSpot, read again just before, had a quote with that number or an Epicor Quote associated (`no longer orphans` in the report); more qualified than `orphanArchive.maxPerRun`.
+
+**A quote with no deal did not get a parts deal.** In order: the rule is in `report` mode (as shipped); no stage is chosen (`PARTS_DEAL_STAGE`), in which case nothing is created whatever the mode; the quote was created on or after the backlog day (`2025-09-01`), and such quotes are left to the portal's workflow for good; the quote is in a class that is not in scope (`PARTS_DEAL_CREATE_FOR`; only flagged quotes as shipped); HubSpot already has a deal for it, by association or by `quote_num` ("a deal was found": the association rules link it); its quote number is blank, not a number or on more than one Epicor Quote ("cannot be created"); more quotes qualified than `partsDeal.maxPerRun` (500).
+
+**A parts deal was created twice.** The service looks for a deal by association and by `quote_num` before it creates one, and never creates for a quote created on or after the backlog day, so it and the workflow do not both act on one quote. If two deals exist all the same, `parts_deals_created` says which one the service created and when; delete the one that should not be there in HubSpot.
+
+**Many quotes or lines show a confidence gap.** Expected. The portal's workflow copies the deal's confidence to the quote only when the value changes on the deal, so a quote linked to its deal afterwards has none, and neither do its lines. The check only reports; to fill a gap, set the confidence on the deal again in HubSpot. A mismatch (two different values) is the rarer case and worth looking at one by one.
 
 **A run status of `skipped` that does not clear.** A previous run was killed while holding the lock. The lock is taken over automatically after `RUN_LOCK_STALE_MINUTES` (15). To clear it by hand: `DELETE FROM run_lock;`
 
@@ -248,9 +274,9 @@ A held change that comes off the list is named in that run's report as applied o
 
 **Running a full pass by hand.** "Sync now" on the admin page is the ordinary incremental run; a full pass is a command. Open a shell on the service (`railway ssh`) so the same variables and database are used, then `node src/cli.js reconcile` for a dry run or add `--apply`. A live manual run and the scheduled run cannot overlap; whichever starts second is skipped. Report files written in the container are lost on the next deploy; `node src/cli.js report` prints the stored report at any time.
 
-**The staging database was lost or replaced.** Nothing in HubSpot is lost. Deploy (the pre-deploy step creates the tables) and the next run copies everything from HubSpot again. What does not come back: the run history, the review list (rebuilt by the next live run), alert settings (start again from `ALERT_EMAIL_TO`), the recorded quote amounts (every quote counts as seen for the first time, so an amount change made while the database was gone is not pushed to the deal), the record of which lines have arrived (no line counts as newly arrived until the first live run on the new database has finished), the list of held deal amount changes (the deals stay as they are; a held change is not listed again until that quote next changes amount, so export the query above before replacing the database), the record of quote numbers written onto deals (`deal_quote_number_writes`; the numbers stay on the deals, the list of which ones the service wrote is gone, so export it too), and the contact cleanup backup. The list of deals whose quote number is held is rebuilt by the next live run. Keep the cleanup's backup file somewhere safe for that reason, and turn on backups for the Postgres service in Railway.
+**The staging database was lost or replaced.** Nothing in HubSpot is lost. Deploy (the pre-deploy step creates the tables) and the next run copies everything from HubSpot again. What does not come back: the run history, the review list (rebuilt by the next live run), alert settings (start again from `ALERT_EMAIL_TO`), the three logs of what the service archived, created and changed (`record_archives`, `parts_deals_created`, `deal_amount_changes`: the only record of the amount a deal had before, and of the values an archived record had, so export them before replacing the database), the record of quote numbers written onto deals (`deal_quote_number_writes`; the numbers stay on the deals, the list of which ones the service wrote is gone, so export it too), and the contact cleanup backup. The list of deals whose quote number is held, and the lists of the checks and write rules, are rebuilt by the next live run. Nothing the rules decide depends on the lost tables: every run compares what is in HubSpot. Keep the cleanup's backup file somewhere safe for that reason, and turn on backups for the Postgres service in Railway.
 
-**Undoing something.** Every association created is in `association_actions` and in the run's `-associations.csv` (for contacts: `rule_id = 'quote_to_epicor_contact'`); every deal amount change is in the run's `-deal-amounts.csv` with the amount before and after (rows marked `held:` or `skipped:` were not applied); every quote number written onto a deal is in `deal_quote_number_writes`, in the "written" download under Review, "Deal quote numbers", and in the run's `-deal-quote-numbers.csv` (rows marked `written`). The property was blank before every one of those writes, so undoing one means clearing `quote_num` on that deal in HubSpot; set `dealQuoteNumber.enabled: false` and deploy first, or the next run fills it in again. The service has no command that removes the associations it created; they are removed in HubSpot. The contact cleanup, if it is ever switched on and run, has `cleanup-contacts --restore <run id> --apply`.
+**Undoing something.** Every association created is in `association_actions` and in the run's `-associations.csv` (for contacts: `rule_id = 'quote_to_epicor_contact'`); every deal amount change is in `deal_amount_changes`, in the "amounts changed" download under Review, and in the run's `-deal-amounts.csv` (rows marked `updated`), with the amount before and after; every archived line or task is in `record_archives` with the values it had; every created parts deal is in `parts_deals_created` (for how to undo each of these, see "The checks and write rules of 2026-12-15"); every quote number written onto a deal is in `deal_quote_number_writes`, in the "written" download under Review, "Deal quote numbers", and in the run's `-deal-quote-numbers.csv` (rows marked `written`). The property was blank before every one of those writes, so undoing one means clearing `quote_num` on that deal in HubSpot; set `dealQuoteNumber.enabled: false` and deploy first, or the next run fills it in again. The service has no command that removes the associations it created; they are removed in HubSpot. The contact cleanup, if it is ever switched on and run, has `cleanup-contacts --restore <run id> --apply`.
 
 ## Epicor Quote to Epicor Contact (Item B2, add-only)
 
@@ -326,7 +352,7 @@ Three changes, described in full in the README section "Changes from the client 
 | The quote's number is not a number | Held for review, `not_a_number` |
 | No Epicor Quote on the deal | Not looked at |
 
-- It runs in every run, after the associations and the deal amounts, in the service's mode: a dry run reports what would be written and sends nothing.
+- It runs in every run, as the last step, in the service's mode: a dry run reports what would be written and sends nothing.
 - Before writing, the service reads the deal, its quote associations and the quotes from HubSpot again.
 - Held deals: Review, "Deal quote numbers", with the reason, links to the deal and its quotes, and a CSV. To settle one, type the right number into `quote_num` on the deal in HubSpot, or remove the quote association that should not be there; it leaves the list on the next live run.
 - Where to see it: Last run on the admin page ("Deal quote numbers (`quote_num`): N written, N already there, N held for review, N failed"), the "Deal quote numbers" section and the `-deal-quote-numbers.csv` of every run report, the log line `deal quote numbers processed`, and the queries above.
@@ -349,7 +375,7 @@ Added 2026-12-14; described in full in the README section "Link Health reasons".
 | Expected | No one | Left out by agreement (tasks with `key1` below 6000). Not in the percentage |
 | Fix in Epicor | Industrious (Epicor) | The value on the record is wrong or missing in Epicor. Send the list (CSV download) to whoever maintains Epicor |
 | Fix in HubSpot | Industrious (HubSpot) | A record is missing or duplicated in HubSpot (a quote with no deal, a customer with no company) |
-| Needs decision | Industrious, with PatchOps | The service will not choose: a quote number on two deals, a contact tie, a held deal amount |
+| Needs decision | Industrious, with PatchOps | The service will not choose: a quote number on two deals, a contact tie, a deal with two quotes whose amount is not set. Also what a write rule in `report` mode would do (owner PatchOps): it waits for the rule to be switched on, not for Industrious |
 | Next run | The service | Nothing to do. The next live run links it |
 
 The owners are roles as shipped. Put the names of the people who act in `linkHealth.buckets.<bucket>.owner`.
@@ -385,7 +411,18 @@ The owners are roles as shipped. Put the names of the people who act in `linkHea
 | `contact_duplicate` | Duplicate Epicor Contact records | Fix in HubSpot | Industrious (HubSpot) | More than one Epicor Contact carries contact {quoteContactNumber} of customer {customerNumber} ({targets}). Remove the duplicate in HubSpot. |
 | `multiple_matches` | The ID matches more than one record | Needs decision | Industrious, with PatchOps | More than one {toLabel} carries {key} ({targets}). Decide which one is right, then make the ID unique or link the right one by hand. |
 | `linked_elsewhere` | Linked to a different record | Needs decision | Industrious, with PatchOps | This {fromLabel} is linked to {toLabel} {parents}, not to the one its ID matches ({targets}). Decide which one is right. |
-| `deal_amount_held` | Deal amount change held | Needs decision | Industrious, with PatchOps | Decide whether deal {dealId} should take the quote amount {to} (it carries {from} now). Release the change on the Review page, or leave it held. |
+| `orphan_archive_proposed` | No quote in HubSpot: would be archived | Needs decision | PatchOps | No action for Industrious. This {fromLabel} carries quote number {quoteNumber}, which is on no {toLabel}. The service archives such records once archiving is switched on; until then it only reports them. |
+| `parts_deal_proposed` | Backlog quote has no deal: a parts deal would be created | Needs decision | PatchOps | No action for Industrious. Quote {quoteNumber} is in the backlog of quotes without a deal. The service creates a parts deal for it once creating is switched on (PARTS_DEAL_MODE); until then it only reports it. |
+| `parts_deal_skipped` | Backlog quote has no deal and one cannot be created for it | Needs decision | Industrious, with PatchOps | Quote {quoteNumber} has no deal and the service does not create one: its quote number is blank, not a number, or on more than one Epicor Quote. Correct the quote, or create the deal by hand. |
+| `line_confidence_differs` | Confidence mismatch: line and deal differ | Needs decision | Industrious, with PatchOps | This line carries confidence {lineConfidence} and its deal {dealIds} carries {dealConfidence} (quote {quoteNumber}). Check which is right. |
+| `line_confidence_blank` | Confidence gap: the deal has one and the line has none | Needs decision | Industrious, with PatchOps | Deal {dealIds} carries confidence {dealConfidence} and this line carries none. The confidence reaches a line through its quote ({quoteNumber}), and the quote only gets it when it changes on the deal: set the confidence on the deal again, or accept the gap. |
+| `deal_confidence_blank` | Line has a confidence and the deal has none | Needs decision | Industrious, with PatchOps | This line carries confidence {lineConfidence} and its deal {dealIds} carries none (quote {quoteNumber}). Decide which is right. |
+| `quote_confidence_blank` | Confidence gap: the deal has one and the quote has none | Needs decision | Industrious, with PatchOps | Deal {dealIds} carries confidence {dealConfidence} and quote {quoteNumber} carries none, so its lines get none. The deal's confidence is only copied when it changes on the deal: set it on the deal again, or accept the gap. |
+| `quote_confidence_differs` | Confidence mismatch: quote and deal differ | Needs decision | Industrious, with PatchOps | Quote {quoteNumber} carries confidence {quoteConfidence} and its deal {dealIds} carries {dealConfidence}. Check which is right. |
+| `deal_confidences_disagree` | The quote's deals carry different confidences | Needs decision | Industrious, with PatchOps | Quote {quoteNumber} is on more than one deal ({dealIds}) and they carry different confidences ({dealConfidence}). Decide which deal the quote belongs to. |
+| `deal_amount_differs` | Deal amount differs from the quote: would be set | Needs decision | PatchOps | No action for Industrious. Deal {dealId} carries {from} and its quote {quoteNumbers} carries {to}. The service sets the deal amount once the true-up is switched on (DEAL_AMOUNT_MODE); until then it only reports it. |
+| `deal_amount_multiple_quotes` | Deal has more than one quote: amount not set | Needs decision | Industrious, with PatchOps | Deal {dealId} has more than one quote (quote numbers {quoteNumbers}), so the service does not choose an amount. Decide which quote the deal belongs to, or set the amount by hand. |
+| `deal_amount_multiple_deals` | Quote is on more than one deal: amount not set | Needs decision | Industrious, with PatchOps | Quote {quoteNumbers} is on more than one deal, so the service does not set its amount on deal {dealId}. Decide which deal the quote belongs to. |
 | `deal_has_multiple_quotes` | Deal has more than one quote and no quote number | Needs decision | Industrious, with PatchOps | Deal {dealId} has more than one quote (quote numbers {quoteNumbers}). Decide which quote number the deal should carry and set quote_num on the deal in HubSpot. |
 | `deal_quote_number_differs` | Deal carries a different quote number | Needs decision | Industrious, with PatchOps | Deal {dealId} carries quote_num {dealValue}, which is not the number of its quote ({quoteNumbers}). Decide which is right, then correct quote_num on the deal or the association. |
 | `quote_number_not_numeric` | Quote number is not a number | Needs decision | Industrious, with PatchOps | Quote number {quoteNumbers} is not a number, so it cannot be written to quote_num on deal {dealId}. Decide whether the quote number is right in Epicor. |
@@ -397,7 +434,16 @@ The owners are roles as shipped. Put the names of the people who act in `linkHea
 | `task_quote_number_blank` | Task has no quote number | Needs decision | Industrious, with PatchOps | Decide whether this task belongs to a quote. If it does, add the quote number to the task in Epicor; if it does not, nothing is needed. |
 | `link_pending` | Not linked yet, and it can be | Next run | The service | No action. The service links it on its next live run. |
 | `link_failed` | HubSpot refused the link | Next run | PatchOps | No action for Industrious. The service tries again on its next run; PatchOps looks at the error if it stays. |
-| `deal_amount_released` | Deal amount change released | Next run | The service | No action. The next live run sets deal {dealId} to {to}. |
+| `orphan_in_grace` | No quote in HubSpot yet: inside the grace period | Next run | The service | No action. This {fromLabel} is newer than the grace period; its quote may still arrive. It is looked at again once the grace period has passed. |
+| `orphan_archive_pending` | No quote in HubSpot: being archived | Next run | The service | No action. The service archives this {fromLabel} on a coming live run. |
+| `orphan_archive_failed` | HubSpot refused the archive | Next run | PatchOps | No action for Industrious. The service tries again on its next run; PatchOps looks at the error if it stays. |
+| `parts_deal_in_grace` | Quote has no deal yet: inside the grace period | Next run | The service | No action. Quote {quoteNumber} is newer than the grace period. It is looked at again once the grace period has passed. |
+| `parts_deal_pending` | Backlog quote has no deal: a parts deal is being created | Next run | The service | No action. The service creates a parts deal for quote {quoteNumber} on a coming live run. |
+| `parts_deal_created` | Parts deal created in this run | Next run | The service | No action. The service created a parts deal for quote {quoteNumber}; the next run counts the quote as linked. |
+| `parts_deal_exists` | A deal for the quote was found in HubSpot | Next run | The service | No action. HubSpot already has a deal for quote {quoteNumber}; the next run links it or counts the quote as linked. |
+| `parts_deal_failed` | HubSpot refused the parts deal | Next run | PatchOps | No action for Industrious. The service tries again on its next run; PatchOps looks at the error if it stays. |
+| `deal_amount_pending` | Deal amount differs from the quote: being set | Next run | The service | No action. The service sets deal {dealId} to {to} on a coming live run. |
+| `deal_amount_failed` | HubSpot refused the deal amount | Next run | PatchOps | No action for Industrious. The service tries again on its next run; PatchOps looks at the error if it stays. |
 | `merged_deal_link_pending` | HubSpot deal id points at a merged deal; the surviving deal is not linked yet | Next run | The service | No action. The HubSpot deal id on quote {quoteNumber} is a deal that was merged; the service links the surviving deal ({targets}) on its next live run. |
 | `deal_quote_number_pending` | Deal is getting the quote number written | Next run | The service | No action. The service writes quote number {quoteNumber} onto deal {parents}; the run after that counts the quote as linked. |
 
@@ -430,6 +476,76 @@ The owners are roles as shipped. Put the names of the people who act in `linkHea
 - If the service is live (`DRY_RUN=false`), that run adds the association to the surviving deal for quotes that carry a merged deal's ID, and rewrites the Review list: one row per record and line, with the reason. Tasks with `key1` below 6000 and quotes that name no contact appear on it, under Expected and Fix in Epicor.
 - Percentages drop on lines that have records without an ID; see "Common situations".
 - Neither new property has been checked against the portal. Both are optional: if `parts_inquiry_y_n` is not the property's name the column is empty, and if `hs_merged_object_ids` cannot be read, merged deals are not followed and such quotes read `deal_id_not_found`. Run `node src/cli.js preflight`; it reports each optional property as present or "left out of the read". To look before the service writes, set `DRY_RUN=true` before approving the deploy, let it make a run, and read the "Link health" section of the report (`node src/cli.js report`).
+
+## The checks and write rules of 2026-12-15
+
+Added 2026-12-15; described in full in the README section of the same name. Four steps run in every run after the associations: orphan lines and tasks, parts deals for the backlog, the confidence check, and deal amounts.
+
+**What ships switched off.** Every one of the three that write is in `report` mode, and no stage is chosen for parts deals. Approving the deploy archives nothing, creates no deal and changes no deal amount, with `DRY_RUN=false` as well. The steps run, count, and fill their lists.
+
+| Rule | Variable | Values | As shipped | What `apply` does on a live run |
+| --- | --- | --- | --- | --- |
+| Orphan lines | `ORPHAN_LINE_ARCHIVE_MODE` | `off`, `report`, `apply` | `report` | Archives lines with no quote header in HubSpot whose Quoted flag is false or blank, once older than the grace period |
+| Orphan tasks | `ORPHAN_TASK_ARCHIVE_MODE` | `off`, `report`, `apply` | `report` | Archives tasks with no quote header whose Key1 is 6000 or above, once older than the grace period |
+| Parts deals | `PARTS_DEAL_MODE`, and `PARTS_DEAL_STAGE` | `off`, `report`, `apply`; a stage ID | `report`, no stage | Creates a parts deal for each backlog quote in scope that has no deal |
+| Confidence | none | | Monitoring only | Never writes |
+| Deal amounts | `DEAL_AMOUNT_MODE` | `off`, `report`, `apply` | `report` | Sets the amount of every deal that differs from its one quote, open or closed |
+
+Other settings, all optional: `ORPHAN_ARCHIVE_GRACE_HOURS` and `PARTS_DEAL_GRACE_HOURS` (24), `PARTS_DEAL_CREATE_FOR` (`parts_flag` as shipped; any of `parts_flag`, `parts_line`, `neither`, separated by commas), `PARTS_DEAL_PIPELINE` (`707027574` as shipped), `PARTS_DEAL_BACKLOG_BEFORE` (`2025-09-01`). The same settings are in `config/mapping.json` (`orphanArchive`, `partsDeal`, `dealAmount`); a variable, when set, takes the place of the mapping's value. A mode that is not one of the three values stops the service at start, with a message naming the variable.
+
+**Where to see what a rule would do.**
+
+- Admin page, Link health: the block "Checks and write rules" has one entry per rule with its mode and the counts of the last run, dry or live.
+- Admin page, Review, "Checks and write rules": the records. Orphans open under their line, by reason; parts deals, quote confidence, line confidence and deal amounts each have a list with a CSV download. These lists are as the last live run left them.
+- Every run report: the sections "Orphan lines and tasks", "Parts deals for quotes with no deal", "Confidence" and "Deal amounts (Item B3)", and the files `-orphans.csv`, `-parts-deals.csv`, `-confidence.csv` and `-deal-amounts.csv`.
+- The service log: `orphan records processed`, `parts deals processed`, `confidence checked`, `deal amounts processed`.
+
+**What the counts mean.**
+
+- Orphan lines: lines with no header, of which qualify (Quoted false, and Quoted blank, counted apart), of which would be archived, and inside the grace period. Left alone: Quoted true.
+- Orphan tasks: tasks with no header and a Key1 not below the cutoff, of which qualify, would be archived, inside the grace period. Reported and never archived: tasks below the cutoff with a quote number that is on no quote. Left alone: Key1 blank or not a number.
+- Parts deals: quotes with no deal, flagged against not flagged (and not flagged with or without a parts line); of those, how many are not in the backlog (created on or after the backlog day; never given a deal) and how many are; of the backlog, how many are in a class that gets no deal, how many would be created, and how many cannot be.
+- Confidence: per quote and per line, how many were compared, how many agree, how many are a gap (blank) and how many a mismatch (different).
+- Deal amounts: deals with a quote, how many carry the quote amount, how many differ and would be set, open against closed with the number going up and down and the dollar change of each, the total change, how many would go to 0, and how many are held (more than one quote; quote on more than one deal).
+
+**Switching a rule on.** Only when Zach has said go for that rule, and one rule at a time.
+
+1. Read the rule's counts and list from the last run. For the whole portal at once, `node src/cli.js reconcile` in a shell on the service (a dry run) writes all four CSVs.
+2. Parts deals only: set `PARTS_DEAL_STAGE` (and `PARTS_DEAL_CREATE_FOR` if the scope is to be wider than flagged quotes) and run `node src/cli.js preflight`, which checks the pipeline, the stage and the association types against the portal. Read the list of workflows a created deal sets off (below) with Zach first.
+3. A small live sample, in a shell on the service, with the variable set for that one command: `DEAL_AMOUNT_MODE=apply node src/cli.js run --limit 5 --apply`. `--limit` caps the associations and every rule at 5 each. Check the records in HubSpot and the rule's log download under Review.
+4. Set the variable to `apply` on the service in Railway. The service restarts, and from the next live run the rule is applied, up to its `maxPerRun` a run. The admin page then shows the rule as "Switched on".
+5. Watch the first run: Last run and the rule's entry under Link health give the number archived, created or set, and the number failed.
+
+**Switching a rule off.** Set the variable to `report` (or remove it; the mapping says `report`), or to `off` to stop the step running at all. The service restarts. A run in progress finishes with the mode it started with. Nothing already written is taken back.
+
+**Undoing.**
+
+- An archived line or task: restore it in HubSpot from the recycling bin of its object, within 90 days, using the record ID from `record_archives` or the download. If Jitterbit has sent it again since, there are two records; keep one. After 90 days the values are still in `record_archives.properties`.
+- A created parts deal: set `PARTS_DEAL_MODE=report`, then delete the deal in HubSpot using the deal ID from `parts_deals_created` or the download. Check first whether a workflow has already acted on it (closed it, renamed it, emailed about it).
+- A changed deal amount: set `DEAL_AMOUNT_MODE=report`, then set the deal's amount back to `amount_before` from `deal_amount_changes` or the download. With the rule still on, the next run sets it to the quote amount again.
+
+The service has no command for any of the three; they are done in HubSpot, by hand or by import, from the download.
+
+**The workflows a created parts deal sets off** (from the workflow audit of 2026-12-15; `partsDeal.sideEffects` in the mapping):
+
+| Workflow | Effect |
+| --- | --- |
+| 1695293054, Parts Deal Age 90+ Days > Deal Stage = Closed Lost | Closes the deal as Closed Lost (reason L18) once it is 90 days old, unless it is Closed Won. Age counts from the day the deal is created |
+| 1744251267, Deal = Closed Lost > Update Epicor Quote Status to Lost | After that, sets Closed Lost = Yes on the quote |
+| 1632151885, Stage Based Close Date Alert | Emails one user 7 days later if the close date has not been updated |
+| 1632139168, Close Date (Deals) Monitoring | Emails one user when the close date passes |
+| 560066058, Update Deal Name | Renames the deal to the company's name and moves the old name to Deal Short Name |
+
+Created in one go, the backlog would send one alert email per deal from each of the two alert workflows and be closed as lost on one day 90 days later. `partsDeal.maxPerRun` (500) spreads the creates over runs, not over days. The workflow that creates parts deals itself (1667232532) takes a quote once, when it is flagged, and is not set off by a deal; the service never creates a deal for a quote created on or after the backlog day, so the two do not overlap.
+
+**Deploying this change (migration 010).** The pre-deploy step applies `010_archive_parts_deals_amounts.sql`: the three log tables, and the open rows of `deal_amount_holds` closed as `superseded`. No existing row of any other table changes. After the deploy:
+
+- The first run copies every Epicor Quote, Epicor Quote Line Item, Epicor Task and Deal in full once, because the properties the new steps read (`quoted`, `line_item_id`, `task_id`, the confidence properties, the quote's `name` and `hubspot_owner_id`) were not copied before. About as long as the 24-hourly refresh.
+- Nothing is archived, created or changed by it, in a dry-run service and in a live one.
+- Link health changes for the records the new rules cover. Orphan lines and tasks that qualify move from "Fix in Epicor" to "Needs decision" with the owner PatchOps ("would be archived"), or to "Next run" while they are inside the grace period. Backlog quotes in scope move from "Fix in HubSpot" ("create the deal for this quote") to "Needs decision" with the owner PatchOps ("a parts deal would be created"). The percentages do not change: these records were not healthy before and are not now.
+- The page "Deal amount changes held" is gone, with the guard. Its address leads to the new deal amount list. Changes that were held or released and not yet applied are closed; the deals are now on the deal amount list as "Would be set", like every other deal that differs.
+- `reconcile --deal-amounts` is refused (exit code 2). Nothing replaces it: with the rule switched on, every run does what the catch-up did.
+- The mapping settings of the earlier deal amount rule (`skipClosedDeals`, `requireNewLines`, `guard` and the rest) are no longer read.
 
 ## The one-time contact cleanup (Item B2): switched off
 

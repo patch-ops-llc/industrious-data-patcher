@@ -151,6 +151,13 @@ form + .hint { margin-top: 18px; }
 .error-text { color: var(--bad); overflow-wrap: anywhere; }
 .deal-line { margin: 14px 0 0; }
 .deal-line + .deal-line { margin-top: 4px; }
+.checks-title { margin: 26px 0 0; }
+.checks { margin: 10px 0 0; padding: 0; list-style: none; }
+.checks li { padding: 12px 0; border-top: 1px solid var(--line, #e3e4e6); }
+.checks li:first-child { border-top: 0; }
+.check-name { margin: 0; font-weight: 700; }
+.check-name .badge { margin-left: 8px; }
+.checks .hint { margin: 4px 0 0; }
 
 /* ---- last run ------------------------------------------------------------- */
 
@@ -365,6 +372,10 @@ td .sub code { font-size: 12px; }
 
 table.records td { vertical-align: top; }
 table.records td.detail { overflow-wrap: anywhere; }
+/* The lists of the checks and write rules have many columns: the table keeps a workable width and scrolls sideways in its card. */
+table.steps { min-width: 1500px; }
+table.steps td.detail { min-width: 220px; overflow-wrap: break-word; }
+table.steps td[data-label="Owner"], table.steps td[data-label="Result"] { min-width: 110px; }
 table.records td:not(.act) .sub { white-space: nowrap; }
 table.holds, table.candidates { font-size: 13.5px; }
 table.holds th, table.candidates th { white-space: normal; }
@@ -469,6 +480,7 @@ body.dark { background: var(--ink) url("/assets/gear.svg") no-repeat right -190p
   table.records td[data-label] { display: block; padding: 5px 0; text-align: left; }
   table.records td[data-label]::before { display: block; }
   table.records td.act { margin-top: 6px; padding-top: 10px; border-top: 1px solid var(--line); }
+  table.steps, table.steps td.detail, table.steps td[data-label="Owner"], table.steps td[data-label="Result"] { min-width: 0; }
   table.records td:first-child { padding-bottom: 10px; }
   .review-pair th:first-child { width: auto; }
 

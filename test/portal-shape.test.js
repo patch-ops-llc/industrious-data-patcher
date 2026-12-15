@@ -20,9 +20,6 @@ function family(fake, { quote, customerUid, customerNumber, deal = true, amount 
   return ids;
 }
 
-// Updates that set a deal amount. The quote number written onto a deal is a separate update (test/deal-quote-number.test.js).
-const amountWrites = (fake) => fake.writes.filter((w) => w.kind === 'update' && w.inputs.some((input) => 'amount' in input.properties));
-
 test('the shipped mapping is ready for Items B1 and B3, links quotes to Epicor Contacts add-only, and keeps the contact cleanup switched off', () => {
   const mapping = loadMapping(SHIPPED_MAPPING_FILE);
   assert.doesNotThrow(() => assertValidMapping(mapping));
@@ -35,15 +32,13 @@ test('the shipped mapping is ready for Items B1 and B3, links quotes to Epicor C
     ['ic_codes_to_company', true],
     ['quote_to_epicor_contact', true],
   ]);
+  // The four checks and write rules are on, and every one that writes ships report-only (test/orphan-archive.test.js, test/parts-deals.test.js, test/confidence-check.test.js, test/deal-amount.test.js).
   assert.equal(mapping.dealAmount.enabled, true);
-  assert.equal(mapping.dealAmount.skipClosedDeals, true);
-  assert.equal(mapping.dealAmount.requireNewLines, true);
-  assert.equal(mapping.dealAmount.newLinesWindowMinutes, 120);
-  assert.equal(mapping.dealAmount.guard.holdPercentChange, true);
-  assert.equal(mapping.dealAmount.guard.percentChangeThreshold, 50);
-  assert.equal(mapping.dealAmount.requireOneToOne, true);
-  assert.equal(mapping.dealAmount.backfillInFullRun, false);
-  assert.equal(mapping.dealAmount.backlogLinkedLines, 'update_deals');
+  assert.deepEqual(
+    [mapping.dealAmount.mode, mapping.orphanArchive.lines.mode, mapping.orphanArchive.tasks.mode, mapping.partsDeal.mode],
+    ['report', 'report', 'report', 'report'],
+  );
+  assert.equal(mapping.confidenceCheck.enabled, true);
   assert.equal(mapping.contactCleanup.standardContacts.enabled, false);
   const byQuoteNumber = mapping.rules.find((r) => r.id === 'header_to_deal_by_quote_number');
   assert.equal(byQuoteNumber.onMultipleTargets, 'skip');
@@ -380,207 +375,6 @@ test('portal shape: a quote already associated to a different company gets the m
   }
 });
 
-test('portal shape: B3 follows the rollup amount on the quote after a late line is linked; the amount of a closed deal is never changed', async () => {
-  const h = await makePortalHarness();
-  const { fake } = h;
-  const ids = family(fake, { quote: '300', customerUid: '70', customerNumber: '80', amount: '1000' });
-  const won = family(fake, { quote: '301', customerUid: '77', customerNumber: '87', amount: '2000' });
-  fake.updateRecord(P.deal, won.deal, { hs_is_closed: 'true' });
-  fake.advance(10);
-  await executeRun(h.ctx(), { mode: 'incremental' });
-
-  // Steady state: a line for each quote arrives from Jitterbit without its association.
-  fake.advance(60);
-  const late = fake.addRecord(P.line, { quote_number: '300', quote_line: '2' });
-  const lateWon = fake.addRecord(P.line, { quote_number: '301', quote_line: '2' });
-  fake.advance(10);
-  const first = await executeRun(h.ctx(), { mode: 'incremental' });
-  assert.equal(h.rule(first, 'lines_to_header').created, 2);
-  assert.deepEqual(fake.associated(P.line, late, P.quote), [ids.quote]);
-  // Associations are still added on a quote whose deal is closed.
-  assert.deepEqual(fake.associated(P.line, lateWon, P.quote), [won.quote]);
-  assert.equal(first.dealAmount.updated, 0);
-
-  // HubSpot recalculates the rollups once the lines are associated.
-  fake.record(P.quote, ids.quote).properties.amount = '1450';
-  fake.record(P.quote, won.quote).properties.amount = '2600';
-  fake.advance(30);
-  const second = await executeRun(h.ctx(), { mode: 'incremental' });
-  assert.equal(second.status, 'ok');
-  assert.equal(second.dealAmount.updated, 1);
-  assert.deepEqual(second.dealAmount.changes, [{ dealId: ids.deal, headerId: ids.quote, from: '1000', to: '1450' }]);
-  assert.equal(fake.record(P.deal, ids.deal).properties.amount, '1450');
-  assert.equal(second.dealAmount.skipped.deal_closed, 1);
-  assert.deepEqual(second.dealAmount.closedSkipped, [{ dealId: won.deal, headerId: won.quote, from: '2000', to: '2600' }]);
-  assert.equal(second.dealAmount.heldCount, 0);
-  assert.equal(fake.record(P.deal, won.deal).properties.amount, '2000');
-  const md = renderRunMarkdown(second);
-  assert.match(md, /Closed deals are never changed \(dealAmount\.skipClosedDeals\)\. 1 deal amount change\(s\) were left alone for that reason; they are in the deal amounts CSV\./);
-  const csv = fs.readFileSync(writeRunReport(h.outputDir, second).dealChanges, 'utf8').trim().split('\n');
-  assert.ok(csv.includes(`${won.deal},${won.quote},2000,2600,skipped: deal is closed,`));
-  assert.equal(amountWrites(fake).length, 1);
-
-  // The skipped change is not carried over, and reopening the deal later does not bring it back.
-  fake.advance(30);
-  fake.updateRecord(P.deal, won.deal, { hs_is_closed: 'false' });
-  fake.advance(10);
-  const later = await executeRun(h.ctx(), { mode: 'incremental' });
-  assert.equal(later.dealAmount.updated, 0);
-  assert.equal(fake.record(P.deal, won.deal).properties.amount, '2000');
-  await h.cleanup();
-});
-
-test('portal shape: with skipClosedDeals switched off, a closed deal follows its quote like an open one', async () => {
-  const h = await makePortalHarness({ mutateMapping: (m) => { m.dealAmount.skipClosedDeals = false; } });
-  const { fake } = h;
-  const won = family(fake, { quote: '302', customerUid: '78', customerNumber: '88', amount: '2000' });
-  fake.updateRecord(P.deal, won.deal, { hs_is_closed: 'true' });
-  fake.advance(10);
-  await executeRun(h.ctx(), { mode: 'incremental' });
-  fake.advance(60);
-  fake.addRecord(P.line, { quote_number: '302', quote_line: '2' });
-  fake.advance(10);
-  await executeRun(h.ctx(), { mode: 'incremental' });
-  fake.record(P.quote, won.quote).properties.amount = '2600';
-  fake.advance(30);
-  const run = await executeRun(h.ctx(), { mode: 'incremental' });
-  assert.equal(run.dealAmount.updated, 1);
-  assert.equal(run.dealAmount.skipped.deal_closed, 0);
-  assert.equal(fake.record(P.deal, won.deal).properties.amount, '2600');
-  await h.cleanup();
-});
-
-test('portal shape: when reconcile links orphaned lines and the quote amount changes, the deal is updated like any other amount change; existing amount mismatches stay untouched, also when their quote changes amount without a new line', async () => {
-  const h = await makePortalHarness();
-  const { fake } = h;
-  // Backlog: a line that was never associated, on a quote whose deal is associated.
-  const backlog = family(fake, { quote: '310', customerUid: '71', customerNumber: '81', amount: '1000' });
-  fake.associate(P.quote, backlog.quote, P.deal, backlog.deal, 99);
-  const orphan = fake.addRecord(P.line, { quote_number: '310', quote_line: '2' });
-  // An existing mismatch between quote and deal amount, with nothing waiting to be linked.
-  const mismatch = family(fake, { quote: '311', customerUid: '72', customerNumber: '82', amount: '500' });
-  fake.updateRecord(P.deal, mismatch.deal, { amount: '750' });
-  fake.associate(P.quote, mismatch.quote, P.deal, mismatch.deal, 99);
-  fake.advance(60 * 24 * 60);
-
-  // The dry run cannot know the amount HubSpot will calculate once the line is linked, and says so.
-  const dry = await executeRun(h.ctx({ dryRun: true }), { mode: 'full' });
-  assert.equal(dry.dealAmount.planned, 0);
-  assert.equal(dry.dealAmount.headersWithLinesLinked, 1);
-  assert.match(renderRunMarkdown(dry), /1 quote header\(s\) would have lines linked by a live run\. HubSpot recalculates a header's amount after its lines are linked, and the next run that sees the new amount sets the deal to it\./);
-  assert.equal(fake.writes.length, 0);
-
-  const reconcile = await executeRun(h.ctx(), { mode: 'full' });
-  assert.equal(reconcile.status, 'ok');
-  assert.equal(h.rule(reconcile, 'lines_to_header').created, 1);
-  assert.deepEqual(fake.associated(P.line, orphan, P.quote), [backlog.quote]);
-  assert.equal(reconcile.dealAmount.backlog, false);
-  assert.equal(reconcile.dealAmount.backfill, false);
-  assert.equal(reconcile.dealAmount.updated, 0);
-  assert.match(renderRunMarkdown(reconcile), /1 quote header\(s\) had lines linked in this run\./);
-
-  // HubSpot recalculates the rollup; the next scheduled run moves the deal.
-  fake.record(P.quote, backlog.quote).properties.amount = '1450';
-  fake.advance(30);
-  const next = await executeRun(h.ctx(), { mode: 'incremental' });
-  assert.equal(next.dealAmount.updated, 1);
-  assert.deepEqual(next.dealAmount.changes, [{ dealId: backlog.deal, headerId: backlog.quote, from: '1000', to: '1450' }]);
-  assert.equal(fake.record(P.deal, backlog.deal).properties.amount, '1450');
-
-  // The existing mismatch is left alone by scheduled runs and by another reconcile.
-  for (const mode of ['incremental', 'full', 'incremental']) {
-    fake.advance(30);
-    const run = await executeRun(h.ctx(), { mode });
-    assert.equal(run.dealAmount.updated, 0);
-  }
-  assert.equal(fake.record(P.deal, mismatch.deal).properties.amount, '750');
-  assert.equal(amountWrites(fake).length, 1);
-
-  // Also when its quote changes amount without gaining a line: the new amount is recorded, the deal left alone.
-  fake.advance(30);
-  fake.updateRecord(P.quote, mismatch.quote, { amount: '600' });
-  fake.advance(10);
-  const requote = await executeRun(h.ctx(), { mode: 'incremental' });
-  assert.equal(requote.dealAmount.headersWithAmountChange, 1);
-  assert.equal(requote.dealAmount.headersChangedWithoutNewLines, 1);
-  assert.equal(requote.dealAmount.updated, 0);
-  assert.equal(fake.record(P.deal, mismatch.deal).properties.amount, '750');
-  assert.match(renderRunMarkdown(requote), /1 quote header\(s\) changed amount without gaining a line; the new amount was recorded and the deal left alone\./);
-  fake.advance(30);
-  assert.equal((await executeRun(h.ctx(), { mode: 'incremental' })).dealAmount.headersWithAmountChange, 0);
-
-  // Until the quote gains a line: then the deal follows the quote amount.
-  fake.advance(30);
-  fake.addRecord(P.line, { quote_number: '311', quote_line: '2' });
-  fake.advance(10);
-  const linked = await executeRun(h.ctx(), { mode: 'incremental' });
-  assert.equal(h.rule(linked, 'lines_to_header').created, 1);
-  assert.equal(linked.dealAmount.updated, 0);
-  fake.record(P.quote, mismatch.quote).properties.amount = '650';
-  fake.advance(30);
-  const follow = await executeRun(h.ctx(), { mode: 'incremental' });
-  assert.equal(follow.dealAmount.updated, 1);
-  assert.deepEqual(follow.dealAmount.changes, [{ dealId: mismatch.deal, headerId: mismatch.quote, from: '750', to: '650' }]);
-  assert.equal(fake.record(P.deal, mismatch.deal).properties.amount, '650');
-  await h.cleanup();
-});
-
-test('portal shape: Item B3 only acts on one quote with one deal: a quote given a second deal by its quote number, and a deal that gains a second quote, are skipped and counted', async () => {
-  const h = await makePortalHarness();
-  const { fake } = h;
-  // One deal through the deal ID; the quote number is typed on another deal. A line is waiting to be linked.
-  const two = family(fake, { quote: '320', customerUid: '73', customerNumber: '83', amount: '1000' });
-  fake.associate(P.quote, two.quote, P.deal, two.deal, 99);
-  const second = fake.addRecord(P.deal, { quote_num: '320', amount: '40' });
-  fake.addRecord(P.line, { quote_number: '320', quote_line: '2' });
-  // No deal until its number is found on one. A line is waiting to be linked.
-  const gained = family(fake, { quote: '321', customerUid: '74', customerNumber: '84', amount: '200', deal: false });
-  const gainedDeal = fake.addRecord(P.deal, { quote_num: '321', amount: '190' });
-  fake.addRecord(P.line, { quote_number: '321', quote_line: '2' });
-  // One quote with one deal, until that deal also turns out to carry another quote's number.
-  const shared = family(fake, { quote: '322', customerUid: '75', customerNumber: '85', amount: '700' });
-  fake.associate(P.quote, shared.quote, P.deal, shared.deal, 99);
-  const other = family(fake, { quote: '323', customerUid: '76', customerNumber: '86', amount: '300' });
-  fake.associate(P.quote, other.quote, P.deal, other.deal, 99);
-  fake.updateRecord(P.deal, shared.deal, { quote_num: '323' });
-  fake.addRecord(P.line, { quote_number: '322', quote_line: '2' });
-  fake.advance(60);
-
-  const reconcile = await executeRun(h.ctx(), { mode: 'full' });
-  assert.equal(reconcile.status, 'ok');
-  assert.equal(h.rule(reconcile, 'header_to_deal_by_quote_number').created, 3);
-  assert.equal(h.rule(reconcile, 'header_to_deal_by_quote_number').addedAlongsideOther, 2);
-  assert.deepEqual(fake.associated(P.quote, two.quote, P.deal).sort(), [two.deal, second].sort());
-  assert.deepEqual(fake.associated(P.quote, gained.quote, P.deal), [gainedDeal]);
-  assert.deepEqual(fake.associated(P.deal, shared.deal, P.quote).sort(), [shared.quote, other.quote].sort());
-  assert.equal(reconcile.dealAmount.updated, 0);
-
-  // HubSpot recalculates the three quotes that gained a line.
-  fake.record(P.quote, two.quote).properties.amount = '1300';
-  fake.record(P.quote, gained.quote).properties.amount = '260';
-  fake.record(P.quote, shared.quote).properties.amount = '710';
-  fake.advance(40);
-  const next = await executeRun(h.ctx(), { mode: 'incremental' });
-  assert.equal(next.dealAmount.headersWithAmountChange, 3);
-  assert.equal(next.dealAmount.updated, 1);
-  assert.equal(next.dealAmount.skipped.header_has_multiple_deals, 1);
-  assert.equal(next.dealAmount.skipped.deal_has_multiple_headers, 1);
-  assert.deepEqual(next.dealAmount.changes, [{ dealId: gainedDeal, headerId: gained.quote, from: '190', to: '260' }]);
-  assert.equal(fake.record(P.deal, two.deal).properties.amount, '1000');
-  assert.equal(fake.record(P.deal, second).properties.amount, '40');
-  assert.equal(fake.record(P.deal, shared.deal).properties.amount, '700');
-  const markdown = renderRunMarkdown(next);
-  assert.match(markdown, /- header_has_multiple_deals: 1/);
-  assert.match(markdown, /- deal_has_multiple_headers: 1/);
-
-  // A skipped change is not carried over to later runs.
-  fake.advance(30);
-  const later = await executeRun(h.ctx(), { mode: 'incremental' });
-  assert.equal(later.dealAmount.headersWithAmountChange, 0);
-  assert.equal(amountWrites(fake).length, 1);
-  await h.cleanup();
-});
-
 /** The one-time contact cleanup is shipped switched off; these tests switch it on to keep it working should the decision change. */
 function withCleanup(m) {
   m.contactCleanup.enabled = true;
@@ -767,10 +561,10 @@ test('nothing but HubSpot is ever contacted: every request of a full cycle goes 
   fake.advance(10);
   const ctx = h.ctx({ clientOptions: { fetchImpl: spy } });
   await executeRun(ctx, { mode: 'incremental' });
-  await executeRun(ctx, { mode: 'full', dealAmounts: true });
+  await executeRun(ctx, { mode: 'full' });
   await runPreflight(ctx);
   assert.ok(fake.requests.length > 20);
   assert.deepEqual([...hosts], ['fake.hubspot.test']);
-  for (const p of paths) assert.match(p, /^(crm\/(objects|associations|properties)|crm-object-schemas\/)/);
+  for (const p of paths) assert.match(p, /^(crm\/(objects|associations|properties|pipelines)|crm-object-schemas\/)/);
   await h.cleanup();
 });

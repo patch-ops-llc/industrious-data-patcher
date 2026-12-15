@@ -1,4 +1,4 @@
-import { enabledRules, isPlaceholder } from './config.js';
+import { dealAmountMode, enabledRules, isPlaceholder, orphanArchivePolicy, partsDealPolicy } from './config.js';
 import { displayPropertyNames, resolveDisplay } from './engine/display.js';
 
 const STANDARD_OBJECTS = new Set(['contacts', 'contact', 'companies', 'company', 'deals', 'deal', '0-1', '0-2', '0-3']);
@@ -31,12 +31,25 @@ export async function runPreflight(ctx) {
       needed.add(`${rule.to}.${pair.to}`);
     }
   }
-  if (mapping.dealAmount.enabled) {
+  if (dealAmountMode(mapping, ctx.settings)) {
     used.add(mapping.dealAmount.header);
     used.add(mapping.dealAmount.deal);
     needed.add(`${mapping.dealAmount.header}.amount`);
     needed.add(`${mapping.dealAmount.deal}.amount`);
-    if (mapping.dealAmount.skipClosedDeals) needed.add(`${mapping.dealAmount.deal}.isClosed`);
+    needed.add(`${mapping.dealAmount.deal}.isClosed`);
+  }
+  const parts = partsDealPolicy(mapping, ctx.settings);
+  if (parts) {
+    const cfg = mapping.partsDeal;
+    needed.add(`${cfg.header}.quoteNumber`);
+    needed.add(`${cfg.deal}.quoteNumber`);
+    needed.add(`${cfg.header}.${cfg.partsFlag.property}`);
+    needed.add(`${cfg.line}.${cfg.partsLine.property}`);
+  }
+  const confidence = mapping.confidenceCheck?.enabled ? mapping.confidenceCheck : null;
+  if (confidence) {
+    needed.add(`${confidence.line}.${confidence.lineProperty}`);
+    needed.add(`${confidence.deal}.${confidence.dealProperty}`);
   }
 
   let schemas = null;
@@ -117,6 +130,39 @@ export async function runPreflight(ctx) {
     } else {
       const found = labels.some((l) => l.typeId === rule.association.typeId && l.category === rule.association.category);
       add(`association for ${rule.id}: type ${rule.association.typeId}`, found, found ? '' : `not found in this direction. Available: ${available || 'none'}`);
+    }
+  }
+
+  // Orphan archive: the flag that says a line is not quoted. Without it no line is archived.
+  for (const target of orphanArchivePolicy(mapping, ctx.settings)?.targets || []) {
+    if (target.flagMissing) add(`orphan archive, ${target.id}: the flag in archiveWhen`, false, 'not filled in: no record of this kind would be archived');
+  }
+
+  // Parts deals: the pipeline and stage a created deal goes into, and the association types it is created with.
+  if (parts) {
+    const dealType = mapping.objects[mapping.partsDeal.deal]?.objectType;
+    if (parts.undecided) {
+      add('parts deals: pipeline and stage', true, 'not chosen yet (PARTS_DEAL_PIPELINE, PARTS_DEAL_STAGE or partsDeal.dealProperties): nothing is created until both are set');
+    } else {
+      try {
+        const pipeline = (await api.pipelines(dealType)).find((p) => String(p.id) === String(parts.pipeline));
+        const stage = pipeline?.stages?.find((s) => String(s.id) === String(parts.dealstage));
+        add(`parts deals: pipeline ${parts.pipeline}`, Boolean(pipeline), pipeline ? `"${pipeline.label}"` : 'no such deal pipeline');
+        if (pipeline) add(`parts deals: stage ${parts.dealstage}`, Boolean(stage), stage ? `"${stage.label}"` : `no such stage in "${pipeline.label}"`);
+      } catch (err) {
+        add('parts deals: pipeline and stage', false, message(err));
+      }
+    }
+    for (const [name, assoc] of Object.entries(mapping.partsDeal.associations)) {
+      if (!assoc) continue;
+      const to = mapping.objects[name === 'quote' ? mapping.partsDeal.header : assoc.object]?.objectType;
+      try {
+        const labels = await api.associationLabels(dealType, to);
+        const found = labels.some((l) => l.typeId === assoc.typeId && l.category === assoc.category);
+        add(`parts deals: association to ${name}, type ${assoc.typeId}`, found, found ? '' : `not found from the deal. Available: ${labels.map((l) => `${l.typeId} (${l.category})`).join('; ') || 'none'}`);
+      } catch (err) {
+        add(`parts deals: association to ${name}`, false, message(err));
+      }
     }
   }
 

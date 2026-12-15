@@ -3,13 +3,11 @@ import fs from 'node:fs';
 import http from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { sendTestAlert } from '../alerts.js';
-import { MAX_EMAIL_RECIPIENTS, parseEmailList } from '../config.js';
+import { DEAL_AMOUNT_LIST, MAX_EMAIL_RECIPIENTS, parseEmailList } from '../config.js';
 import {
-  appliedDealAmountReleases,
-  cancelDealAmountRelease,
   clearAdminPassword,
-  dealAmountHoldCounts,
-  dealAmountHoldsList,
+  dealAmountChangeCount,
+  dealAmountChanges,
   dealQuoteNumberWriteCount,
   dealQuoteNumberWrites,
   getAdminPassword,
@@ -19,7 +17,10 @@ import {
   lastRun,
   openReviewCounts,
   openReviewReasonCounts,
-  releaseDealAmountHolds,
+  partsDealsCreated,
+  partsDealsCreatedCount,
+  recordArchiveCounts,
+  recordArchives,
   reviewItemsList,
   reviewItemsOfLine,
   reviewItemsOfRule,
@@ -29,24 +30,25 @@ import {
   saveScheduleSettings,
 } from '../db/store.js';
 import { bucketOf, BUCKETS } from '../linkReasons.js';
-import { DEAL_QUOTE_NUMBER_LIST, recordUrl, REVIEW_STATUSES, reviewCatalog } from '../review.js';
+import { DEAL_QUOTE_NUMBER_LIST, REVIEW_STATUSES, reviewCatalog } from '../review.js';
 import { effectiveSchedule, intervalChoices, intervalLabel } from '../schedule.js';
 import { hashPassword, verifyPassword } from './password.js';
+import { stepTexts } from '../steps.js';
 import {
-  DEAL_AMOUNT_REASON_CSV_HEAD,
-  dealAmountReasonCsv,
-  dealAmountsPage,
+  archiveLogCsvRows,
+  dealAmountLogCsvRows,
   dealQuoteNumberCsvRows,
   dealQuoteNumbersPage,
   dealQuoteNumberWrittenCsvRows,
-  holdReasons,
   lineCsvRows,
   linePage,
+  partsDealLogCsvRows,
   quoteContactCsvRows,
   recordsCsvRows,
   recordsPage,
-  releaseConfirmPage,
   reviewPage,
+  stepListCsvRows,
+  stepListPage,
 } from './reviewViews.js';
 import { dashboardPage, loginPage, messagePage } from './views.js';
 
@@ -57,11 +59,10 @@ import { dashboardPage, loginPage, messagePage } from './views.js';
  * interval, send a test alert, show the last run's status, change its own
  * password, pause the schedule or pick its interval from a fixed list, and
  * start a run now ("Sync now"). Under Review it lists the records a run held
- * for review or could not match, the deal amount changes the guard holds and
- * the deals whose quote number was not written, read from the staging
- * database, and a held deal amount change can be
- * released there: that is recorded in the staging database, and the service's
- * next run applies it.
+ * for review or could not match, the deals whose quote number was not
+ * written, and what the steps beyond linking found (orphan lines and tasks,
+ * parts deals, confidence, deal amounts), all read from the staging database.
+ * Nothing under Review can be changed.
  *
  * This module does not import the HubSpot client or the run engine. The one
  * way it reaches HubSpot is by asking the service's scheduler, handed in as
@@ -87,9 +88,6 @@ const MAX_FAILED_LOGINS = 10;
 const TEST_COOLDOWN_MS = 20_000;
 const MAX_SESSIONS = 100;
 const REVIEW_PAGE_SIZE = 100;
-// As many held changes as one page lists can be released in one go.
-const MAX_RELEASE = REVIEW_PAGE_SIZE;
-const HOLD_ID = /^\d{1,18}$/;
 
 const file = (name) => fs.readFileSync(fileURLToPath(new URL(name, import.meta.url)));
 const DAY_SECONDS = 86_400;
@@ -324,7 +322,7 @@ export function createAdminServer({ db, settings, alerter, logger, runs = null, 
     // What waits besides the links: held deal amount changes and deals whose quote number was not written.
     const waiting = catalog
       ? {
-        dealAmounts: catalog.dealAmount ? (await dealAmountHoldCounts(db)).open : 0,
+        dealAmounts: heldDealAmounts(stepListCounts(await openReviewCounts(db))),
         dealQuoteNumbers: catalog.dealQuoteNumber ? quoteNumberHoldCounts(await openReviewCounts(db)).total : 0,
       }
       : null;
@@ -393,16 +391,96 @@ export function createAdminServer({ db, settings, alerter, logger, runs = null, 
     return sendCsv(res, 'deal-quote-numbers-written', dealQuoteNumberWrittenCsvRows(catalog, await dealQuoteNumberWrites(db)));
   }
 
+  /** The open items of the steps' lists, counted: { listId: { status: records } }. */
+  function stepListCounts(counts) {
+    const out = {};
+    for (const list of catalog.lists) out[list.id] = {};
+    for (const c of counts) if (out[c.ruleId]) out[c.ruleId][c.status] = c.count;
+    return out;
+  }
+
+  /** The deals whose amount is held for a decision, out of the counted lists. */
+  function heldDealAmounts(listCounts) {
+    let held = 0;
+    for (const list of catalog.lists) for (const status of list.decisions || []) held += listCounts[list.id]?.[status] || 0;
+    return held;
+  }
+
+  /** How many rows each log download has: { logId: rows }. */
+  async function logCounts() {
+    const out = {};
+    const archived = catalog.orphans.length ? await recordArchiveCounts(db) : {};
+    for (const target of catalog.orphans) out[target.log.id] = archived[target.objectKey] || 0;
+    for (const list of catalog.lists) {
+      if (list.log?.id === 'parts-deals') out[list.log.id] = await partsDealsCreatedCount(db);
+      if (list.log?.id === 'deal-amounts') out[list.log.id] = await dealAmountChangeCount(db);
+    }
+    return out;
+  }
+
+  /** What the steps found in the last finished run, in words, or null before the first one. */
+  async function lastSteps() {
+    const health = await lastLinkHealth(db);
+    return health ? { texts: stepTexts(health.steps, health.dryRun), dryRun: health.dryRun, finishedAt: health.finishedAt } : null;
+  }
+
   async function renderReview(res, session) {
-    const [counts, reasonCounts, holds, asOf, written] = await Promise.all([
+    const [counts, reasonCounts, asOf, written, steps, logs] = await Promise.all([
       openReviewCounts(db),
       openReviewReasonCounts(db),
-      catalog.dealAmount ? dealAmountHoldCounts(db) : { open: 0, released: 0 },
       reviewListsAsOf(db),
       catalog.dealQuoteNumber ? dealQuoteNumberWriteCount(db) : 0,
+      lastSteps(),
+      logCounts(),
     ]);
     const quoteNumbers = { held: quoteNumberHoldCounts(counts).total, written };
-    return send(res, 200, reviewPage({ csrf: session.csrf, dryRun: settings.dryRun, catalog, reasonCounts, holds, asOf, quoteNumbers }));
+    return send(res, 200, reviewPage({ csrf: session.csrf, dryRun: settings.dryRun, catalog, reasonCounts, listCounts: stepListCounts(counts), steps, logs, asOf, quoteNumbers }));
+  }
+
+  /** The step list an address names, with the status it is narrowed to; null when it names none this service has. */
+  function stepListOf(url) {
+    const list = catalog.lists.find((l) => l.id === url.searchParams.get('list'));
+    if (!list) return null;
+    const status = url.searchParams.has('status') ? url.searchParams.get('status') : null;
+    if (status !== null && !Object.hasOwn(list.statuses, status)) return null;
+    return { list, status };
+  }
+
+  async function renderStepList(res, session, url) {
+    const named = stepListOf(url);
+    if (!named) return notFound(res);
+    const { list, status } = named;
+    const counts = stepListCounts(await openReviewCounts(db))[list.id];
+    const total = status ? counts[status] || 0 : Object.values(counts).reduce((sum, n) => sum + n, 0);
+    const pageCount = Math.ceil(total / REVIEW_PAGE_SIZE);
+    const pageNumber = pageNumberOf(url.searchParams.get('page'), pageCount);
+    const page = { limit: REVIEW_PAGE_SIZE, offset: (pageNumber - 1) * REVIEW_PAGE_SIZE };
+    const [items, steps, logs] = await Promise.all([
+      status ? reviewItemsList(db, { ruleId: list.id, status, ...page }) : reviewItemsOfRule(db, { ruleId: list.id, ...page }),
+      lastSteps(),
+      list.log ? logCounts() : {},
+    ]);
+    const text = steps?.texts.find((step) => step.id === list.step)?.text ?? null;
+    return send(res, 200, stepListPage({ csrf: session.csrf, dryRun: settings.dryRun, catalog, list, status, counts, items, total, pageNumber, pageCount, pageSize: REVIEW_PAGE_SIZE, text, logCount: list.log ? logs[list.log.id] || 0 : 0 }));
+  }
+
+  async function downloadStepList(res, url) {
+    const named = stepListOf(url);
+    if (!named) return notFound(res);
+    const { list, status } = named;
+    const items = status ? await reviewItemsList(db, { ruleId: list.id, status }) : await reviewItemsOfRule(db, { ruleId: list.id });
+    return sendCsv(res, `review-${list.id.replace(/_/g, '-')}${status ? `-${status.replace(/_/g, '-')}` : ''}`, stepListCsvRows(catalog, list, items));
+  }
+
+  /** The logs of what the service wrote: records archived, deals created, deal amounts changed. */
+  async function downloadLog(res, url) {
+    const id = url.searchParams.get('log');
+    const target = catalog.orphans.find((t) => t.log.id === id);
+    if (target) return sendCsv(res, target.log.id, archiveLogCsvRows(catalog, target, await recordArchives(db)));
+    const list = catalog.lists.find((l) => l.log?.id === id);
+    if (list?.log.id === 'parts-deals') return sendCsv(res, 'parts-deals-created', partsDealLogCsvRows(catalog, list, await partsDealsCreated(db)));
+    if (list?.log.id === 'deal-amounts') return sendCsv(res, 'deal-amounts-changed', dealAmountLogCsvRows(catalog, list, await dealAmountChanges(db)));
+    return notFound(res);
   }
 
   /** The rule and status a list address names, or null when it names none this service has. */
@@ -481,102 +559,16 @@ export function createAdminServer({ db, settings, alerter, logger, runs = null, 
     return sendCsv(res, name, recordsCsvRows(catalog, rule, status, items));
   }
 
-  const holdQuery = (extra) => ({ headerKey: catalog.dealAmount.header.key, quoteNumberProperty: catalog.dealAmount.quoteNumberProperty, ...extra });
-
-  async function renderDealAmounts(res, session, { url = null, status = 200, notice = null, error = null } = {}) {
-    const counts = await dealAmountHoldCounts(db);
-    const pageCount = Math.ceil(counts.open / REVIEW_PAGE_SIZE);
-    const pageNumber = pageNumberOf(url?.searchParams.get('page'), pageCount);
-    const holds = await dealAmountHoldsList(db, holdQuery({ limit: REVIEW_PAGE_SIZE, offset: (pageNumber - 1) * REVIEW_PAGE_SIZE }));
-    const applied = await appliedDealAmountReleases(db, holdQuery({ limit: 20 }));
-    return send(res, status, dealAmountsPage({ csrf: session.csrf, dryRun: settings.dryRun, catalog, holds, applied, counts, pageNumber, pageCount, pageSize: REVIEW_PAGE_SIZE, notice, error }));
-  }
-
-  async function downloadDealAmounts(res) {
-    const { header, deal } = catalog.dealAmount;
-    const holds = await dealAmountHoldsList(db, holdQuery());
-    const rows = [['Deal ID', 'Deal link', 'Quote record ID', 'Quote link', 'Quote number', 'Deal amount now', 'Quote amount (not applied)', 'Why held', 'Held since', 'Released', ...DEAL_AMOUNT_REASON_CSV_HEAD]];
-    for (const hold of holds) {
-      rows.push([
-        hold.dealId, recordUrl(catalog.portalId, deal.objectType, hold.dealId) ?? '',
-        hold.headerId, recordUrl(catalog.portalId, header.objectType, hold.headerId) ?? '',
-        hold.quoteNumber, hold.from, hold.to, holdReasons(catalog, hold.reasons), hold.firstHeldAt, hold.releasedAt ?? '',
-        ...dealAmountReasonCsv(catalog, hold),
-      ]);
-    }
-    return sendCsv(res, 'held-deal-amounts', rows);
-  }
-
-  /** The step before a release: shows the chosen changes. Changes nothing. */
-  async function renderReleaseConfirm(res, session, url) {
-    let holds;
-    let missing = 0;
-    if (url.searchParams.get('all') === '1') {
-      holds = await dealAmountHoldsList(db, holdQuery({ waiting: true, limit: MAX_RELEASE }));
-    } else {
-      const ids = [...new Set(url.searchParams.getAll('hold').filter((id) => HOLD_ID.test(id)))].slice(0, MAX_RELEASE);
-      holds = ids.length ? await dealAmountHoldsList(db, holdQuery({ ids, waiting: true })) : [];
-      missing = ids.length - holds.length;
-    }
-    return send(res, 200, releaseConfirmPage({ csrf: session.csrf, dryRun: settings.dryRun, catalog, holds, notFound: missing }));
-  }
-
-  /**
-   * Releases the confirmed changes. Each one is released only while it is
-   * still held for the amount the confirmation page showed. This writes to the
-   * staging database; the deal is changed by the service's next live run.
-   */
-  async function handleRelease(req, res, session, form) {
-    const chosen = new Map();
-    for (const value of form.getAll('hold').slice(0, MAX_RELEASE * 2)) {
-      const at = value.indexOf(':');
-      const id = value.slice(0, at);
-      const amount = value.slice(at + 1);
-      if (at > 0 && HOLD_ID.test(id) && amount.length <= 40 && chosen.size < MAX_RELEASE) chosen.set(id, amount);
-    }
-    if (chosen.size === 0) return renderDealAmounts(res, session, { status: 400, error: 'Nothing was released: no change was chosen.' });
-    const released = await releaseDealAmountHolds(db, { items: [...chosen].map(([id, amount]) => ({ id, amount })), now: now() });
-    const left = chosen.size - released.length;
-    logger?.info('deal amount changes released on the admin page', { released: released.length, notReleased: left, dealIds: released.slice(0, 50).map((hold) => hold.dealId) });
-    return redirect(res, `/review/deal-amounts?notice=released&n=${released.length}&left=${left}`);
-  }
-
-  async function handleCancelRelease(req, res, session, form) {
-    const id = form.get('hold') || '';
-    if (!HOLD_ID.test(id)) return renderDealAmounts(res, session, { status: 400, error: 'Not cancelled: that is not a held change.' });
-    // A run reads the releases when it gets to the deal amounts; cancelling under it would not stop it.
-    if (runs?.status()?.running) {
-      return renderDealAmounts(res, session, { status: 409, error: 'Not cancelled: a run is in progress and may already be applying this release. Try again when it has finished.' });
-    }
-    const hold = await cancelDealAmountRelease(db, id);
-    if (!hold) return renderDealAmounts(res, session, { status: 409, error: 'Not cancelled: that change is no longer released. A run may have applied it already.' });
-    logger?.info('deal amount release cancelled on the admin page', { dealId: hold.dealId });
-    return redirect(res, '/review/deal-amounts?notice=release_cancelled');
-  }
-
-  function releaseNotice(url) {
-    const kind = url.searchParams.get('notice');
-    if (kind === 'release_cancelled') return { notice: 'Release cancelled. The change is held again.' };
-    if (kind !== 'released') return {};
-    const smallCount = (name) => (/^\d{1,6}$/.test(url.searchParams.get(name) || '') ? Number(url.searchParams.get(name)) : 0);
-    const released = smallCount('n');
-    const left = smallCount('left');
-    const applied = settings.dryRun ? 'The first live run applies' : 'The next run applies';
-    const notice = released ? `${released} deal amount ${released === 1 ? 'change' : 'changes'} released. ${applied} ${released === 1 ? 'it' : 'them'}.` : null;
-    const error = left ? `${left} ${left === 1 ? 'change was' : 'changes were'} not released: no longer held, already released, or the quote amount changed. Check the list.` : null;
-    return { notice, error };
-  }
-
   async function routeReviewGet(res, session, url) {
     const path = url.pathname;
     if (path === '/review') return renderReview(res, session);
     if (path === '/review/records') return renderRecords(res, session, url);
     if (path === '/review/records.csv') return downloadRecords(res, url);
-    if (catalog.dealAmount) {
-      if (path === '/review/deal-amounts') return renderDealAmounts(res, session, { url, ...releaseNotice(url) });
-      if (path === '/review/deal-amounts.csv') return downloadDealAmounts(res);
-      if (path === '/review/deal-amounts/release') return renderReleaseConfirm(res, session, url);
-    }
+    if (path === '/review/list') return renderStepList(res, session, url);
+    if (path === '/review/list.csv') return downloadStepList(res, url);
+    if (path === '/review/log.csv') return downloadLog(res, url);
+    // The address of the deal amounts page before it became one of the lists.
+    if (path === '/review/deal-amounts' && catalog.lists.some((list) => list.id === DEAL_AMOUNT_LIST)) return redirect(res, `/review/list?list=${DEAL_AMOUNT_LIST}`);
     if (catalog.dealQuoteNumber) {
       if (path === '/review/deal-quote-numbers') return renderDealQuoteNumbers(res, session, url);
       if (path === '/review/deal-quote-numbers.csv') return downloadDealQuoteNumbers(res);
@@ -754,8 +746,6 @@ export function createAdminServer({ db, settings, alerter, logger, runs = null, 
     if (path === '/password') return handleChangePassword(req, res, session, form);
     if (runs && path === '/run') return handleRunNow(req, res, session);
     if (runs && path === '/schedule') return handleSaveSchedule(req, res, session, form);
-    if (catalog?.dealAmount && path === '/review/deal-amounts/release') return handleRelease(req, res, session, form);
-    if (catalog?.dealAmount && path === '/review/deal-amounts/cancel') return handleCancelRelease(req, res, session, form);
     return notFound(res);
   }
 

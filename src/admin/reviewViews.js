@@ -1,15 +1,17 @@
 import { bucketOf, BUCKETS, describeReason } from '../linkReasons.js';
 import { DEAL_QUOTE_NUMBER_HOLDS, dealQuoteNumberHoldText, recordUrl } from '../review.js';
+import { PARTS_CLASS_TITLES } from '../steps.js';
 import { count, esc, plural, sections, shell, when } from './views.js';
 
 /**
  * The Review section of the admin page: the records that are not linked, each
  * once per line with its Link Health reason, who acts on it and what to do,
- * and the deal amount changes the guard holds. Everything here is read from
- * the staging database; the bucket, owner and action of a reason come from the
- * mapping (linkHealth), so they can change without a run. The one thing that can be changed is
- * releasing a held deal amount change, which is recorded in the staging
- * database and acted on by the service's next run.
+ * and the lists of the steps beyond linking: orphan lines and tasks, parts
+ * deals for quotes with no deal, confidence against the deal, and deal amounts
+ * that differ from the quote. Everything here is read from the staging
+ * database; the bucket, owner and action of a reason come from the mapping
+ * (linkHealth), so they can change without a run. Nothing can be changed
+ * here: whether a step writes is set by its mode, in the service's variables.
  */
 
 const REASONS = {
@@ -241,16 +243,6 @@ function difference(from, to) {
   return `${delta < 0 ? '&minus;' : '+'}${esc(shown)}`;
 }
 
-export function holdReasons(catalog, reasons) {
-  const guard = catalog.dealAmount?.guard || {};
-  const text = {
-    sets_deal_to_zero: 'Would set the deal amount to 0',
-    change_over_threshold: `Moves the deal amount by more than ${Number(guard.largeChangeThreshold).toLocaleString('en-US')}`,
-    change_over_percent: `Changes the deal amount by more than ${guard.percentChangeThreshold}%`,
-  };
-  return (Array.isArray(reasons) ? reasons : []).map((reason) => text[reason] ?? String(reason)).join('; ');
-}
-
 function notices(notice, error) {
   return `${notice ? `<p class="notice good" role="status">${esc(notice)}</p>\n` : ''}${error ? `<p class="notice bad" role="alert">${esc(error)}</p>\n` : ''}`;
 }
@@ -305,7 +297,7 @@ function bucketFilter(catalog, pair, totals, current) {
 }
 
 /** The Review overview: what is not healthy, per line and reason, each count a link to its list. */
-export function reviewPage({ csrf, dryRun, catalog, reasonCounts = [], holds, asOf, quoteNumbers = { held: 0, written: 0 }, notice = null, error = null }) {
+export function reviewPage({ csrf, dryRun, catalog, reasonCounts = [], listCounts = {}, steps = null, logs = {}, asOf, quoteNumbers = { held: 0, written: 0 }, notice = null, error = null }) {
   const totals = Object.fromEntries(BUCKETS.map((bucket) => [bucket, 0]));
   const pairs = catalog.pairs.map((pair) => {
     const reasons = lineReasons(pair, reasonCounts);
@@ -338,25 +330,15 @@ ${rows}
 <p class="stat-value">${count(value)}</p>
 <p class="stat-note">${note}</p>
 </div>`;
-  const waiting = holds.open - holds.released;
-  // Held deal amounts and deal quote numbers are counted with the records, under the bucket of their reason.
+  // Deal amounts that are held and deal quote numbers that were not written are counted with the records, under the bucket of their reason.
+  // What a step only proposes or monitors is not: it is on the step's own card.
   const others = Object.fromEntries(BUCKETS.map((bucket) => [bucket, 0]));
-  if (catalog.dealAmount) {
-    others[bucketOf(catalog.linkHealth, catalog.dealAmount.reasons.held)] += waiting;
-    others[bucketOf(catalog.linkHealth, catalog.dealAmount.reasons.released)] += holds.released;
+  for (const list of catalog.lists || []) {
+    for (const status of list.decisions || []) others[bucketOf(catalog.linkHealth, list.reasons?.[status])] += Number(listCounts[list.id]?.[status]) || 0;
   }
   if (catalog.dealQuoteNumber) others.needs_decision += quoteNumbers.held;
-  const note = (bucket, text) => (others[bucket] ? `${text}, and ${plural(others[bucket], 'held deal change', 'held deal changes')}` : text);
-  const dealCard = catalog.dealAmount
-    ? `<section class="card">
-<h2>Deal amount changes held</h2>
-<p class="muted">Changes to a deal amount that the service did not apply because they are unusually large or would set the deal to 0.</p>
-<p class="lead">${holds.open
-    ? `<strong>${plural(holds.open, 'change is', 'changes are')} held.</strong>${holds.released ? ` ${plural(holds.released, 'is', 'are')} released and will be applied by the next ${dryRun ? 'live ' : ''}run; ${count(waiting)} still ${waiting === 1 ? 'waits' : 'wait'} for a decision.` : ''}`
-    : 'No deal amount change is held.'}</p>
-<p class="actions"><a class="button" href="/review/deal-amounts">${holds.open ? 'Review and release' : 'Open the list'}</a></p>
-</section>`
-    : '';
+  const note = (bucket, text) => (others[bucket] ? `${text}, and ${plural(others[bucket], 'held deal', 'held deals')}` : text);
+  const checks = checksCard({ catalog, dryRun, listCounts, steps, logs, reasonCounts });
 
   const number = catalog.dealQuoteNumber;
   const quoteNumberCard = number
@@ -377,7 +359,7 @@ ${stat(esc(bucketLabel(catalog, 'fix_in_hubspot')), shown('fix_in_hubspot'), not
 ${stat(esc(bucketLabel(catalog, 'needs_decision')), shown('needs_decision'), note('needs_decision', 'records waiting for a decision'), shown('needs_decision') ? ' warn' : '')}
 ${stat(esc(bucketLabel(catalog, 'next_run')), shown('next_run'), note('next_run', 'records the service fixes itself'))}
 </div>
-${dealCard}
+${checks}
 ${quoteNumberCard}
 <section class="card">
 <h2>Associations</h2>
@@ -522,16 +504,6 @@ function quoteNumberReason(catalog, item) {
   });
 }
 
-/** Why a deal amount change is waiting, as a Link Health reason: held for a decision, or released and waiting for a run. */
-export function dealAmountReason(catalog, hold) {
-  const reasons = catalog.dealAmount.reasons || {};
-  return describeReason(catalog.linkHealth, hold.releasedAt ? reasons.released : reasons.held, { dealId: hold.dealId, quoteNumber: hold.quoteNumber, from: hold.from, to: hold.to });
-}
-
-/** The columns the CSV of the held deal amounts ends with, and their values for one change. */
-export const DEAL_AMOUNT_REASON_CSV_HEAD = REASON_CSV_HEAD;
-export const dealAmountReasonCsv = (catalog, hold) => reasonCsv(dealAmountReason(catalog, hold));
-
 /** The deals whose quote number the service did not write, with the reason. Nothing can be changed here. */
 export function dealQuoteNumbersPage({ csrf, dryRun, catalog, items, total, written, byReason = {}, pageNumber, pageCount, pageSize }) {
   const { header, deal, dealProperty, quoteProperty } = catalog.dealQuoteNumber;
@@ -591,83 +563,200 @@ export function dealQuoteNumberWrittenCsvRows(catalog, writes) {
   return rows;
 }
 
-const releaseEffect = (dryRun) => (dryRun
-  ? 'The service is in dry-run mode, so a release is recorded now and applied by the first live run.'
-  : 'The next run, scheduled or started with Sync now, then sets the deal amount in HubSpot.');
+const modeBadge = (mode) => (mode === null || mode === undefined
+  ? '<span class="badge info">Monitoring only</span>'
+  : mode === 'apply' ? '<span class="badge warn">Switched on</span>' : '<span class="badge info">Report only</span>');
 
-/** The deal amount changes the guard holds, with a way to release them. */
-export function dealAmountsPage({ csrf, dryRun, catalog, holds, applied = [], counts, pageNumber, pageCount, pageSize, notice = null, error = null }) {
-  const { header, deal } = catalog.dealAmount;
-  const hidden = `<input type="hidden" name="csrf" value="${esc(csrf)}">`;
-  const waiting = counts.open - counts.released;
-  const rows = holds.map((hold) => {
-    const state = hold.releasedAt
-      ? `<span class="badge good">Released</span><span class="sub">${esc(when(hold.releasedAt))}, waiting for the next ${dryRun ? 'live ' : ''}run</span><form method="post" action="/review/deal-amounts/cancel">${hidden}<input type="hidden" name="hold" value="${esc(hold.id)}"><button type="submit" class="quiet">Cancel release</button></form>`
-      : `<label class="check pick"><input type="checkbox" name="hold" value="${esc(hold.id)}" form="release"> Select</label>`;
-    return `<tr><td data-label="${esc(deal.label)}">${recordLink(catalog, deal, hold.dealId)}</td><td data-label="${esc(header.label)}">${recordLink(catalog, header, hold.headerId)}${hold.quoteNumber ? `<span class="sub">Quote ${esc(hold.quoteNumber)}</span>` : ''}</td><td class="num" data-label="Deal amount now">${money(hold.from)}</td><td class="num" data-label="Quote amount, not applied">${money(hold.to)}</td><td class="num" data-label="Difference">${difference(hold.from, hold.to)}</td><td data-label="Why held" class="detail">${esc(holdReasons(catalog, hold.reasons))}</td>${reasonCells(dealAmountReason(catalog, hold))}<td data-label="Held since" class="nowrap">${esc(when(hold.firstHeldAt))}</td><td data-label="Release" class="act">${state}</td></tr>`;
-  }).join('\n');
-  const done = applied.map((hold) => `<tr><td data-label="${esc(deal.label)}">${recordLink(catalog, deal, hold.dealId)}</td><td data-label="${esc(header.label)}">${recordLink(catalog, header, hold.headerId)}${hold.quoteNumber ? `<span class="sub">Quote ${esc(hold.quoteNumber)}</span>` : ''}</td><td class="num" data-label="Deal amount before">${money(hold.from)}</td><td class="num" data-label="Set to">${money(hold.releasedAmount)}</td><td data-label="Released" class="nowrap">${esc(when(hold.releasedAt))}</td><td data-label="Applied by a run" class="nowrap">${esc(when(hold.appliedAt))}</td></tr>`).join('\n');
-  const body = `${notices(notice, error)}${crumbs([{ href: '/review', label: 'Review' }, { label: 'Deal amount changes held' }])}
+/** The address of a step's list, narrowed to one status. */
+export function stepListUrl(listId, { status = null, csv = false } = {}) {
+  return `/review/list${csv ? '.csv' : ''}?list=${encodeURIComponent(listId)}${status ? `&status=${encodeURIComponent(status)}` : ''}`;
+}
+
+const logUrl = (id) => `/review/log.csv?log=${encodeURIComponent(id)}`;
+
+/**
+ * The steps beyond linking, on the Review overview: what each found in the
+ * last run, in the words of the run report, its mode, and its lists. steps is
+ * { texts: [{ id, title, mode, text }], dryRun, finishedAt } or null.
+ */
+function checksCard({ catalog, dryRun, listCounts, steps, logs, reasonCounts }) {
+  const lists = catalog.lists || [];
+  const orphans = catalog.orphans || [];
+  if (!lists.length && !orphans.length) return '';
+  const textOf = (id) => (steps?.texts || []).find((step) => step.id === id)?.text ?? null;
+  const found = (id) => (textOf(id) ? `<p class="hint">${esc(textOf(id))}</p>` : '<p class="hint">No run has reported on this yet.</p>');
+  const blocks = [];
+  for (const target of orphans) {
+    const pair = catalog.pairs.find((p) => p.id === target.pair);
+    const reasons = pair ? lineReasons(pair, reasonCounts) : {};
+    const links = Object.entries(target.reasons || {})
+      .filter(([, code]) => reasons[code] > 0)
+      .map(([, code]) => `<a href="${esc(lineUrl(target.pair, { reason: code }))}">${count(reasons[code])} ${esc(lowerFirst(describeReason(catalog.linkHealth, code, null).title))}</a>`);
+    const log = Number(logs[target.log.id]) || 0;
+    blocks.push(`<li><p class="check-name">${esc(target.title)} ${modeBadge(target.mode)}</p>
+${found(`orphan_${target.id}`)}
+<p class="actions">${links.length ? links.join(' &middot; ') : '<span class="muted">Nothing is on the list.</span>'}${log ? ` <a class="button secondary" href="${esc(logUrl(target.log.id))}">${esc(target.log.title)} (${count(log)})</a>` : ''}</p></li>`);
+  }
+  // A step with more than one list (confidence: quotes and lines) shows its text once.
+  const shown = new Set();
+  for (const list of lists) {
+    const counts = listCounts[list.id] || {};
+    const total = Object.values(counts).reduce((sum, n) => sum + n, 0);
+    const byStatus = Object.keys(list.statuses).filter((status) => counts[status] > 0)
+      .map((status) => `<a href="${esc(stepListUrl(list.id, { status }))}">${count(counts[status])} ${esc(list.statuses[status].toLowerCase())}</a>`);
+    const log = list.log ? Number(logs[list.log.id]) || 0 : 0;
+    const text = shown.has(list.step) ? '' : `\n${found(list.step)}`;
+    shown.add(list.step);
+    blocks.push(`<li><p class="check-name">${esc(list.title)} ${modeBadge(list.mode)}</p>${text}
+<p class="actions"><a class="button${total ? '' : ' secondary'}" href="${esc(stepListUrl(list.id))}">${total ? `Open the list (${count(total)})` : 'Open the list'}</a>${byStatus.length ? ` ${byStatus.join(' &middot; ')}` : ''}${log ? ` <a class="button secondary" href="${esc(logUrl(list.log.id))}">${esc(list.log.title)} (${count(log)})</a>` : ''}</p></li>`);
+  }
+  const asOf = steps?.finishedAt ? `The counts are as the run finished <span class="nowrap">${esc(when(steps.finishedAt))}</span> found them${steps.dryRun ? '; that was a dry run, which does not fill the lists' : ''}.` : '';
+  return `<section class="card" id="checks">
+<h2>Checks and write rules</h2>
+<p class="muted">What the service does besides linking. Each rule that writes has a mode of its own: in report-only mode it lists what it would do and writes nothing, in a live run as well. The mode is set in the service's variables${dryRun ? '; the service is in dry-run mode, so nothing is written whatever the modes say' : ''}. ${asOf}</p>
+<ul class="checks">
+${blocks.join('\n')}
+</ul>
+</section>`;
+}
+
+/** A title inside a sentence: its first letter in lower case, names such as HubSpot left as they are. */
+const lowerFirst = (text) => String(text).charAt(0).toLowerCase() + String(text).slice(1);
+
+/** The Link Health reason of a row of a step's list, with its action written out. */
+function stepReason(catalog, list, item) {
+  return describeReason(catalog.linkHealth, item.reason ?? list.reasons?.[item.status], {
+    ...(item.vars || {}),
+    id: item.id,
+    key: item.key,
+    fromLabel: list.record.label,
+    toLabel: list.other?.label,
+  });
+}
+
+function stepCell(catalog, column, item) {
+  const value = column.value(item);
+  if (column.kind === 'money') return Array.isArray(value) ? value.map(money).join('; ') : money(value);
+  if (column.kind === 'change') return Array.isArray(value) ? difference(value[0], value[1]) : '';
+  if (column.kind === 'when') return value ? esc(when(value)) : '<span class="muted">unknown</span>';
+  if (column.kind === 'records') {
+    const ids = Array.isArray(value) ? value : [];
+    return ids.length ? ids.map((id) => recordLink(catalog, column.object, id)).join(', ') : '<span class="muted">none</span>';
+  }
+  return blank(value);
+}
+
+function stepCsvCell(column, item) {
+  const value = column.value(item);
+  if (column.kind === 'change') {
+    const delta = Array.isArray(value) ? Math.round((Number(value[1]) - Number(value[0] || 0)) * 100) / 100 : NaN;
+    return Number.isFinite(delta) && String(value[1] ?? '').trim() !== '' ? delta : '';
+  }
+  if (column.kind === 'records') return (Array.isArray(value) ? value : []).join('; ');
+  if (Array.isArray(value)) return value.join('; ');
+  return value ?? '';
+}
+
+/** The links that narrow a step's list to one status. current is the status shown, or null for all of them. */
+function statusFilter(list, counts, current) {
+  const all = Object.values(counts).reduce((sum, n) => sum + n, 0);
+  const link = (href, text, on) => (on ? `<strong aria-current="true">${text}</strong>` : `<a href="${esc(href)}">${text}</a>`);
+  const parts = [link(stepListUrl(list.id), `All ${count(all)}`, current === null)];
+  for (const status of Object.keys(list.statuses)) {
+    if (!counts[status] && status !== current) continue;
+    parts.push(link(stepListUrl(list.id, { status }), `${esc(list.statuses[status])} ${count(counts[status] || 0)}`, status === current));
+  }
+  return `<p class="filters"><span class="filters-label">Show</span> ${parts.join(' ')}</p>`;
+}
+
+/**
+ * The list of one step: the quotes a parts deal would be created for, the
+ * confidence exceptions, or the deals whose amount differs from the quote.
+ * Read-only. counts is { status: records } for the whole list; text is what
+ * the last run reported for the step, or null.
+ */
+export function stepListPage({ csrf, dryRun, catalog, list, status = null, counts = {}, items, total, pageNumber, pageCount, pageSize, text = null, logCount = 0 }) {
+  const rows = items.map((item) => `<tr><td data-label="${esc(list.record.label)}">${recordLink(catalog, list.record, item.id)}</td><td data-label="Result">${esc(list.statuses[item.status] ?? item.status)}</td>${list.columns.map((column) => `<td data-label="${esc(column.label)}"${column.kind === 'money' || column.kind === 'change' ? ' class="num"' : ''}>${stepCell(catalog, column, item)}</td>`).join('')}<td data-label="Detail" class="detail">${esc(item.detail)}</td>${reasonCells(stepReason(catalog, list, item))}<td data-label="On the list since" class="nowrap">${esc(when(item.firstSeenAt))}</td></tr>`).join('\n');
+  const effects = (list.sideEffects || []).length
+    ? `<h3>Workflows a created deal would set off</h3>
+<div class="table-wrap"><table class="rules">
+<thead><tr><th>Workflow</th><th>Effect on a created parts deal</th></tr></thead>
+<tbody>
+${list.sideEffects.map((w) => `<tr><td>${esc([w.workflow, w.name].filter(Boolean).join(' '))}</td><td class="detail">${esc(w.effect)}</td></tr>`).join('\n')}
+</tbody>
+</table></div>`
+    : '';
+  const title = status ? `${list.title}: ${list.statuses[status].toLowerCase()}` : list.title;
+  const body = `${crumbs([{ href: '/review', label: 'Review' }, { href: '/review#checks', label: 'Checks and write rules' }, { label: list.title }])}
 <section class="card">
 <div class="list-head">
 <div>
-<h2>Deal amount changes held</h2>
-<p class="muted">${counts.open
-    ? `${plural(counts.open, 'change', 'changes')} not applied${counts.released ? `; ${count(counts.released)} released and waiting for a run, ${count(waiting)} waiting for a decision` : ''}. The deal still carries the amount under Deal amount now.`
-    : 'No deal amount change is held.'}</p>
+<h2>${esc(list.title)} ${modeBadge(list.mode)}</h2>
+<p class="muted">${esc(list.about)}</p>
+${text ? `<p class="hint">${esc(text)}</p>` : ''}
 </div>
-${counts.open ? '<p class="actions"><a class="button secondary" href="/review/deal-amounts.csv">Download CSV</a></p>' : ''}
+<p class="actions">${total ? `<a class="button secondary" href="${esc(stepListUrl(list.id, { status, csv: true }))}">Download CSV</a>` : ''}${list.log && logCount ? ` <a class="button secondary" href="${esc(logUrl(list.log.id))}">${esc(list.log.title)} (${count(logCount)})</a>` : ''}</p>
 </div>
-${counts.open ? `<form id="release" method="get" action="/review/deal-amounts/release"></form>
-<div class="table-wrap"><table class="rules records holds">
-<thead><tr><th>${esc(deal.label)}</th><th>${esc(header.label)}</th><th class="num">Deal amount now</th><th class="num">Quote amount, not applied</th><th class="num">Difference</th><th>Why held</th>${REASON_HEAD}<th>Held since</th><th>Release</th></tr></thead>
+${statusFilter(list, counts, status)}
+${total ? `<div class="table-wrap"><table class="rules records steps">
+<thead><tr><th>${esc(list.record.label)}</th><th>Result</th>${list.columns.map((column) => `<th${column.kind === 'money' || column.kind === 'change' ? ' class="num"' : ''}>${esc(column.label)}</th>`).join('')}<th>Detail</th>${REASON_HEAD}<th>On the list since</th></tr></thead>
 <tbody>
 ${rows}
 </tbody>
 </table></div>
-${pager('/review/deal-amounts', pageNumber, pageCount, counts.open, pageSize)}
-${waiting ? `<div class="release-bar">
-<button type="submit" form="release">Release selected</button>
-<button type="submit" form="release" name="all" value="1" class="secondary">Release all ${count(Math.min(waiting, pageSize))}${waiting > pageSize ? ' oldest' : ''}</button>
-<p class="hint">Nothing is released yet at this step: the next page lists what you chose and asks you to confirm.</p>
-</div>` : ''}` : ''}
-<p class="hint">Releasing a change lets the service set that deal to the quote amount shown. ${releaseEffect(dryRun)} A release is for the amount shown: if the quote amount changes before the run, the change is held again and needs a new decision. Every run looks at each held change again, and a change leaves this list when it is applied or no longer applies.</p>
-</section>${applied.length ? `
-<section class="card">
-<h2>Released and applied</h2>
-<p class="muted">The latest changes released on this page that a run has applied to the deal.</p>
-<div class="table-wrap"><table class="rules records applied">
-<thead><tr><th>${esc(deal.label)}</th><th>${esc(header.label)}</th><th class="num">Deal amount before</th><th class="num">Set to</th><th>Released</th><th>Applied by a run</th></tr></thead>
-<tbody>
-${done}
-</tbody>
-</table></div>
-</section>` : ''}`;
-  return page({ title: 'Deal amount changes held', heading: 'Review', sub: 'Deal amount changes held', csrf, dryRun, body });
+${pager(stepListUrl(list.id, { status }), pageNumber, pageCount, total, pageSize)}` : '<p class="lead">Nothing is on this list.</p>'}
+${effects}
+<p class="hint">${linkHint(catalog)} Nothing can be changed on this page${list.mode === null ? '.' : `: whether the service writes is set by the mode of the rule${dryRun ? ', and the service is in dry-run mode' : ''}.`}</p>
+</section>`;
+  return page({ title, heading: 'Review', sub: list.title, csrf, dryRun, body });
 }
 
-/** The step between choosing changes and releasing them: lists exactly what will be released. */
-export function releaseConfirmPage({ csrf, dryRun, catalog, holds, notFound = 0 }) {
-  const { header, deal } = catalog.dealAmount;
-  const hidden = `<input type="hidden" name="csrf" value="${esc(csrf)}">`;
-  const rows = holds.map((hold) => `<tr><td data-label="${esc(deal.label)}">${recordLink(catalog, deal, hold.dealId)}</td><td data-label="${esc(header.label)}">${recordLink(catalog, header, hold.headerId)}${hold.quoteNumber ? `<span class="sub">Quote ${esc(hold.quoteNumber)}</span>` : ''}</td><td class="num" data-label="Deal amount now">${money(hold.from)}</td><td class="num" data-label="Will be set to">${money(hold.to)}</td><td class="num" data-label="Difference">${difference(hold.from, hold.to)}</td><td data-label="Why held" class="detail">${esc(holdReasons(catalog, hold.reasons))}</td></tr>`).join('\n');
-  const inputs = holds.map((hold) => `<input type="hidden" name="hold" value="${esc(`${hold.id}:${hold.to}`)}">`).join('');
-  const body = `${crumbs([{ href: '/review', label: 'Review' }, { href: '/review/deal-amounts', label: 'Deal amount changes held' }, { label: 'Release' }])}
-${notFound ? `<p class="notice info" role="status">${plural(notFound, 'chosen change is', 'chosen changes are')} left out: already released, applied, or no longer held.</p>\n` : ''}<section class="card">
-<h2>Release ${plural(holds.length, 'deal amount change', 'deal amount changes')}</h2>
-${holds.length ? `<p class="muted">Each deal below will be set to the amount under Will be set to. ${releaseEffect(dryRun)} A release can be cancelled on the list until a run has applied it.</p>
-<div class="table-wrap"><table class="rules records">
-<thead><tr><th>${esc(deal.label)}</th><th>${esc(header.label)}</th><th class="num">Deal amount now</th><th class="num">Will be set to</th><th class="num">Difference</th><th>Why held</th></tr></thead>
-<tbody>
-${rows}
-</tbody>
-</table></div>
-<form method="post" action="/review/deal-amounts/release" class="release-bar">
-${hidden}${inputs}
-<button type="submit">Release ${plural(holds.length, 'change', 'changes')}</button>
-<a class="button secondary" href="/review/deal-amounts">Back, release nothing</a>
-</form>` : `<p class="lead">Nothing was chosen. Tick Select on the changes to release, then choose Release selected.</p>
-<p class="actions"><a class="button secondary" href="/review/deal-amounts">Back to the list</a></p>`}
-</section>`;
-  return page({ title: 'Release deal amount changes', heading: 'Review', sub: 'Release deal amount changes', csrf, dryRun, body });
+/** The CSV download of a step's list. */
+export function stepListCsvRows(catalog, list, items) {
+  const rows = [[`${list.record.label} record ID`, 'HubSpot link', 'Result', ...list.columns.map((column) => column.label), 'Detail', 'On the list since', ...REASON_CSV_HEAD]];
+  for (const item of items) {
+    rows.push([
+      item.id, recordUrl(catalog.portalId, list.record.objectType, item.id) ?? '', list.statuses[item.status] ?? item.status,
+      ...list.columns.map((column) => stepCsvCell(column, item)), item.detail, item.firstSeenAt,
+      ...reasonCsv(stepReason(catalog, list, item)),
+    ]);
+  }
+  return rows;
+}
+
+const json = (value) => JSON.stringify(value ?? {});
+
+/** The CSV download of every record the service archived of one kind, with the values the record had. */
+export function archiveLogCsvRows(catalog, target, archives) {
+  const rows = [[`${target.label} record ID`, target.id === 'lines' ? 'Line item ID' : 'Task ID', 'Quote number', 'Why', 'Record created', 'Archived at', 'Run ID', 'Values the record had']];
+  for (const a of archives.filter((row) => row.objectKey === target.objectKey)) {
+    rows.push([a.id, a.recordKey, a.quoteNumber, a.reason, a.createdAt ?? '', a.archivedAt, a.runId, json(a.properties)]);
+  }
+  return rows;
+}
+
+/** The CSV download of every deal the service created for a quote with no deal. */
+export function partsDealLogCsvRows(catalog, list, deals) {
+  const deal = list.other;
+  const rows = [[`${deal.label} record ID`, `${deal.label} link`, `${list.record.label} record ID`, `${list.record.label} link`, 'Quote number', 'Parts inquiry', 'Created at', 'Run ID', 'Values the deal was created with', 'Associations it was created with']];
+  for (const d of deals) {
+    rows.push([
+      d.dealId, recordUrl(catalog.portalId, deal.objectType, d.dealId) ?? '', d.headerId, recordUrl(catalog.portalId, list.record.objectType, d.headerId) ?? '',
+      d.quoteNumber, PARTS_CLASS_TITLES[d.partsClass] ?? d.partsClass, d.createdAt, d.runId, json(d.properties), json(d.associations),
+    ]);
+  }
+  return rows;
+}
+
+/** The CSV download of every deal amount the service changed, with the amount before, so a change can be put back. */
+export function dealAmountLogCsvRows(catalog, list, changes) {
+  const quote = list.other;
+  const rows = [[`${list.record.label} record ID`, `${list.record.label} link`, `${quote.label} record ID`, `${quote.label} link`, 'Quote number', 'Deal was', 'Amount before', 'Amount after', 'Changed at', 'Run ID']];
+  for (const c of changes) {
+    rows.push([
+      c.dealId, recordUrl(catalog.portalId, list.record.objectType, c.dealId) ?? '', c.headerId, recordUrl(catalog.portalId, quote.objectType, c.headerId) ?? '',
+      c.quoteNumber, c.dealClosed ? 'closed' : 'open', c.from, c.to, c.changedAt, c.runId,
+    ]);
+  }
+  return rows;
 }

@@ -131,8 +131,12 @@ export function attachReviewItems(outcomes, rule, items) {
  *
  * stamped: { pair, ids }: the records of one pair whose target is getting
  * the ID written in this run (the deal quote number), so the next run links them.
+ *
+ * overrides: Map(pair -> Map(record ID -> reason code)): the reason a later
+ * step of the run gives a record that is not linked, in place of the rule's
+ * (an orphan line that would be archived, a quote that gets a parts deal).
  */
-export function classifyLinks(mapping, rules, outcomes, { settings = null, stamped = null } = {}) {
+export function classifyLinks(mapping, rules, outcomes, { settings = null, stamped = null, overrides = null } = {}) {
   const groups = new Map();
   const byId = new Map(rules.map((rule) => [rule.id, rule]));
   for (const rule of rules) {
@@ -179,7 +183,8 @@ export function classifyLinks(mapping, rules, outcomes, { settings = null, stamp
       const rule = byId.get(entry.rule);
       const unlinked = entry.primary === 'noKey' || entry.primary === 'noMatch';
       const fact = stamped && stamped.pair === key && unlinked && entry.hasParent && stamped.ids.has(id) ? 'stampPending' : entry.fact;
-      const reason = reasonCode(rule, entry.primary, { fact, hasParent: entry.hasParent });
+      const override = entry.primary === 'linked' ? null : overrides?.get(key)?.get(id);
+      const reason = override ?? reasonCode(rule, entry.primary, { fact, hasParent: entry.hasParent });
       reasons[reason] = (reasons[reason] || 0) + 1;
       if (entry.primary === 'linked') continue;
       const item = entry.item;
@@ -204,6 +209,13 @@ export function classifyLinks(mapping, rules, outcomes, { settings = null, stamp
     group.counted = group.records - group.buckets.expected;
   }
   return { groups: [...groups.values()], gaps };
+}
+
+/** Records the reason a step of the run gives a record of a pair (see classifyLinks, overrides). */
+export function overrideReason(overrides, pair, id, code) {
+  if (!overrides || !code) return;
+  if (!overrides.has(pair)) overrides.set(pair, new Map());
+  overrides.get(pair).set(String(id), code);
 }
 
 /** Link health alone (see classifyLinks). */

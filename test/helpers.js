@@ -149,6 +149,8 @@ export function seedPortalSchema(fake) {
   fake.defineAssociation(P.quote, P.deal, { aToB: 99, bToA: 100, unlabeled: true });
   fake.defineAssociation(P.quote, P.company, { aToB: 95, bToA: 96, unlabeled: true });
   fake.defineAssociation(P.ic, P.company, { aToB: 93, bToA: 94, unlabeled: true });
+  fake.defineAssociation(P.task, P.company, { aToB: 121, bToA: 122, unlabeled: true });
+  fake.defineAssociation(P.epicorContact, P.company, { aToB: 143, bToA: 144, unlabeled: true });
   fake.defineAssociation(P.quote, P.epicorContact, { aToB: 148, bToA: 147, unlabeled: true });
   fake.defineAssociation(P.quote, P.contact, { aToB: 103, bToA: 104, unlabeled: true });
   fake.defineAssociation(P.epicorContact, P.contact, { aToB: 141, bToA: 142, unlabeled: true });

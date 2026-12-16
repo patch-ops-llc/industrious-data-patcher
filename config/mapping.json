@@ -55,10 +55,11 @@
       "properties": {
         "quoteNumber": "quote_id",
         "taskKey": "key1",
-        "taskId": "task_id"
+        "taskId": "task_id",
+        "customerId": "customer_id"
       },
       "optional": ["taskId"],
-      "notes": "task_id is the task's own unique ID, kept with every archive. quote_id is the quote number the task belongs to ('0' when it has none). key1 (label 'Key1') is the Epicor Key1 of the task; it is only used by rules.tasks_to_header.skipBelow and takes no part in matching."
+      "notes": "customer_id is the Epicor customer ID (CustID) of the task's customer, the value a company carries in customer_uid; it is blank on a task that names no customer, and rules.tasks_to_company matches on it. task_id is the task's own unique ID, kept with every archive. quote_id is the quote number the task belongs to ('0' when it has none). key1 (label 'Key1') is the Epicor Key1 of the task; it is only used by rules.tasks_to_header.skipBelow and takes no part in matching."
     },
     "icCode": {
       "label": "Customer IC Code",
@@ -96,7 +97,8 @@
       "modifiedProperty": "hs_lastmodifieddate",
       "properties": {
         "customerId": "customer_uid",
-        "epicorCustomerId": "epicor_customer_id"
+        "epicorCustomerId": "epicor_customer_id",
+        "customerNumber": "epicor_customer_number"
       }
     },
     "deal": {
@@ -275,6 +277,44 @@
         "customer_has_no_contacts": "customer_has_no_epicor_contacts"
       },
       "notes": "Add-only, going forward: links each quote to the one Epicor Contact it names and never removes a contact association a quote already has. Type 148 is Epicor Quote to Epicor Contact (147 is the reverse direction). A quote names its contact by customer number, ship-to number and contact number. Quotes whose contact number is blank or '0', or whose customer number is blank, are skipped: nothing is linked for them, and Link Health lists them with the reason and what to do (quote_contact_number_blank, quote_customer_number_blank). C is the Epicor Contact with that customer and contact number and no ship-to number (customer level); E is the one with that customer, the quote's ship-to number and that contact number. Ship-to numbers are compared without regard to case; '0' counts as blank for the contact number only. Only C exists: C is linked. Only E exists: E is linked. Both exist: a quote dated on or after cutoverDate gets C; a quote dated before it, and a quote without a usable quote date (date_quoted blank or not a date), follows tiePolicy ('hold' holds it for review, 'prefer_ship_to' links E, 'prefer_customer_level' links C). More than one record for C or for E: held for review under every tiePolicy. Neither exists: left unmatched, with the reason. The environment variables CONTACT_QUOTE_CUTOVER_DATE and CONTACT_QUOTE_TIE_POLICY, when set, take the place of cutoverDate and tiePolicy."
+    },
+    {
+      "id": "tasks_to_company",
+      "item": "B1",
+      "label": "Tasks to company",
+      "enabled": true,
+      "from": "quoteTask",
+      "to": "company",
+      "match": [{ "from": "customerId", "to": "customerId" }],
+      "association": { "category": "USER_DEFINED", "typeId": 121 },
+      "onMultipleTargets": "skip",
+      "ifAssociatedElsewhere": "skip",
+      "reasons": {
+        "noKey": "task_customer_id_blank",
+        "noMatch": "task_company_missing",
+        "held": "customer_on_multiple_companies",
+        "linkedElsewhere": "task_on_other_company"
+      },
+      "notes": "Add-only (2026-12-16): links each Epicor Task to the company of its customer and never removes a company a task already has. Same key as the workflow 'Associate Epicor Task to Company' (1685642588): task customer_id = company customer_uid, Epicor's customer ID (CustID), which no two companies share. Type 121 is Epicor Task to Company (122 is the reverse direction). Every task is looked at, whatever its Key1. A task with no customer ID is left alone (task_customer_id_blank). ifAssociatedElsewhere 'skip': a task that is already on a company, but not on the one its customer ID names, is held with a reason and gets no second company (task_on_other_company); in the portal these are mostly tasks linked to the parent account of their customer. A customer ID on more than one company is held as well (customer_on_multiple_companies). The task also carries task_cust_num, Epicor's customer number (CustNum); wherever both keys find one company they find the same one, and customer_id is used because it is unique on companies."
+    },
+    {
+      "id": "contacts_to_company",
+      "item": "B1",
+      "label": "Epicor Contacts to company",
+      "enabled": true,
+      "from": "contact",
+      "to": "company",
+      "match": [{ "from": "customerNumber", "to": "customerNumber" }],
+      "association": { "category": "USER_DEFINED", "typeId": 143 },
+      "onMultipleTargets": "skip",
+      "ifAssociatedElsewhere": "skip",
+      "reasons": {
+        "noKey": "contact_customer_number_blank",
+        "noMatch": "contact_company_missing",
+        "held": "customer_number_on_multiple_companies",
+        "linkedElsewhere": "contact_on_other_company"
+      },
+      "notes": "Add-only (2026-12-16): links each Epicor Contact to the company of its customer and never removes a company a contact already has. Key: contact custnum = company epicor_customer_number, Epicor's customer number (CustNum); the contact's custid is blank on every contact, so the customer number is the only key there is. It is the key of the portal's workflow 1775419435 ('Developer - Associate Epicor Contact to Records'), which is switched off. Type 143 is Epicor Contact to Company (144 is the reverse direction). Unlike customer_uid, a customer number can be on two companies (a parent account and its customer, for example): such a contact is held with a reason and nothing is chosen (customer_number_on_multiple_companies). ifAssociatedElsewhere 'skip': a contact that is already on a company, but not on the one its customer number names, is held and gets no second company (contact_on_other_company). A contact with no customer number is left alone (contact_customer_number_blank)."
     }
   ],
   "linkHealth": {
@@ -310,6 +350,13 @@
       "quote_without_deal": { "bucket": "fix_in_hubspot", "title": "Quote has no deal", "action": "Create the deal for this quote." },
       "quote_company_missing": { "bucket": "fix_in_hubspot", "title": "Quote's customer has no company", "action": "Create or sync the company for customer number {customerNumber} in HubSpot: no company carries customer ID {customerId} (quote {quoteNumber}). It usually means the customer never reached HubSpot." },
       "quote_customer_id_blank": { "bucket": "fix_in_hubspot", "title": "Quote has no customer ID, so no company", "action": "Quote {quoteNumber} carries no customer ID, so it has no company. Check that customer number {customerNumber} reached HubSpot and that the quote carries its customer ID." },
+      "task_customer_id_blank": { "bucket": "expected", "title": "Task names no customer", "action": "No action. This task carries no customer ID, so there is no company to link it to." },
+      "task_company_missing": { "bucket": "fix_in_hubspot", "title": "Task's customer has no company", "action": "Create or sync the company for customer ID {customerId} in HubSpot: no company carries it. It usually means the customer never reached HubSpot." },
+      "task_on_other_company": { "bucket": "needs_decision", "title": "Task is on a different company", "action": "This task is linked to company {parents}, not to the company its customer ID {customerId} names ({targets}). The service leaves it as it is. Decide which company is right; if both are, add the second one by hand." },
+      "contact_customer_number_blank": { "bucket": "fix_in_epicor", "title": "Epicor Contact has no customer number", "action": "This Epicor Contact carries no customer number, so there is no company to link it to. Check the contact in Epicor." },
+      "contact_company_missing": { "bucket": "fix_in_hubspot", "title": "Epicor Contact's customer has no company", "action": "Create or sync the company for customer number {customerNumber} in HubSpot: no company carries it. It usually means the customer never reached HubSpot." },
+      "contact_on_other_company": { "bucket": "needs_decision", "title": "Epicor Contact is on a different company", "action": "This Epicor Contact is linked to company {parents}, not to the company its customer number {customerNumber} names ({targets}). The service leaves it as it is. Decide which company is right; if both are, add the second one by hand." },
+      "customer_number_on_multiple_companies": { "bucket": "needs_decision", "title": "Customer number is on more than one company", "action": "Customer number {customerNumber} is on more than one company ({targets}), so the service does not choose one. Decide which company this record belongs on and link it by hand, or take the number off the company that should not carry it." },
       "ic_code_company_missing": { "bucket": "fix_in_hubspot", "title": "IC code's customer has no company", "action": "Create or sync the company for customer {customerId} in HubSpot: no company carries that Epicor customer ID. It usually means the customer never reached HubSpot." },
       "quote_number_on_multiple_quotes": { "bucket": "fix_in_hubspot", "title": "Quote number is on more than one Epicor Quote", "action": "Quote number {quoteNumber} is on more than one Epicor Quote record ({targets}). Remove or merge the duplicate in HubSpot." },
       "customer_on_multiple_companies": { "bucket": "fix_in_hubspot", "title": "Customer ID is on more than one company", "action": "Customer ID {customerId} is on more than one company ({targets}). Merge the duplicate companies in HubSpot." },

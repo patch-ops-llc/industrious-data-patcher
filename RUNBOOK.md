@@ -249,13 +249,15 @@ After changing a Resend or Slack variable, use "Send test alert" to confirm deli
 
 **Deal amounts changed right after a reconcile.** Expected once the rule is switched on. Linking lines that were sitting unassociated changes the quote amount (a HubSpot rollup of the lines), and the deal follows on the first run that sees the new quote amount. The `-deal-amounts.csv` of that run, and `deal_amount_changes`, have every deal with its amount before and after.
 
+**A task or an Epicor Contact is not on its company.** The two company link rules (`tasks_to_company`, `contacts_to_company`) link a record only when its key finds exactly one company and the record is on no other company. Link health, lines "Epicor Task to Company" and "Epicor Contact to Company", gives the reason for every record that is not linked: on a different company (`task_on_other_company`, `contact_on_other_company`: decide, and add the second company by hand if both are right), a customer number on two companies (`customer_number_on_multiple_companies`), no key on the record, or no company with that key.
+
 **A line or task disappeared from HubSpot.** If the orphan rules are switched on, the service archives lines (Quoted false or blank) and tasks (Key1 6000 or above) whose quote number is on no Epicor Quote, once they are older than the grace period. `record_archives` (query above, or the downloads under Review) says whether the service archived a record, when, and every value it had. The record is in HubSpot's recycling bin for 90 days. When Jitterbit sends it again, HubSpot creates a new record with a new ID.
 
-**The same orphan keeps coming back.** Expected while its quote header is not in HubSpot: Jitterbit sends the line or task again, HubSpot creates a new record, and it is archived again once it is older than the grace period. `record_archives` then has several rows with the same `record_key`. It ends when the header arrives (the new record is linked) or when Epicor stops sending the record.
+**The same orphan keeps coming back.** Seen on the go-live of 2026-12-16 for nearly every archived record, within minutes. Expected while its quote header is not in HubSpot: Jitterbit sends the line or task again, HubSpot creates a new record, and it is archived again once it is older than the grace period. `record_archives` then has several rows with the same `record_key`. It ends when the header arrives (the new record is linked) or when Epicor stops sending the record.
 
 **An orphan was not archived.** In order: the rule is in `report` mode (as shipped); the record is newer than the grace period (`ORPHAN_ARCHIVE_GRACE_HOURS`, 24), or HubSpot gave no creation time for it; a line's Quoted flag is `true`, or could not be read; a task's Key1 is below 6000, blank or not a number; the record has no quote number at all; HubSpot, read again just before, had a quote with that number or an Epicor Quote associated (`no longer orphans` in the report); more qualified than `orphanArchive.maxPerRun`.
 
-**A quote with no deal did not get a parts deal.** In order: the rule is in `report` mode (as shipped); no stage is chosen (`PARTS_DEAL_STAGE`), in which case nothing is created whatever the mode; the quote was created on or after the backlog day (`2025-09-01`), and such quotes are left to the portal's workflow for good; the quote is in a class that is not in scope (`PARTS_DEAL_CREATE_FOR`; only flagged quotes as shipped); HubSpot already has a deal for it, by association or by `quote_num` ("a deal was found": the association rules link it); its quote number is blank, not a number or on more than one Epicor Quote ("cannot be created"); more quotes qualified than `partsDeal.maxPerRun` (500).
+**A quote with no deal did not get a parts deal.** In order: the rule is held in the mapping (`partsDeal.hold.active`, as shipped), in which case nothing is created whatever the mode; the rule is in `report` mode (as shipped); the quote was created on or after the backlog day (`2025-09-01`), and such quotes are left to the portal's workflow for good; the quote is in a class that is not in scope (`PARTS_DEAL_CREATE_FOR`; only flagged quotes as shipped); HubSpot already has a deal for it, by association or by `quote_num` ("a deal was found": the association rules link it); its quote number is blank, not a number or on more than one Epicor Quote ("cannot be created"); more quotes qualified than `partsDeal.maxPerRun` (500).
 
 **A parts deal was created twice.** The service looks for a deal by association and by `quote_num` before it creates one, and never creates for a quote created on or after the backlog day, so it and the workflow do not both act on one quote. If two deals exist all the same, `parts_deals_created` says which one the service created and when; delete the one that should not be there in HubSpot.
 
@@ -390,6 +392,7 @@ The owners are roles as shipped. Put the names of the people who act in `linkHea
 | `linked` | Linked | Healthy | No one | No action. |
 | `skipped` | Left out by the rule | Expected | No one | No action. |
 | `task_key1_below_cutoff` | Task Key1 is below the cutoff | Expected | No one | No action. Tasks whose Key1 is below {cutoff} are left out by agreement. |
+| `task_customer_id_blank` | Task names no customer | Expected | No one | No action. This task carries no customer ID, so there is no company to link it to. |
 | `no_id` | No ID on the record | Fix in Epicor | Industrious (Epicor) | Add the missing ID ({key}) to this {fromLabel} in Epicor. |
 | `no_match` | The ID matches no record | Fix in Epicor | Industrious (Epicor) | No {toLabel} carries {key}. Check the ID on this {fromLabel} in Epicor, and that the {toLabel} reached HubSpot. |
 | `deal_id_not_a_record_id` | HubSpot deal id is not a record id | Fix in Epicor | Industrious (Epicor) | Correct or clear the HubSpot deal id on quote {quoteNumber} in Epicor. |
@@ -403,9 +406,12 @@ The owners are roles as shipped. Put the names of the people who act in `linkHea
 | `line_quote_number_blank` | Line has no quote number | Fix in Epicor | Industrious (Epicor) | Add the quote number to this quote line in Epicor. |
 | `task_quote_missing` | Task's quote is missing in HubSpot | Fix in Epicor | Industrious (Epicor) | Quote {quoteNumber} is not in HubSpot. Check the quote in Epicor so that it syncs to HubSpot. |
 | `ic_code_customer_id_blank` | IC code has no customer ID | Fix in Epicor | Industrious (Epicor) | Add the customer to this IC code in Epicor. |
+| `contact_customer_number_blank` | Epicor Contact has no customer number | Fix in Epicor | Industrious (Epicor) | This Epicor Contact carries no customer number, so there is no company to link it to. Check the contact in Epicor. |
 | `quote_without_deal` | Quote has no deal | Fix in HubSpot | Industrious (HubSpot) | Create the deal for this quote. |
 | `quote_company_missing` | Quote's customer has no company | Fix in HubSpot | Industrious (HubSpot) | Create or sync the company for customer number {customerNumber} in HubSpot: no company carries customer ID {customerId} (quote {quoteNumber}). It usually means the customer never reached HubSpot. |
 | `quote_customer_id_blank` | Quote has no customer ID, so no company | Fix in HubSpot | Industrious (HubSpot) | Quote {quoteNumber} carries no customer ID, so it has no company. Check that customer number {customerNumber} reached HubSpot and that the quote carries its customer ID. |
+| `task_company_missing` | Task's customer has no company | Fix in HubSpot | Industrious (HubSpot) | Create or sync the company for customer ID {customerId} in HubSpot: no company carries it. It usually means the customer never reached HubSpot. |
+| `contact_company_missing` | Epicor Contact's customer has no company | Fix in HubSpot | Industrious (HubSpot) | Create or sync the company for customer number {customerNumber} in HubSpot: no company carries it. It usually means the customer never reached HubSpot. |
 | `ic_code_company_missing` | IC code's customer has no company | Fix in HubSpot | Industrious (HubSpot) | Create or sync the company for customer {customerId} in HubSpot: no company carries that Epicor customer ID. It usually means the customer never reached HubSpot. |
 | `quote_number_on_multiple_quotes` | Quote number is on more than one Epicor Quote | Fix in HubSpot | Industrious (HubSpot) | Quote number {quoteNumber} is on more than one Epicor Quote record ({targets}). Remove or merge the duplicate in HubSpot. |
 | `customer_on_multiple_companies` | Customer ID is on more than one company | Fix in HubSpot | Industrious (HubSpot) | Customer ID {customerId} is on more than one company ({targets}). Merge the duplicate companies in HubSpot. |
@@ -429,6 +435,9 @@ The owners are roles as shipped. Put the names of the people who act in `linkHea
 | `deal_quote_number_differs` | Deal carries a different quote number | Needs decision | Industrious, with PatchOps | Deal {dealId} carries quote_num {dealValue}, which is not the number of its quote ({quoteNumbers}). Decide which is right, then correct quote_num on the deal or the association. |
 | `quote_number_not_numeric` | Quote number is not a number | Needs decision | Industrious, with PatchOps | Quote number {quoteNumbers} is not a number, so it cannot be written to quote_num on deal {dealId}. Decide whether the quote number is right in Epicor. |
 | `unclassified` | No reason is mapped for this record | Needs decision | PatchOps | PatchOps adds a reason for this case to the mapping. |
+| `task_on_other_company` | Task is on a different company | Needs decision | Industrious, with PatchOps | This task is linked to company {parents}, not to the company its customer ID {customerId} names ({targets}). The service leaves it as it is. Decide which company is right; if both are, add the second one by hand. |
+| `contact_on_other_company` | Epicor Contact is on a different company | Needs decision | Industrious, with PatchOps | This Epicor Contact is linked to company {parents}, not to the company its customer number {customerNumber} names ({targets}). The service leaves it as it is. Decide which company is right; if both are, add the second one by hand. |
+| `customer_number_on_multiple_companies` | Customer number is on more than one company | Needs decision | Industrious, with PatchOps | Customer number {customerNumber} is on more than one company ({targets}), so the service does not choose one. Decide which company this record belongs on and link it by hand, or take the number off the company that should not carry it. |
 | `quote_number_on_multiple_deals` | Quote number is on more than one deal | Needs decision | Industrious, with PatchOps | Quote number {quoteNumber} is on more than one deal ({targets}). Decide which deal the quote belongs to, then clear the quote number on the other deals or link the quote by hand. |
 | `deal_link_unconfirmed` | Quote is on a deal that neither ID confirms | Needs decision | Industrious, with PatchOps | Quote {quoteNumber} is on deal {parents}, but the quote carries no HubSpot deal id and the deal does not carry its quote number. Decide whether it is the right deal, then set the quote number on the deal or the HubSpot deal id on the quote in Epicor. |
 | `contact_tie_before_cutover` | Contact exists at customer level and on the ship-to; quote is before the cutover | Needs decision | Industrious, with PatchOps | Decide which Epicor Contact quote {quoteNumber} should carry, the customer-level one or the ship-to one ({targets}), then link it to the quote in HubSpot. |
@@ -483,13 +492,15 @@ The owners are roles as shipped. Put the names of the people who act in `linkHea
 
 Added 2026-12-15; described in full in the README section of the same name. Four steps run in every run after the associations: orphan lines and tasks, parts deals for the backlog, the confidence check, and deal amounts.
 
-**What ships switched off.** Every one of the three that write is in `report` mode, and no stage is chosen for parts deals. Approving the deploy archives nothing, creates no deal and changes no deal amount, with `DRY_RUN=false` as well. The steps run, count, and fill their lists.
+**What ships switched off.** Every one of the three that write is in `report` mode in the mapping, and parts deals are held as well (`partsDeal.hold`). A deploy by itself archives nothing, creates no deal and changes no deal amount, with `DRY_RUN=false` as well. The steps run, count, and fill their lists.
+
+**What is switched on in production.** Since 2026-12-16 the service in Railway carries `ORPHAN_LINE_ARCHIVE_MODE=apply`, `ORPHAN_TASK_ARCHIVE_MODE=apply` and `DEAL_AMOUNT_MODE=apply`, set on Zach's go. `PARTS_DEAL_MODE` is not set. The README has the record under "The go-live of 2026-12-16". To stop a rule, set its variable to `report`; changing a variable restarts the service and a run starts at once. Removing a variable does not restart it: the running service keeps the old value until the next deploy or variable change.
 
 | Rule | Variable | Values | As shipped | What `apply` does on a live run |
 | --- | --- | --- | --- | --- |
 | Orphan lines | `ORPHAN_LINE_ARCHIVE_MODE` | `off`, `report`, `apply` | `report` | Archives lines with no quote header in HubSpot whose Quoted flag is false or blank, once older than the grace period |
 | Orphan tasks | `ORPHAN_TASK_ARCHIVE_MODE` | `off`, `report`, `apply` | `report` | Archives tasks with no quote header whose Key1 is 6000 or above, once older than the grace period |
-| Parts deals | `PARTS_DEAL_MODE`, and `PARTS_DEAL_STAGE` | `off`, `report`, `apply`; a stage ID | `report`, no stage | Creates a parts deal for each backlog quote in scope that has no deal |
+| Parts deals | `PARTS_DEAL_MODE`, and the hold in the mapping | `off`, `report`, `apply` | `report`, held | Nothing while `partsDeal.hold.active` is `true`. With the hold lifted: creates a closed parts deal for each flagged backlog quote that has no deal |
 | Confidence | none | | Monitoring only | Never writes |
 | Deal amounts | `DEAL_AMOUNT_MODE` | `off`, `report`, `apply` | `report` | Sets the amount of every deal that differs from its one quote, open or closed |
 
@@ -528,17 +539,19 @@ Other settings, all optional: `ORPHAN_ARCHIVE_GRACE_HOURS` and `PARTS_DEAL_GRACE
 
 The service has no command for any of the three; they are done in HubSpot, by hand or by import, from the download.
 
-**The workflows a created parts deal sets off** (from the workflow audit of 2026-12-15; `partsDeal.sideEffects` in the mapping):
+**Parts deals are held, and why.** Zach's decisions of 2026-12-16: backlog only, flagged quotes only, created closed (Closed Won when the quote's Closed Reason is a won code, Closed Lost with reason L18 otherwise). The check of the same day found that a created deal would reach Epicor through Jitterbit, so `partsDeal.hold.active` is `true` in the mapping and the step only reports, whatever `PARTS_DEAL_MODE` says. Do not lift the hold without Zach's go.
 
-| Workflow | Effect |
+| Workflow | Effect on a parts deal created closed |
 | --- | --- |
-| 1695293054, Parts Deal Age 90+ Days > Deal Stage = Closed Lost | Closes the deal as Closed Lost (reason L18) once it is 90 days old, unless it is Closed Won. Age counts from the day the deal is created |
-| 1744251267, Deal = Closed Lost > Update Epicor Quote Status to Lost | After that, sets Closed Lost = Yes on the quote |
-| 1632151885, Stage Based Close Date Alert | Emails one user 7 days later if the close date has not been updated |
-| 1632139168, Close Date (Deals) Monitoring | Emails one user when the close date passes |
-| 560066058, Update Deal Name | Renames the deal to the company's name and moves the old name to Deal Short Name |
+| 1713001647, Epicor Quote Creates Deal > Write Deal ID Back to Epicor Quote | Every created deal: writes the deal's ID to the quote. The quote enters list 241, which Jitterbit reads every 2 hours to update the quote in Epicor. **Reaches Epicor** |
+| 1744251267, Deal = Closed Lost > Update Epicor Quote Status to Lost | A deal created in Closed Lost: sets Closed Lost = Yes on the quote. The quote's Epicor Tasks enter list 308, which Jitterbit reads to complete the task in Epicor as lost. **Reaches Epicor** |
+| 560066058, Update Deal Name | Every created deal with a company: renames it to the company's name and moves the old name to Deal Short Name |
+| 1695293054, Parts Deal Age 90+ Days > Deal Stage = Closed Lost | Changes nothing on a deal created in Closed Lost with L18, and leaves a Closed Won deal alone |
+| 1632151885, Stage Based Close Date Alert | Enrolls the deal; no email is expected, because the deal is created with its close date |
+| 1632139168, Close Date (Deals) Monitoring | No email is expected: the close date taken from the quote lies in the past |
+| 1785647671, Copy Closed Lost Reason Code from Deal to Epicor Quote | Does not fire for the Parts pipeline |
 
-Created in one go, the backlog would send one alert email per deal from each of the two alert workflows and be closed as lost on one day 90 days later. `partsDeal.maxPerRun` (500) spreads the creates over runs, not over days. The workflow that creates parts deals itself (1667232532) takes a quote once, when it is flagged, and is not set off by a deal; the service never creates a deal for a quote created on or after the backlog day, so the two do not overlap.
+The list is `partsDeal.sideEffects` in the mapping, the two paths into Epicor are `partsDeal.hold.findings`; the README has them in full. The workflow that creates parts deals itself (1667232532) takes a quote once, when it is flagged, and is not set off by a deal; the service never creates a deal for a quote created on or after the backlog day, so the two do not overlap.
 
 **Deploying this change (migration 010).** The pre-deploy step applies `010_archive_parts_deals_amounts.sql`: the three log tables, and the open rows of `deal_amount_holds` closed as `superseded`. No existing row of any other table changes. After the deploy:
 

@@ -31,6 +31,8 @@ test('the shipped mapping is ready for Items B1 and B3, links quotes to Epicor C
     ['header_to_company', true],
     ['ic_codes_to_company', true],
     ['quote_to_epicor_contact', true],
+    ['tasks_to_company', true],
+    ['contacts_to_company', true],
   ]);
   // The four checks and write rules are on, and every one that writes ships report-only (test/orphan-archive.test.js, test/parts-deals.test.js, test/confidence-check.test.js, test/deal-amount.test.js).
   assert.equal(mapping.dealAmount.enabled, true);

@@ -373,6 +373,8 @@ test('CLI: the service answers the health check and the admin page, runs straigh
       ['quoteLine', 'quoteHeader', 1, 1], ['quoteTask', 'quoteHeader', 1, 1], ['quoteHeader', 'deal', 1, 1], ['quoteHeader', 'company', 1, 1], ['icCode', 'company', 0, 0],
       // The quote of this family names no contact (no contact number), so there is nothing to link.
       ['quoteHeader', 'contact', 1, 0],
+      // The task of this family names no customer, and there is no Epicor Contact.
+      ['quoteTask', 'company', 1, 0], ['contact', 'company', 0, 0],
     ]);
     assert.ok(lines.some((l) => /shutting down/.test(l.msg)));
     assert.ok(!result.stdout.includes(TOKEN), 'the token never appears in the log');

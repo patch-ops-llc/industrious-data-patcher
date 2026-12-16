@@ -271,7 +271,7 @@ test('Key1 cutoff: a staging database from before the change reads every task ag
   assert.equal(h.rule(old, RULE).skip, undefined);
   assert.equal(h.rule(old, RULE).skipped, undefined);
   assert.ok(!('skipped' in taskGroup(old)));
-  assert.deepEqual((await getCursor(h.db, 'quoteTask')).propertiesRead, ['quote_id', 'task_id']);
+  assert.deepEqual((await getCursor(h.db, 'quoteTask')).propertiesRead, ['quote_id', 'task_id', 'customer_id']);
   assert.equal((await h.db.query(`SELECT properties ? 'key1' AS has FROM staging_records WHERE object_key = 'quoteTask' AND hubspot_id = $1`, [t.below])).rows[0].has, false);
 
   // The new version: no task has changed in HubSpot, and all of them are read again because Key1 is new.
@@ -281,7 +281,7 @@ test('Key1 cutoff: a staging database from before the change reads every task ag
   const run = await executeRun(h.ctx({ dryRun: true }), { mode: 'incremental' });
   assert.equal(run.ingest.quoteTask.mode, 'full');
   assert.equal(run.ingest.quoteTask.records, 18);
-  assert.deepEqual((await getCursor(h.db, 'quoteTask')).propertiesRead, ['quote_id', 'task_id', 'key1']);
+  assert.deepEqual((await getCursor(h.db, 'quoteTask')).propertiesRead, ['quote_id', 'task_id', 'customer_id', 'key1']);
   assert.equal(h.rule(run, RULE).skipped, 7);
   // After that only changed tasks are read.
   fake.advance(30);
@@ -330,8 +330,8 @@ test('Key1 cutoff: the admin page shows the skipped count with the last run and 
     ['warn', '/review/records?line=quoteTask-quoteHeader&amp;bucket=needs_decision', '2', 'Needs decision'],
   ]);
   assert.ok(page.text.includes('The percentage is healthy records over all records except the expected ones.'));
-  // The other pairs have nothing expected.
-  assert.equal(page.text.split('expected and left out of the percentage').length - 1, 1);
+  // Of the other pairs only tasks to company has expected records: these tasks name no customer.
+  assert.equal(page.text.split('expected and left out of the percentage').length - 1, 2);
   // The skipped tasks are not among the unmatched ones; they are on the list of the Expected bucket, with the cutoff in the action.
   const review = await a.request('GET', '/review/records.csv?rule=tasks_to_header&status=no_target', { cookie });
   assert.equal(review.text.trim().split('\r\n').length, 4);

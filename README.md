@@ -538,7 +538,8 @@ Zach approved the orphan archive and the deal amount true-up. Both were switched
 - **10:00 AM, orphan sample.** `ORPHAN_LINE_ARCHIVE_MODE` and `ORPHAN_TASK_ARCHIVE_MODE` set to `apply` with 10 line IDs and 10 task IDs as the sample. The run archived those 10 lines and 10 tasks and logged 10 and 10 rows. In HubSpot the 20 records were archived and no other record was modified in that window.
 - **10:03 AM, the rest of the orphans and the deal sample.** The orphan samples were removed, and `DEAL_AMOUNT_MODE` set to `apply` with 10 deal IDs (5 open, 5 closed). The run archived 254 more lines and 76 more tasks, and set the 10 deal amounts. Each of the 10 amounts in HubSpot equals the planned amount, and each old amount is in the log.
 - **10:07 AM, the rest of the deals.** The deal sample was removed. The run set 1,495 more deal amounts, 1,505 in all, and logged every one. Read back from HubSpot afterwards: all 1,505 deals carry the planned amount, and the 838 held deals (50 with more than one quote, 490 whose quote is on more than one deal, 298 whose quote amount is 0) are unchanged. Net change of the 1,505: +$30,272,910.04.
-- **What was not expected.** The Epicor integration created the archived tasks again within 2 minutes and the archived lines within 4, as new records: 85 of the first 86 tasks and 257 of the first 264 lines. See "What archiving does" above.
+- **What was not expected.** The Epicor integration created the archived tasks again within 2 minutes and the archived lines within 4, as new records: 85 of the first 86 tasks and 249 of the first 264 lines by 10:08 AM, and 85 of 87 tasks and 260 of 280 lines by 10:40 AM. The new records are inside the grace period for 24 hours and would then be archived again. See "What archiving does" above.
+- **10:30 AM, company links.** The two company link rules were deployed (see the next section). The first run created 191 task links and 55 Epicor Contact links. Read back from HubSpot: all 246 records are on the planned company with the planned association type, and on no second company. The same run archived 5 lines that had left the grace period and set 2 deal amounts of new deals; both rules now run in every run.
 - **How the database log was checked.** The production database was not queried directly. The service reads its own log rows back after writing; the counts (`logged`) and one line per record are in the service log in Railway, and the admin page offers the logs as downloads.
 - A removed variable does not restart the service in Railway; a changed one does. The samples were therefore taken off together with the next variable change, and the deal sample by setting it to an empty value, which the service reads as no sample.
 
@@ -574,6 +575,8 @@ Read-only against the real portal on 2026-12-16: `preflight` passes with both ru
 | Held: customer number on two companies | 0 | 193 (11 customer numbers) |
 | No key on the record | 1,815 | 1 |
 | Key that no company carries | 0 | 0 |
+
+The customer number is on two companies for 12 customers; Epicor Contacts carry 11 of those numbers. The first live run, at 10:30 AM Central the same day, created exactly these 191 and 55 links.
 
 ## Changes from the client review of 2026-12-02
 

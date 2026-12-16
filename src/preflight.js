@@ -146,13 +146,28 @@ export async function runPreflight(ctx) {
     } else {
       try {
         const pipeline = (await api.pipelines(dealType)).find((p) => String(p.id) === String(parts.pipeline));
-        const stage = pipeline?.stages?.find((s) => String(s.id) === String(parts.dealstage));
         add(`parts deals: pipeline ${parts.pipeline}`, Boolean(pipeline), pipeline ? `"${pipeline.label}"` : 'no such deal pipeline');
-        if (pipeline) add(`parts deals: stage ${parts.dealstage}`, Boolean(stage), stage ? `"${stage.label}"` : `no such stage in "${pipeline.label}"`);
+        // One stage for every deal, or the stage of each stage rule.
+        for (const dealstage of [...new Set(parts.stages.map((entry) => entry.dealstage))]) {
+          const stage = pipeline?.stages?.find((s) => String(s.id) === String(dealstage));
+          if (pipeline) add(`parts deals: stage ${dealstage}`, Boolean(stage), stage ? `"${stage.label}"` : `no such stage in "${pipeline.label}"`);
+        }
+        // What a stage rule also sets on the deal must be a property of the deal, and a choice of it when it is a dropdown.
+        const extra = parts.stages.flatMap((entry) => Object.entries(entry.static));
+        if (extra.length) {
+          const properties = new Map((await api.properties(dealType)).map((property) => [property.name, property]));
+          for (const [name, value] of extra) {
+            const property = properties.get(name);
+            const options = (property?.options || []).map((option) => String(option.value));
+            const ok = Boolean(property) && (options.length === 0 || options.includes(String(value)));
+            add(`parts deals: deal property ${name} = ${value}`, ok, ok ? '' : property ? `"${value}" is not one of the choices of ${name}` : 'the deal has no such property');
+          }
+        }
       } catch (err) {
         add('parts deals: pipeline and stage', false, message(err));
       }
     }
+    if (parts.held) add('parts deals: hold', true, `held, nothing is created whatever the mode (partsDeal.hold): ${parts.hold.reason}`);
     for (const [name, assoc] of Object.entries(mapping.partsDeal.associations)) {
       if (!assoc) continue;
       const to = mapping.objects[name === 'quote' ? mapping.partsDeal.header : assoc.object]?.objectType;

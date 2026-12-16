@@ -129,11 +129,31 @@ function partsDealSection(p, dry) {
   lines.push(`Before a deal is proposed or created, HubSpot is asked again whether the quote has a deal, by association and by quote number (${p.dealLabel} quote_num): ${found} quote(s) turned out to have one (${count(p.existing?.byAssociation)} associated, ${count(p.existing?.byQuoteNumber)} by quote number). ${count(p.inGrace)} are inside the ${p.graceHours}-hour grace period. Cannot get a deal: ${count(skipped.quote_number_blank)} with no quote number, ${count(skipped.quote_number_not_numeric)} whose quote number is not a number, ${count(skipped.quote_number_on_multiple_quotes)} whose quote number is on more than one quote without a deal.${count(p.failed) ? ` ${p.failed} failed.` : ''}${count(p.notAttempted) ? ` ${p.notAttempted} more were left for the next run (partsDeal.maxPerRun, or --limit).` : ''}`);
   lines.push('');
   const where = (id, label) => (id ? `${id}${label ? ` (${label})` : ''}` : 'not chosen');
-  lines.push(`Where a created deal would go: pipeline ${where(p.pipeline, p.pipelineLabel)}, stage ${where(p.dealstage, p.stageLabel)}, close date ${p.closeDateDays} days out. This is configuration, not a decision made by the service: partsDeal.dealProperties in the mapping, or PARTS_DEAL_PIPELINE and PARTS_DEAL_STAGE.${p.undecided ? ' Until both are set nothing is created, whatever the mode.' : ''}${!p.undecided && (p.pipelineFound === false || p.stageFound === false) ? ' That pipeline or stage does not exist in HubSpot, so nothing can be created until it is corrected.' : ''}`);
+  const rules = p.stageRules || [];
+  const byRules = rules.length > 0 && !p.dealstage;
+  const wrong = !p.undecided && (p.pipelineFound === false || p.stageFound === false) ? ' That pipeline or stage does not exist in HubSpot, so nothing can be created until it is corrected.' : '';
+  if (byRules) {
+    lines.push(`Where a created deal would go: pipeline ${where(p.pipeline, p.pipelineLabel)}, and a stage by what the quote says: the first stage rule that fits decides (partsDeal.dealProperties.stages in the mapping). This is configuration, not a decision made by the service; PARTS_DEAL_STAGE, when set, is one stage for every deal.${wrong}`);
+    lines.push('');
+    const perStage = applying && !dry ? p.createdByStage : p.proposedByStage;
+    const also = (values) => Object.entries(values || {}).map(([name, value]) => `${name} = ${value}`).join(', ') || 'nothing more';
+    lines.push(table(
+      ['Stage', 'For a quote whose', 'Also set on the deal', 'Close date', applying && !dry ? 'Created' : 'Would be created'],
+      rules.map((rule) => [where(rule.dealstage, rule.label), rule.when ?? 'every other quote', also(rule.static), rule.closeDateFrom?.length ? `${rule.closeDateFrom.join(', else ')}; when blank, the day the deal is created` : `${p.closeDateDays} days after the deal is created`, count(perStage?.[rule.id])]),
+    ));
+  } else {
+    lines.push(`Where a created deal would go: pipeline ${where(p.pipeline, p.pipelineLabel)}, stage ${where(p.dealstage, p.stageLabel ?? rules[0]?.label)}, close date ${p.closeDateDays} days out. This is configuration, not a decision made by the service: partsDeal.dealProperties in the mapping, or PARTS_DEAL_PIPELINE and PARTS_DEAL_STAGE.${p.undecided ? ' Until both are set nothing is created, whatever the mode.' : ''}${wrong}`);
+  }
   if ((p.stages || []).length) lines.push(`Stages of that pipeline: ${p.stages.map((s) => `${s.label} (${s.id})`).join('; ')}.`);
   lines.push('');
+  if (p.held) {
+    lines.push(`**Held: nothing is created, whatever the mode${p.askedMode === 'apply' ? ' (PARTS_DEAL_MODE asks for apply)' : ''}.** ${String(p.hold?.reason ?? '').trim()} The hold is partsDeal.hold in the mapping.`);
+    lines.push('');
+    for (const finding of p.hold?.findings || []) lines.push(`- ${finding}`);
+    if ((p.hold?.findings || []).length) lines.push('');
+  }
   if ((p.sideEffects || []).length) {
-    lines.push('Workflows a created deal would set off in HubSpot:');
+    lines.push('Workflows a created deal would set off in HubSpot, or that were checked:');
     lines.push('');
     lines.push(table(['Workflow', 'Effect on a created parts deal'], p.sideEffects.map((w) => [[w.workflow, w.name].filter(Boolean).join(' '), w.effect])));
     lines.push('');
@@ -142,8 +162,8 @@ function partsDealSection(p, dry) {
     const order = ['failed', 'created', 'proposed', 'pending', 'exists', 'skipped', 'in_grace', 'not_selected'];
     const rows = [...p.items].sort((a, b) => order.indexOf(a.result) - order.indexOf(b.result)).slice(0, MAX_REPORT_ROWS);
     lines.push(table(
-      [`${p.quoteLabel} ID`, 'Quote number', 'Quote name', 'Quote amount', 'Parts inquiry', 'Quote created', 'Result'],
-      rows.map((r) => [r.id, shown(r.quoteNumber), r.name || '', shown(r.amount), PARTS_CLASS_TITLES[r.partsClass] ?? r.partsClass, r.createdAt || '', `${PARTS_RESULTS[r.result] ?? r.result}${r.detail ? `: ${r.detail}` : ''}${r.error ? `: ${r.error}` : ''}${r.dealIds?.length ? ` (${p.dealLabel} ${r.dealIds.join(', ')})` : ''}`]),
+      [`${p.quoteLabel} ID`, 'Quote number', 'Quote name', 'Quote amount', 'Parts inquiry', 'Quote created', 'Deal stage', 'Close date', 'Result'],
+      rows.map((r) => [r.id, shown(r.quoteNumber), r.name || '', shown(r.amount), PARTS_CLASS_TITLES[r.partsClass] ?? r.partsClass, r.createdAt || '', r.stageLabel || '', String(r.closeDate ?? '').slice(0, 10), `${PARTS_RESULTS[r.result] ?? r.result}${r.detail ? `: ${r.detail}` : ''}${r.error ? `: ${r.error}` : ''}${r.dealIds?.length ? ` (${p.dealLabel} ${r.dealIds.join(', ')})` : ''}`]),
     ));
     lines.push('');
     if (p.items.length > MAX_REPORT_ROWS || p.itemsTruncated) {
@@ -629,9 +649,9 @@ export function writeRunReport(dir, summary) {
   if (summary.partsDeal) {
     const p = summary.partsDeal;
     files.partsDeals = `${base}-parts-deals.csv`;
-    const rows = ['quote_id,quote_number,quote_name,quote_amount,flagged,parts_class,quote_created_at,mode,result,deal_ids,detail'];
+    const rows = ['quote_id,quote_number,quote_name,quote_amount,flagged,parts_class,quote_created_at,deal_stage,close_date,mode,result,deal_ids,detail'];
     for (const r of p.items) {
-      rows.push([r.id, r.quoteNumber, r.name, r.amount, r.partsClass === 'parts_flag' ? 'flagged' : 'not flagged', r.partsClass, r.createdAt || '', p.mode, r.result, (r.dealIds || []).join('; '), r.detail || r.error || ''].map(csvCell).join(','));
+      rows.push([r.id, r.quoteNumber, r.name, r.amount, r.partsClass === 'parts_flag' ? 'flagged' : 'not flagged', r.partsClass, r.createdAt || '', r.stageLabel || '', String(r.closeDate ?? '').slice(0, 10), p.mode, r.result, (r.dealIds || []).join('; '), r.detail || r.error || ''].map(csvCell).join(','));
     }
     fs.writeFileSync(files.partsDeals, rows.join('\n') + '\n');
   }

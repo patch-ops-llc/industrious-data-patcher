@@ -677,8 +677,11 @@ function statusFilter(list, counts, current) {
  */
 export function stepListPage({ csrf, dryRun, catalog, list, status = null, counts = {}, items, total, pageNumber, pageCount, pageSize, text = null, logCount = 0 }) {
   const rows = items.map((item) => `<tr><td data-label="${esc(list.record.label)}">${recordLink(catalog, list.record, item.id)}</td><td data-label="Result">${esc(list.statuses[item.status] ?? item.status)}</td>${list.columns.map((column) => `<td data-label="${esc(column.label)}"${column.kind === 'money' || column.kind === 'change' ? ' class="num"' : ''}>${stepCell(catalog, column, item)}</td>`).join('')}<td data-label="Detail" class="detail">${esc(item.detail)}</td>${reasonCells(stepReason(catalog, list, item))}<td data-label="On the list since" class="nowrap">${esc(when(item.firstSeenAt))}</td></tr>`).join('\n');
+  const held = list.hold
+    ? `<div class="notice info"><p><strong>Held: nothing is created, whatever the mode.</strong> ${esc(list.hold.reason)}</p>${(list.hold.findings || []).length ? `<ul>${list.hold.findings.map((finding) => `<li>${esc(finding)}</li>`).join('')}</ul>` : ''}</div>`
+    : '';
   const effects = (list.sideEffects || []).length
-    ? `<h3>Workflows a created deal would set off</h3>
+    ? `<h3>Workflows a created deal would set off, or that were checked</h3>
 <div class="table-wrap"><table class="rules">
 <thead><tr><th>Workflow</th><th>Effect on a created parts deal</th></tr></thead>
 <tbody>
@@ -694,6 +697,7 @@ ${list.sideEffects.map((w) => `<tr><td>${esc([w.workflow, w.name].filter(Boolean
 <h2>${esc(list.title)} ${modeBadge(list.mode)}</h2>
 <p class="muted">${esc(list.about)}</p>
 ${text ? `<p class="hint">${esc(text)}</p>` : ''}
+${held}
 </div>
 <p class="actions">${total ? `<a class="button secondary" href="${esc(stepListUrl(list.id, { status, csv: true }))}">Download CSV</a>` : ''}${list.log && logCount ? ` <a class="button secondary" href="${esc(logUrl(list.log.id))}">${esc(list.log.title)} (${count(logCount)})</a>` : ''}</p>
 </div>

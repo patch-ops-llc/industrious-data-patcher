@@ -325,7 +325,9 @@ export function normalizeMapping(input) {
     partsFlag: { property: 'partsInquiry', values: ['true'] },
     partsLine: { property: 'partsInquiry', values: ['true'] },
     ...partsCfg,
-    dealProperties: { pipeline: null, dealstage: null, closeDateDays: 60, nameFrom: 'name', amountFrom: 'amount', ownerFrom: 'owner', static: {}, ...section(partsCfg.dealProperties) },
+    dealProperties: { pipeline: null, dealstage: null, stages: [], closeDateDays: 60, nameFrom: 'name', amountFrom: 'amount', ownerFrom: 'owner', static: {}, ...section(partsCfg.dealProperties) },
+    // A hold keeps the step in report mode whatever PARTS_DEAL_MODE says, with the reason shown in every report.
+    hold: { active: false, reason: '', findings: [], ...section(partsCfg.hold) },
     associations: { quote: null, company: null, contact: null, ...section(partsCfg.associations) },
     reasons: reasonMap(partsCfg.reasons, DEFAULT_PARTS_DEAL_REASONS),
   };
@@ -667,12 +669,28 @@ export function partsDealPolicy(mapping, settings = null) {
   if (asked === 'off') return null;
   const day = settings?.partsDealBacklogBefore || cfg.backlogCreatedBefore;
   const pipeline = settings?.partsDealPipeline || cfg.dealProperties.pipeline;
+  // One stage for every deal (PARTS_DEAL_STAGE, or dealProperties.dealstage) takes the place of the stage rules.
   const dealstage = settings?.partsDealStage || cfg.dealProperties.dealstage;
+  const stages = dealstage
+    ? [{ id: 'single', label: null, dealstage: String(dealstage), when: null, static: {}, closeDateFrom: [] }]
+    : (Array.isArray(cfg.dealProperties.stages) ? cfg.dealProperties.stages : []).map((entry) => ({
+      id: String(entry.id),
+      label: entry.label ?? null,
+      dealstage: String(entry.dealstage),
+      when: entry.when ?? null,
+      static: entry.static && typeof entry.static === 'object' ? entry.static : {},
+      closeDateFrom: Array.isArray(entry.closeDateFrom) ? entry.closeDateFrom : [],
+    }));
   // Where a created deal goes is a choice the configuration makes. Until it is made, the step only reports.
-  const undecided = !pipeline || !dealstage;
+  const undecided = !pipeline || stages.length === 0;
+  // A hold in the mapping (partsDeal.hold) keeps the step from creating anything, whatever the mode asked for.
+  const held = cfg.hold?.active === true;
   return {
-    mode: asked === 'apply' && undecided ? 'report' : asked,
+    mode: asked === 'apply' && (undecided || held) ? 'report' : asked,
+    asked,
     undecided,
+    held,
+    hold: held ? { reason: String(cfg.hold.reason ?? ''), findings: Array.isArray(cfg.hold.findings) ? cfg.hold.findings.map(String) : [] } : null,
     graceHours: settings?.graceHours?.partsDeal ?? cfg.graceHours,
     maxPerRun: cfg.maxPerRun ?? null,
     createFor: settings?.partsDealCreateFor || cfg.createFor,
@@ -680,7 +698,17 @@ export function partsDealPolicy(mapping, settings = null) {
     backlogBefore: isDay(day) ? day : null,
     pipeline: pipeline || null,
     dealstage: dealstage || null,
+    stages,
   };
+}
+
+/** True when a quote's values fit the condition of a parts deal stage rule: { property, values } or { property, startsWith }. */
+export function stageRuleFits(when, valueOf) {
+  if (!when) return true;
+  const value = String(valueOf(when.property) ?? '').trim().toLowerCase();
+  if (value === '') return false;
+  const list = (items) => (Array.isArray(items) ? items : []).map((item) => String(item).trim().toLowerCase()).filter((item) => item !== '');
+  return list(when.values).includes(value) || list(when.startsWith).some((prefix) => value.startsWith(prefix));
 }
 
 /** The mode of the deal amount true-up, or null when it is off. */
@@ -804,6 +832,47 @@ export function mappingProblems(mapping, { forCleanup = false } = {}) {
       if (props[key] !== null && (typeof props[key] !== 'string' || props[key].trim() === '' || isPlaceholder(props[key]))) problems.push(`partsDeal.dealProperties.${key} must be the ID of the ${key === 'pipeline' ? 'pipeline' : 'stage'} a created deal goes into`);
     }
     if (!Number.isFinite(props.closeDateDays) || props.closeDateDays < 0) problems.push('partsDeal.dealProperties.closeDateDays must be a number of days, 0 or more');
+    // The stage rules: the first one whose condition fits a quote says which stage its deal goes into.
+    const stageRules = props.stages;
+    if (!Array.isArray(stageRules)) {
+      problems.push('partsDeal.dealProperties.stages must be a list of { id, dealstage, when, static, closeDateFrom }');
+    } else {
+      const seen = new Set();
+      stageRules.forEach((entry, index) => {
+        const where = `partsDeal.dealProperties.stages[${index}]`;
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+          problems.push(`${where} must be { id, dealstage, when, static, closeDateFrom }`);
+          return;
+        }
+        if (typeof entry.id !== 'string' || entry.id.trim() === '' || seen.has(entry.id)) problems.push(`${where}.id must be a name that no other stage rule uses`);
+        seen.add(entry.id);
+        if (typeof entry.dealstage !== 'string' || entry.dealstage.trim() === '' || isPlaceholder(entry.dealstage)) problems.push(`${where}.dealstage must be the ID of the stage a created deal goes into`);
+        const when = entry.when ?? null;
+        if (when !== null) {
+          const usable = when && typeof when === 'object' && !Array.isArray(when) && (valueList(when.values) || valueList(when.startsWith))
+            && (when.values === undefined || valueList(when.values)) && (when.startsWith === undefined || valueList(when.startsWith));
+          if (!usable) problems.push(`${where}.when must be null or { property, values } or { property, startsWith }`);
+          else checkProperty(mapping, parts.header, when.property, `${where}.when`, problems);
+        }
+        if (when === null && index !== stageRules.length - 1) problems.push(`${where} has no condition, so the stage rules after it are never used; put it last`);
+        if (entry.static !== undefined && (!entry.static || typeof entry.static !== 'object' || Array.isArray(entry.static) || Object.values(entry.static).some((v) => typeof v !== 'string'))) {
+          problems.push(`${where}.static must be an object of deal property names and text values`);
+        }
+        if (entry.closeDateFrom !== undefined && entry.closeDateFrom !== null) {
+          if (!Array.isArray(entry.closeDateFrom) || entry.closeDateFrom.some((key) => typeof key !== 'string')) problems.push(`${where}.closeDateFrom must be a list of property keys of the quote`);
+          else for (const key of entry.closeDateFrom) checkProperty(mapping, parts.header, key, `${where}.closeDateFrom`, problems);
+        }
+      });
+      if (stageRules.length && (stageRules[stageRules.length - 1]?.when ?? null) !== null) {
+        problems.push('partsDeal.dealProperties.stages: the last stage rule must have no condition, so that every quote gets a stage');
+      }
+    }
+    const hold = parts.hold;
+    if (typeof hold.active !== 'boolean' || typeof hold.reason !== 'string' || !Array.isArray(hold.findings) || hold.findings.some((f) => typeof f !== 'string')) {
+      problems.push('partsDeal.hold must be { active (true or false), reason, findings (a list of sentences) }');
+    } else if (hold.active && hold.reason.trim() === '') {
+      problems.push('partsDeal.hold.reason must say why the step is held');
+    }
     for (const key of ['nameFrom', 'amountFrom', 'ownerFrom']) {
       if (props[key] !== null) checkProperty(mapping, parts.header, props[key], 'partsDeal.dealProperties', problems);
     }
@@ -811,7 +880,7 @@ export function mappingProblems(mapping, { forCleanup = false } = {}) {
       problems.push('partsDeal.dealProperties.static must be an object of deal property names and text values');
     }
     // The deal has a text property quote_number that is never written; the quote number goes into the mapped number property.
-    const written = [...Object.keys(props.static || {}), mapping.objects[parts.deal]?.properties?.quoteNumber];
+    const written = [...Object.keys(props.static || {}), ...(Array.isArray(props.stages) ? props.stages : []).flatMap((entry) => Object.keys(entry?.static || {})), mapping.objects[parts.deal]?.properties?.quoteNumber];
     if (written.includes('quote_number')) problems.push('partsDeal must not write the deal property quote_number; the quote number is written to quote_num');
     const assoc = parts.associations;
     if (!assoc.quote || typeof assoc.quote !== 'object') problems.push('partsDeal.associations.quote must be { category, typeId }: the association from the deal to its quote');

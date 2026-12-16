@@ -1,4 +1,4 @@
-import { enabledRules, PARTS_DEAL_CLASSES, PARTS_DEAL_LIST, partsDealPolicy } from '../config.js';
+import { enabledRules, PARTS_DEAL_CLASSES, PARTS_DEAL_LIST, partsDealPolicy, stageRuleFits } from '../config.js';
 import { insertPartsDealsCreated, replaceAssociations, saveReviewItems, stagedRecordInfo, stagedValuesWhere } from '../db/store.js';
 import { reasonCode } from '../linkReasons.js';
 import { compareIds, isBlank, plainNumber } from '../util.js';
@@ -11,6 +11,26 @@ const MS_PER_DAY = 86_400_000;
 const NEVER_WRITTEN = 'quote_number';
 
 const classCounts = () => Object.fromEntries(PARTS_DEAL_CLASSES.map((name) => [name, 0]));
+const stageCounts = (policy) => Object.fromEntries(policy.stages.map((entry) => [entry.id, 0]));
+
+/** The condition of a stage rule in words, with the HubSpot name of the property. */
+function describeWhen(when, headerObj) {
+  if (!when) return null;
+  const name = headerObj?.properties?.[when.property] ?? when.property;
+  const parts = [];
+  if (Array.isArray(when.values) && when.values.length) parts.push(`is ${when.values.join(' or ')}`);
+  if (Array.isArray(when.startsWith) && when.startsWith.length) parts.push(`starts with ${when.startsWith.join(' or ')}`);
+  return `${name} ${parts.join(', or ')}`;
+}
+
+/** The calendar day at the start of a text such as 2024-09-26T00:00:00, or null. */
+function dayOf(value) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})(?:$|[T ])/.exec(String(value ?? '').trim());
+  if (!match) return null;
+  const day = `${match[1]}-${match[2]}-${match[3]}`;
+  const date = new Date(`${day}T00:00:00Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === day ? day : null;
+}
 
 export function newPartsDealStats(mapping, settings) {
   const policy = partsDealPolicy(mapping, settings);
@@ -30,10 +50,24 @@ export function newPartsDealStats(mapping, settings) {
     sideEffects: cfg.sideEffects,
     // undecided: no pipeline or no stage is set, so nothing is created whatever the mode.
     undecided: policy.undecided,
+    // held: the mapping holds the step (partsDeal.hold), so nothing is created whatever the mode. askedMode is the mode asked for.
+    held: policy.held,
+    hold: policy.hold,
+    askedMode: policy.asked,
     pipelineFound: null,
     stageFound: null,
     pipelineLabel: null,
     stageLabel: null,
+    // The stage rules in force: which stage a deal goes into, by what the quote says. One entry when one stage is set for all.
+    stageRules: policy.stages.map((entry) => ({
+      id: entry.id,
+      label: entry.label,
+      dealstage: entry.dealstage,
+      found: null,
+      when: describeWhen(entry.when, mapping.objects[cfg.header]),
+      static: entry.static,
+      closeDateFrom: entry.closeDateFrom.map((key) => mapping.objects[cfg.header]?.properties?.[key] ?? key),
+    })),
     // The stages of the pipeline, as HubSpot has them: the choices for dealstage.
     stages: [],
     // Quotes with no deal, and how they are classed.
@@ -49,9 +83,12 @@ export function newPartsDealStats(mapping, settings) {
     // Quotes that would get a deal (report mode, or a dry run), by class.
     proposed: 0,
     proposedByClass: classCounts(),
+    // The same quotes by the stage their deal would go into: { stage rule id: quotes }.
+    proposedByStage: stageCounts(policy),
     planned: 0,
     created: 0,
     createdByClass: classCounts(),
+    createdByStage: stageCounts(policy),
     createdUnmatched: 0,
     failed: 0,
     notAttempted: 0,
@@ -89,9 +126,20 @@ export function newPartsDealStats(mapping, settings) {
  * Quote, and HubSpot, read again at that moment, has no deal associated with
  * the quote and no deal that carries its quote number.
  *
+ * Which stage a deal goes into is decided per quote by the stage rules
+ * (partsDeal.dealProperties.stages): the first rule whose condition fits the
+ * quote. As shipped a quote whose Closed Reason is a won code gets a deal in
+ * Closed Won and every other quote one in Closed Lost with the loss reason
+ * the portal's 90-day workflow sets, so the backlog does not show up as open
+ * pipeline. A rule can also say where the close date comes from (the quote's
+ * closed date, then its quote date). One stage for every deal
+ * (PARTS_DEAL_STAGE) takes the place of the rules.
+ *
  * Mode "report" (the default) only lists what would be created, whatever
  * DRY_RUN says. Mode "apply" creates on a live run. A create is never sent
- * twice; every created deal is logged in parts_deals_created.
+ * twice; every created deal is logged in parts_deals_created. A hold in the
+ * mapping (partsDeal.hold) keeps the step in report mode whatever mode is
+ * asked for; the reports say why.
  */
 export async function syncPartsDeals(ctx, run, stats) {
   const { api, db, mapping, settings } = ctx;
@@ -131,6 +179,24 @@ export async function syncPartsDeals(ctx, run, stats) {
   const amountProp = cfg.dealProperties.amountFrom ? headerObj.properties[cfg.dealProperties.amountFrom] : null;
   const ownerProp = cfg.dealProperties.ownerFrom ? headerObj.properties[cfg.dealProperties.ownerFrom] : null;
 
+  // The stage rule that fits a quote, by the values given (staging, or HubSpot read again).
+  const stageFor = (properties) => policy.stages.find((entry) => stageRuleFits(entry.when, (key) => properties?.[headerObj.properties[key]])) || null;
+  // The close date of a deal: the first usable date the stage rule names on the quote (at noon UTC, so the day reads the
+  // same in every US time zone), otherwise the day the deal is created; without closeDateFrom, closeDateDays after that day.
+  const closeDateFor = (entry, properties) => {
+    if (!entry?.closeDateFrom?.length) return new Date(run.startedAt.getTime() + cfg.dealProperties.closeDateDays * MS_PER_DAY).toISOString();
+    for (const key of entry.closeDateFrom) {
+      const day = dayOf(properties?.[headerObj.properties[key]]);
+      if (day) return `${day}T12:00:00.000Z`;
+    }
+    return run.startedAt.toISOString();
+  };
+  const stageLabels = new Map(policy.stages.map((entry) => [entry.id, entry.label]));
+  const withStage = (properties) => {
+    const entry = stageFor(properties);
+    return entry ? { stage: entry.id, stageLabel: stageLabels.get(entry.id) ?? entry.dealstage, closeDate: closeDateFor(entry, properties) } : { stage: null, stageLabel: null, closeDate: null };
+  };
+
   const numberCount = new Map();
   for (const id of candidates) {
     const number = info.get(id)?.properties?.[quoteProp];
@@ -161,6 +227,7 @@ export async function syncPartsDeals(ctx, run, stats) {
       amount: amountProp ? String(p[amountProp] ?? '').trim() : '',
       partsClass,
       createdAt: record.createdAt,
+      ...withStage(p),
     });
     const created = record.createdAt ? Date.parse(record.createdAt) : NaN;
     if (!(created < backlogEnds)) {
@@ -216,11 +283,21 @@ export async function syncPartsDeals(ctx, run, stats) {
     const pipelines = await api.pipelines(dealObj.objectType);
     const pipeline = pipelines.find((p) => String(p.id) === String(policy.pipeline));
     const stage = pipeline?.stages?.find((s) => String(s.id) === String(policy.dealstage));
+    const byId = new Map((pipeline?.stages || []).map((s) => [String(s.id), s]));
+    for (const entry of stats.stageRules) {
+      entry.found = byId.has(String(entry.dealstage));
+      entry.label ??= byId.get(String(entry.dealstage))?.label ?? null;
+      if (entry.label) stageLabels.set(entry.id, entry.label);
+    }
     stats.pipelineFound = Boolean(pipeline);
-    stats.stageFound = Boolean(stage);
+    stats.stageFound = stats.stageRules.length > 0 && stats.stageRules.every((entry) => entry.found);
     stats.pipelineLabel = pipeline?.label ?? null;
     stats.stageLabel = stage?.label ?? null;
     stats.stages = (pipeline?.stages || []).map((s) => ({ id: String(s.id), label: String(s.label ?? '') }));
+    for (const id of due) {
+      const row = rows.get(id);
+      if (row.stage) row.stageLabel = stageLabels.get(row.stage) ?? row.stageLabel;
+    }
   }
   const canCreate = stats.pipelineFound && stats.stageFound;
 
@@ -230,6 +307,7 @@ export async function syncPartsDeals(ctx, run, stats) {
       if (applying) stats.planned += 1;
       else stats.proposed += 1;
       stats.proposedByClass[rows.get(id).partsClass] += 1;
+      if (rows.get(id).stage) stats.proposedByStage[rows.get(id).stage] += 1;
       settle(id, applying ? 'pending' : 'proposed');
     }
     return finish(ctx, run, stats, rows);
@@ -244,13 +322,14 @@ export async function syncPartsDeals(ctx, run, stats) {
       settle(id, 'pending');
     } else {
       stats.failed += 1;
-      settle(id, 'failed', { error: `the ${stats.pipelineFound ? 'stage' : 'pipeline'} set for parts deals no longer exists in HubSpot` });
+      settle(id, 'failed', { error: `the ${stats.pipelineFound ? 'stage' : 'pipeline'} set for parts deals does not exist in HubSpot` });
     }
   }
   if (selected.length === 0) return finish(ctx, run, stats, rows);
 
   // The values a deal gets are read from the quote again, with the quote's companies and contacts.
-  const wanted = [...new Set([quoteProp, nameProp, amountProp, ownerProp].filter(Boolean))];
+  const ruleProps = policy.stages.flatMap((entry) => [entry.when?.property, ...entry.closeDateFrom]).filter(Boolean).map((key) => headerObj.properties[key]);
+  const wanted = [...new Set([quoteProp, nameProp, amountProp, ownerProp, ...ruleProps].filter(Boolean))];
   const fresh = new Map((await api.batchRead(headerObj.objectType, selected, wanted)).map((record) => [String(record.id), record]));
   const related = {};
   for (const name of ['company', 'contact']) {
@@ -260,7 +339,6 @@ export async function syncPartsDeals(ctx, run, stats) {
     const only = Array.isArray(assoc.onlyFromTypeIds) && assoc.onlyFromTypeIds.length ? new Set(assoc.onlyFromTypeIds) : null;
     related[name] = new Map([...map].map(([id, list]) => [id, list.filter((a) => !only || (a.types || []).some((t) => only.has(t.typeId))).map((a) => a.id)]));
   }
-  const closeDate = new Date(run.startedAt.getTime() + cfg.dealProperties.closeDateDays * MS_PER_DAY).toISOString();
 
   const inputs = [];
   for (const id of selected) {
@@ -273,7 +351,10 @@ export async function syncPartsDeals(ctx, run, stats) {
       continue;
     }
     const p = quote.properties || {};
-    const properties = { ...cfg.dealProperties.static, pipeline: policy.pipeline, dealstage: policy.dealstage, closedate: closeDate };
+    // The stage is decided from what the quote says now, not from the staging copy.
+    const entry = stageFor(p);
+    Object.assign(rows.get(id), withStage(p));
+    const properties = { ...cfg.dealProperties.static, ...entry.static, pipeline: policy.pipeline, dealstage: entry.dealstage, closedate: closeDateFor(entry, p) };
     properties.dealname = !nameProp || isBlank(p[nameProp]) ? `Quote ${String(number).trim()}` : String(p[nameProp]).trim();
     if (amountProp && !isBlank(p[amountProp])) properties.amount = String(p[amountProp]).trim();
     if (ownerProp && !isBlank(p[ownerProp])) properties.hubspot_owner_id = String(p[ownerProp]).trim();
@@ -283,7 +364,7 @@ export async function syncPartsDeals(ctx, run, stats) {
     for (const name of Object.keys(related)) {
       for (const toId of related[name].get(id) || []) associations.push({ toId, category: cfg.associations[name].category, typeId: cfg.associations[name].typeId });
     }
-    inputs.push({ ref: id, properties, associations });
+    inputs.push({ ref: id, properties, associations, stage: entry.id });
   }
 
   const outcome = await api.createObjects(dealObj.objectType, inputs, { matchProperty: dealQuoteProp });
@@ -294,9 +375,10 @@ export async function syncPartsDeals(ctx, run, stats) {
     const row = rows.get(String(made.ref));
     stats.created += 1;
     stats.createdByClass[row.partsClass] += 1;
+    stats.createdByStage[input.stage] += 1;
     settle(row.id, 'created', { dealIds: [made.id] });
     log.push({ dealId: made.id, headerId: row.id, quoteNumber: row.quoteNumber, partsClass: row.partsClass, properties: input.properties, associations: input.associations });
-    if (stats.changes.length < MAX_ROWS) stats.changes.push({ dealId: made.id, headerId: row.id, quoteNumber: row.quoteNumber, partsClass: row.partsClass, name: input.properties.dealname, amount: input.properties.amount ?? '' });
+    if (stats.changes.length < MAX_ROWS) stats.changes.push({ dealId: made.id, headerId: row.id, quoteNumber: row.quoteNumber, partsClass: row.partsClass, name: input.properties.dealname, amount: input.properties.amount ?? '', stage: input.stage, stageLabel: row.stageLabel, closeDate: input.properties.closedate });
   }
   // A deal HubSpot reports without saying which input it was is logged all the same, so it is never lost.
   for (const made of outcome.unmatched) {
@@ -317,8 +399,8 @@ export async function syncPartsDeals(ctx, run, stats) {
 export function partsDealText(row, stats) {
   const quote = stats.quoteLabel || 'Epicor Quote';
   const texts = {
-    proposed: `The ${quote} has no deal; a parts deal would be created`,
-    pending: `The ${quote} has no deal; a parts deal is created on a coming live run`,
+    proposed: `The ${quote} has no deal; a parts deal would be created${row.stageLabel ? ` in ${row.stageLabel}` : ''}`,
+    pending: `The ${quote} has no deal; a parts deal is created${row.stageLabel ? ` in ${row.stageLabel}` : ''} on a coming live run`,
     in_grace: `The ${quote} has no deal and is newer than the grace period of ${stats.graceHours} hours`,
     not_selected: `The ${quote} has no deal; no parts deal is created for its class`,
     not_backlog: `The ${quote} has no deal and was created on or after ${stats.backlogBefore}; new quotes are left to the portal's workflow`,
@@ -346,7 +428,7 @@ async function finish(ctx, run, stats, rows = new Map()) {
       key: row.quoteNumber,
       detail: partsDealText(row, stats),
       reason: cfg.reasons[row.result] ?? null,
-      context: { name: row.name, amount: row.amount, partsClass: row.partsClass, createdAt: row.createdAt, ...(row.dealIds ? { dealIds: row.dealIds } : {}) },
+      context: { name: row.name, amount: row.amount, partsClass: row.partsClass, createdAt: row.createdAt, ...(row.stage ? { stage: row.stage, stageLabel: row.stageLabel, closeDate: row.closeDate } : {}), ...(row.dealIds ? { dealIds: row.dealIds } : {}) },
       vars: { quoteNumber: row.quoteNumber },
     })),
     now: run.startedAt,

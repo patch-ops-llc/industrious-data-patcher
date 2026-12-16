@@ -67,7 +67,7 @@ export class FakeHubSpot {
     // hs_merged_object_ids ("Merged record IDs") is HubSpot's own property on the standard objects.
     const builtIn = ['hs_object_id', dates.created, dates.modified, ...(custom ? [] : ['hs_merged_object_ids'])];
     for (const p of builtIn) props.set(p, { name: p, label: p, type: 'string', hubspotDefined: true });
-    for (const p of properties) props.set(p.name ?? p, { name: p.name ?? p, label: p.label ?? p.name ?? p, type: p.type ?? 'string', hubspotDefined: false });
+    for (const p of properties) props.set(p.name ?? p, { name: p.name ?? p, label: p.label ?? p.name ?? p, type: p.type ?? 'string', hubspotDefined: false, ...(p.options ? { options: p.options } : {}) });
     this.types.set(type, { type, custom, name, dates, props, records: new Map(), merged: new Map(), primaryDisplayProperty, secondaryDisplayProperties });
   }
 

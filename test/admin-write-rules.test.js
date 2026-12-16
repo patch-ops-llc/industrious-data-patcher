@@ -103,11 +103,14 @@ test('admin: the checks and write rules are on the Overview and Review pages wit
   assert.ok(rowsOf(orphans.text)[0].includes('<td data-label="Quoted">false</td>'));
   assert.match(rowsOf(orphans.text)[0], /No action for Industrious\. This Epicor Quote Line Item carries quote number 9001, which is on no Epicor Quote\./);
 
-  // Parts deals: the backlog quotes, flagged or not, the workflows a created deal would set off, and no stage chosen.
+  // Parts deals: the backlog quotes, flagged or not, the workflows a created deal would set off, the stage each deal would go into, and the hold.
   const parts = await a.request('GET', '/review/list?list=parts_deal', { cookie });
   assert.equal(parts.status, 200);
   assert.match(parts.text, /<h2>Parts deals for quotes with no deal <span class="badge info">Report only<\/span><\/h2>/);
-  assert.match(parts.text, /No stage is chosen for these deals yet/);
+  assert.match(parts.text, /Held, so nothing is created whatever the mode: A created parts deal would reach Epicor through Jitterbit/);
+  assert.match(parts.text, /<div class="notice info"><p><strong>Held: nothing is created, whatever the mode\.<\/strong> A created parts deal would reach Epicor through Jitterbit/);
+  assert.match(parts.text, /<li>Every created deal: workflow 1713001647 writes the deal&#39;s ID to the quote|<li>Every created deal: workflow 1713001647 writes the deal's ID to the quote/);
+  assert.match(parts.text, /<th>Deal stage<\/th><th>Close date<\/th>/);
   const partRows = rowsOf(parts.text);
   assert.equal(partRows.length, 2);
   const flagged = partRows.find((row) => row.includes(link(P.quote, ids.backlog)));
@@ -116,12 +119,12 @@ test('admin: the checks and write rules are on the Overview and Review pages wit
   assert.ok(flagged.includes('<td data-label="Quote name">Seal kit &lt;b&gt;</td>'), flagged);
   assert.ok(flagged.includes('<td data-label="Parts inquiry">Flagged: parts flag is Yes</td>'));
   assert.ok(partRows.find((row) => row.includes(link(P.quote, ids.notFlagged))).includes('<td data-label="Parts inquiry">Not flagged, no parts line</td>'));
-  assert.match(parts.text, /<h3>Workflows a created deal would set off<\/h3>/);
+  assert.match(parts.text, /<h3>Workflows a created deal would set off, or that were checked<\/h3>/);
   for (const workflow of ['1695293054', '1744251267', '1632151885', '1632139168', '560066058']) assert.ok(parts.text.includes(workflow), workflow);
   const onlyProposed = await a.request('GET', '/review/list?list=parts_deal&status=proposed', { cookie });
   assert.equal(rowsOf(onlyProposed.text).length, 1);
   const partsCsv = csvLines((await a.request('GET', '/review/list.csv?list=parts_deal', { cookie })).text);
-  assert.equal(partsCsv[0].split(',').slice(0, 9).join(','), 'Epicor Quote record ID,HubSpot link,Result,Quote number,Quote name,Quote amount,Parts inquiry,Quote created,Deal');
+  assert.equal(partsCsv[0].split(',').slice(0, 11).join(','), 'Epicor Quote record ID,HubSpot link,Result,Quote number,Quote name,Quote amount,Parts inquiry,Quote created,Deal stage,Close date,Deal');
   assert.equal(partsCsv.length, 3);
   assert.ok(partsCsv.some((row) => row.startsWith(`${ids.backlog},https://app.hubspot.com/contacts/${PORTAL}/record/${P.quote}/${ids.backlog},Would be created,2004,Seal kit <b>,250,Flagged: parts flag is Yes,`)), partsCsv.join('\n'));
 
@@ -185,7 +188,7 @@ test('admin: the checks and write rules are on the Overview and Review pages wit
 
 test('admin: once the rules are switched on, the pages say so and offer what was archived, created and changed as downloads', async () => {
   const modes = { ORPHAN_LINE_ARCHIVE_MODE: 'apply', ORPHAN_TASK_ARCHIVE_MODE: 'apply', PARTS_DEAL_MODE: 'apply', PARTS_DEAL_STAGE: STAGE, DEAL_AMOUNT_MODE: 'apply' };
-  const h = await makePortalHarness({ settings: { ruleModes: { orphanLines: 'apply', orphanTasks: 'apply', partsDeal: 'apply', dealAmount: 'apply' }, partsDealStage: STAGE } });
+  const h = await makePortalHarness({ settings: { ruleModes: { orphanLines: 'apply', orphanTasks: 'apply', partsDeal: 'apply', dealAmount: 'apply' }, partsDealStage: STAGE }, mutateMapping: (m) => { m.partsDeal.hold.active = false; } });
   const { fake } = h;
   const ids = seed(fake);
   fake.advance(10);

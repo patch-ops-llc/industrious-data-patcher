@@ -67,6 +67,16 @@ export function partsDealText(p, dryRun) {
   const acted = applying && !dryRun
     ? `${n(p.created)} created (${by(p.createdByClass)})`
     : `${n(applying ? p.planned : p.proposed)} would be created (${by(p.proposedByClass)})`;
+  // With more than one stage rule: how the deals split over the stages.
+  const rules = p.stageRules || [];
+  const perStage = applying && !dryRun ? p.createdByStage : p.proposedByStage;
+  const split = rules.length > 1 && !p.undecided
+    ? ` By stage: ${rules.map((rule) => `${n(perStage?.[rule.id])} in ${rule.label ?? rule.dealstage}`).join(', ')}.`
+    : '';
+  const missing = rules.filter((rule) => rule.found === false).map((rule) => rule.dealstage);
+  const hold = p.held
+    ? ` Held, so nothing is created whatever the mode${p.askedMode === 'apply' ? ' (PARTS_DEAL_MODE asks for apply)' : ''}: ${String(p.hold?.reason ?? '').trim()}`
+    : '';
   const skipped = n(p.skipped?.quote_number_blank) + n(p.skipped?.quote_number_not_numeric) + n(p.skipped?.quote_number_on_multiple_quotes);
   const backlog = n(p.quotesWithoutDeal) - n(p.notBacklog);
   const extra = [
@@ -80,12 +90,12 @@ export function partsDealText(p, dryRun) {
   const stage = p.undecided
     ? ` No ${p.pipeline ? 'stage' : 'pipeline'} is chosen for these deals yet (PARTS_DEAL_${p.pipeline ? 'STAGE' : 'PIPELINE'}, or partsDeal.dealProperties in the mapping), so nothing is created whatever the mode.`
     : p.pipelineFound === false || p.stageFound === false
-    ? ` The ${p.pipelineFound === false ? `pipeline ${p.pipeline}` : `stage ${p.dealstage}`} set for parts deals does not exist in HubSpot: no deal can be created until it is corrected (partsDeal.dealProperties in the mapping, or PARTS_DEAL_PIPELINE and PARTS_DEAL_STAGE).`
+    ? ` The ${p.pipelineFound === false ? `pipeline ${p.pipeline}` : `stage ${missing.length ? missing.join(', ') : p.dealstage}`} set for parts deals does not exist in HubSpot: no deal can be created until it is corrected (partsDeal.dealProperties in the mapping, or PARTS_DEAL_PIPELINE and PARTS_DEAL_STAGE).`
     : '';
   const scope = p.backlogBefore
     ? `Backlog only: ${backlog} of them were created before ${p.backlogBefore} (${by(p.backlogByClass)}); the ${n(p.notBacklog)} created since are left to the portal's workflow and never get a deal from the service.`
     : 'No backlog date is set, so no quote counts as backlog and none gets a deal.';
-  return `Parts deals (${modeText(p.mode, dryRun)}): ${plural(p.quotesWithoutDeal, 'quote has', 'quotes have')} no deal (${by(p.byClass)}). ${scope} ${acted}${extra.length ? `, ${extra.join(', ')}` : ''}.${stage}`;
+  return `Parts deals (${modeText(p.mode, dryRun)}): ${plural(p.quotesWithoutDeal, 'quote has', 'quotes have')} no deal (${by(p.byClass)}). ${scope} ${acted}${extra.length ? `, ${extra.join(', ')}` : ''}.${split}${stage}${hold}`;
 }
 
 export function confidenceText(c) {
@@ -156,6 +166,7 @@ export function stepLists(mapping, settings = null) {
       title: 'Parts deals for quotes with no deal',
       about: `A pass over the backlog: an ${object(cfg.header).label} created before ${parts.backlogBefore ?? '(no date set)'} that has no ${object(cfg.deal).label} gets a parts deal like the one the portal's parts inquiry workflow creates, when HubSpot has no deal for it by association or by quote number. Quotes created since are left to that workflow and never get a deal from the service.`,
       sideEffects: cfg.sideEffects || [],
+      hold: parts.hold,
       step: 'parts_deal',
       record: object(cfg.header),
       other: object(cfg.deal),
@@ -168,6 +179,8 @@ export function stepLists(mapping, settings = null) {
         { label: 'Quote amount', kind: 'money', value: (item) => item.context?.amount },
         { label: 'Parts inquiry', kind: 'text', value: (item) => PARTS_CLASS_TITLES[item.context?.partsClass] ?? item.context?.partsClass },
         { label: 'Quote created', kind: 'when', value: (item) => item.context?.createdAt },
+        { label: 'Deal stage', kind: 'text', value: (item) => item.context?.stageLabel },
+        { label: 'Close date', kind: 'text', value: (item) => String(item.context?.closeDate ?? '').slice(0, 10) },
         { label: object(cfg.deal).label, kind: 'records', object: object(cfg.deal), value: (item) => item.context?.dealIds },
       ],
       log: { id: 'parts-deals', title: 'Download the deals created' },

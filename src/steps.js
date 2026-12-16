@@ -1,5 +1,5 @@
 // The four steps that do more than link records: orphan lines and tasks are
-// archived, parts deals are created for quotes with no deal, line confidence
+// flagged, parts deals are created for quotes with no deal, line confidence
 // is compared with deal confidence, and the deal amount follows the quote
 // amount. What is here is shared by the run report, the alerts and the admin
 // page: what each step found, in words, and what its Review list looks like.
@@ -25,13 +25,69 @@ export function modeText(mode, dryRun) {
 
 const orphanNames = { lines: 'Orphan lines', tasks: 'Orphan tasks' };
 
+/** True when a target flags its orphans instead of archiving them. */
+export const orphanFlags = (t) => Boolean(t?.flag) && t.mode !== 'apply';
+
+/** How an orphan target's mode reads next to its name: flagging follows DRY_RUN, archiving has a mode of its own. */
+export function orphanModeText(t, dryRun) {
+  if (!orphanFlags(t)) return modeText(t.mode, dryRun);
+  return dryRun ? 'flagged, not archived; this was a dry run, so nothing was written' : 'flagged, not archived';
+}
+
+/** The flag of one orphan target, in words. */
+export function orphanFlagText(t, dryRun) {
+  const f = t.flag;
+  const name = `"${f.label}" (${f.property})`;
+  const carry = n(f.alreadySet) + n(f.carried) + n(f.set);
+  const missing = f.state === 'missing'
+    ? ' The property is not in HubSpot yet; the first live run creates it.'
+    : f.state === 'failed' || f.state === 'unusable' || (!f.usable && !dryRun)
+      ? ' The property could not be created or used in HubSpot, so no flag was written.'
+      : '';
+  const held = n(f.held) + n(f.clearHeld)
+    ? ` ${n(f.held) + n(f.clearHeld)} left untouched because they carry a percent confidence (${n(f.held)} not flagged, ${n(f.clearHeld)} not cleared): a write to such a record would reach Epicor through Jitterbit.`
+    : '';
+  const failed = n(f.failed) + n(f.clearFailed) ? ` HubSpot refused ${n(f.failed) + n(f.clearFailed)} (${n(f.failed)} to set, ${n(f.clearFailed)} to clear).` : '';
+  const later = n(f.notAttempted) ? ` ${n(f.notAttempted)} left for the next run.` : '';
+  if (dryRun || !f.usable) {
+    return `Flag ${name}: ${n(f.alreadySet) + n(f.carried)} carry it, ${n(f.wouldSet)} would be flagged, ${n(f.wouldClear)} would be cleared.${missing}${held}`;
+  }
+  const logged = n(f.set) + n(f.cleared) && (n(f.logged?.set) !== n(f.set) || n(f.logged?.cleared) !== n(f.cleared))
+    ? ` (the database log holds ${n(f.logged?.set)} set and ${n(f.logged?.cleared)} cleared)`
+    : '';
+  return `Flag ${name}: ${carry} carry it (${n(f.set)} set in this run, ${n(f.alreadySet)} from before${n(f.carried) ? `, ${n(f.carried)} created again and still inside the grace period` : ''}), ${n(f.cleared)} cleared because the record is linked to its quote or no longer qualifies${logged}.${failed}${later}${held}`;
+}
+
+/** What became of the records archived earlier, for one orphan target, in words; null when none were archived. */
+export function orphanRestoreText(t, dryRun) {
+  const r = t.restore;
+  if (!r || !n(r.archived)) return null;
+  const returned = n(r.returnedBefore) + n(r.returned);
+  const restored = n(r.restoredBefore) + n(r.restored);
+  const acted = dryRun
+    ? `${restored} created again by the service, ${n(r.wouldRestore)} more would be`
+    : `${restored} created again by the service with the flag set${n(r.restored) ? ` (${n(r.restored)} in this run${n(r.logged) !== n(r.restored) ? `; the database log holds ${n(r.logged)}` : ''})` : ''}`;
+  const extra = [
+    n(r.waiting) ? `${n(r.waiting)} archived less than ${n(r.afterMinutes)} minutes ago and left for Jitterbit to send again` : '',
+    n(r.held) ? `${n(r.held)} not created again because the archived record carries a value that would reach Epicor` : '',
+    n(r.raced) ? `${n(r.raced)} sent by Jitterbit while the service looked` : '',
+    n(r.failed) ? `${n(r.failed)} failed` : '',
+    n(r.notAttempted) ? `${n(r.notAttempted)} left for the next run` : '',
+    n(r.noKey) ? `${n(r.noKey)} with no unique key in the log, which cannot be looked up` : '',
+  ].filter(Boolean);
+  return `Archived before archiving was stopped: ${n(r.archived)}. ${returned} came back from Jitterbit as a new record, ${acted}${extra.length ? `, ${extra.join(', ')}` : ''}.`;
+}
+
 /** One sentence block for one kind of orphan record (a target of summary.orphanArchive). */
 export function orphanText(t, dryRun) {
   const applying = t.mode === 'apply';
+  const flags = orphanFlags(t);
   const sampled = applying && t.sample !== null && t.sample !== undefined;
-  const acted = applying && !dryRun
-    ? `${n(t.archived)} archived${t.logged !== undefined && n(t.logged) !== n(t.archived) ? ` (the database log holds ${n(t.logged)} of them)` : ''}${sampled ? `, ${n(t.outsideSample)} more would be archived` : ''}`
-    : `${n(applying ? t.planned + n(t.outsideSample) : t.proposed)} would be archived`;
+  const acted = flags
+    ? `${n(t.proposed)} past the grace period`
+    : applying && !dryRun
+      ? `${n(t.archived)} archived${t.logged !== undefined && n(t.logged) !== n(t.archived) ? ` (the database log holds ${n(t.logged)} of them)` : ''}${sampled ? `, ${n(t.outsideSample)} more would be archived` : ''}`
+      : `${n(applying ? t.planned + n(t.outsideSample) : t.proposed)} would be archived`;
   const sample = sampled
     ? ` A sample is in force (${t.id === 'lines' ? 'ORPHAN_LINE_ARCHIVE_ONLY_IDS' : 'ORPHAN_TASK_ARCHIVE_ONLY_IDS'}): only the ${plural(t.sample, 'record', 'records')} it names can be archived, and the others are only reported.`
     : '';
@@ -48,14 +104,36 @@ export function orphanText(t, dryRun) {
   }
   if (n(t.kept?.blankQuoteNumber)) kept.push(`${n(t.kept.blankQuoteNumber)} with no quote number`);
   const below = t.id === 'tasks' && t.cutoff !== null && t.cutoff !== undefined
-    ? ` ${n(t.kept?.belowCutoff)} more with no ${t.parentLabel} ${n(t.kept?.belowCutoff) === 1 ? 'is' : 'are'} below the Key1 cutoff of ${t.cutoff} and never archived.`
+    ? ` ${n(t.kept?.belowCutoff)} more with no ${t.parentLabel} ${n(t.kept?.belowCutoff) === 1 ? 'is' : 'are'} below the Key1 cutoff of ${t.cutoff} and never ${flags ? 'flagged' : 'archived'}.`
     : '';
+  const flagText = flags ? ` ${orphanFlagText(t, dryRun)}` : '';
+  const restoreText = orphanRestoreText(t, dryRun) ? ` ${orphanRestoreText(t, dryRun)}` : '';
   const extra = [
     n(t.failed) ? `${n(t.failed)} failed` : '',
     n(t.notAttempted) ? `${n(t.notAttempted)} left for the next run` : '',
     n(t.noLongerOrphan) ? `${n(t.noLongerOrphan)} no longer orphans when read again` : '',
   ].filter(Boolean);
-  return `${orphanNames[t.id] ?? t.id} (${modeText(t.mode, dryRun)}): ${plural(t.withoutParent, `${t.label} has`, `${t.label} records have`)} a quote number that matches no ${t.parentLabel} and no ${t.parentLabel} linked. ${n(t.candidates)} qualify (${condition}): ${acted}, ${n(t.inGrace)} inside the ${n(t.graceHours)}-hour grace period${extra.length ? `, ${extra.join(', ')}` : ''}.${kept.length ? ` Left alone: ${kept.join(', ')}.` : ''}${below}${sample}`;
+  return `${orphanNames[t.id] ?? t.id} (${orphanModeText(t, dryRun)}): ${plural(t.withoutParent, `${t.label} has`, `${t.label} records have`)} a quote number that matches no ${t.parentLabel} and no ${t.parentLabel} linked. ${n(t.candidates)} qualify (${condition}): ${acted}, ${n(t.inGrace)} inside the ${n(t.graceHours)}-hour grace period${extra.length ? `, ${extra.join(', ')}` : ''}.${flagText}${kept.length ? ` Left alone: ${kept.join(', ')}.` : ''}${below}${sample}${restoreText}`;
+}
+
+/** The mark on created parts deals and the exclusions it waits for, in words; '' when the step has no mark. */
+export function partsMarkerText(p) {
+  const m = p.marker;
+  if (!m) return '';
+  const name = `"${m.label}" (${m.property})`;
+  const property = m.propertyState === 'exists' || m.propertyState === 'created'
+    ? `The deal property is in HubSpot${m.propertyState === 'created' ? ' (created in this run)' : ''}.`
+    : m.propertyState === 'missing'
+      ? 'The deal property is not in HubSpot yet; the first live run creates it.'
+      : 'The deal property could not be created or used in HubSpot.';
+  const missing = (m.exclusions || []).filter((w) => !w.ok);
+  const exclusions = !(m.exclusions || []).length
+    ? ''
+    : missing.length === 0
+      ? ` The exclusion for marked deals is in place in workflow ${m.exclusions.map((w) => w.workflow).join(' and ')}.`
+      : ` The exclusion for marked deals is not in place in workflow ${missing.map((w) => `${w.workflow} (${w.detail})`).join(' and ')}.`;
+  const blocked = p.blocked ? ` Until the property exists and every exclusion is in place, nothing is created whatever the mode${p.askedMode === 'apply' ? ' (PARTS_DEAL_MODE asks for apply)' : ''}.` : '';
+  return ` Every deal the service creates is marked ${name} = Yes. ${property}${exclusions}${blocked}`;
 }
 
 export function partsDealText(p, dryRun) {
@@ -64,9 +142,13 @@ export function partsDealText(p, dryRun) {
     const split = flaggedSplit(counts);
     return `${split.flagged} flagged as parts inquiry, ${split.notFlagged} not flagged (${n(counts?.parts_line)} with a parts line, ${n(counts?.neither)} with none)`;
   };
+  const sampled = applying && p.sample !== null && p.sample !== undefined;
   const acted = applying && !dryRun
-    ? `${n(p.created)} created (${by(p.createdByClass)})`
-    : `${n(applying ? p.planned : p.proposed)} would be created (${by(p.proposedByClass)})`;
+    ? `${n(p.created)} created (${by(p.createdByClass)})${sampled ? `, ${n(p.outsideSample)} more would be created` : ''}`
+    : `${n(applying ? p.planned + n(p.outsideSample) : p.proposed)} would be created (${by(p.proposedByClass)})`;
+  const sample = sampled
+    ? ` A sample is in force (PARTS_DEAL_ONLY_QUOTE_IDS): only the ${plural(p.sample, 'quote', 'quotes')} it names can get a deal, and the others are only reported.`
+    : '';
   // With more than one stage rule: how the deals split over the stages.
   const rules = p.stageRules || [];
   const perStage = applying && !dryRun ? p.createdByStage : p.proposedByStage;
@@ -95,7 +177,7 @@ export function partsDealText(p, dryRun) {
   const scope = p.backlogBefore
     ? `Backlog only: ${backlog} of them were created before ${p.backlogBefore} (${by(p.backlogByClass)}); the ${n(p.notBacklog)} created since are left to the portal's workflow and never get a deal from the service.`
     : 'No backlog date is set, so no quote counts as backlog and none gets a deal.';
-  return `Parts deals (${modeText(p.mode, dryRun)}): ${plural(p.quotesWithoutDeal, 'quote has', 'quotes have')} no deal (${by(p.byClass)}). ${scope} ${acted}${extra.length ? `, ${extra.join(', ')}` : ''}.${split}${stage}${hold}`;
+  return `Parts deals (${modeText(p.mode, dryRun)}): ${plural(p.quotesWithoutDeal, 'quote has', 'quotes have')} no deal (${by(p.byClass)}). ${scope} ${acted}${extra.length ? `, ${extra.join(', ')}` : ''}.${split}${stage}${hold}${partsMarkerText(p)}${sample}`;
 }
 
 export function confidenceText(c) {
@@ -134,7 +216,7 @@ export function dealAmountText(d, dryRun) {
 export function stepTexts(steps, dryRun) {
   const out = [];
   for (const target of steps?.orphanArchive?.targets || []) {
-    out.push({ id: `orphan_${target.id}`, title: orphanNames[target.id] ?? target.id, mode: target.mode, text: orphanText(target, dryRun), list: null, rule: target.rule });
+    out.push({ id: `orphan_${target.id}`, title: orphanNames[target.id] ?? target.id, mode: target.mode, flagging: orphanFlags(target), text: orphanText(target, dryRun), list: null, rule: target.rule });
   }
   if (steps?.partsDeal) out.push({ id: 'parts_deal', title: 'Parts deals', mode: steps.partsDeal.mode, text: partsDealText(steps.partsDeal, dryRun), list: PARTS_DEAL_LIST });
   if (steps?.confidenceCheck) out.push({ id: 'line_confidence', title: 'Confidence', mode: null, text: confidenceText(steps.confidenceCheck), list: LINE_CONFIDENCE_LIST });
@@ -272,6 +354,8 @@ export function orphanTargets(mapping, settings = null) {
     id: target.id,
     title: orphanNames[target.id] ?? target.id,
     mode: target.mode,
+    // The flag a record past the grace period gets instead of being archived; null when the target archives or has none.
+    flagging: target.flag && target.mode !== 'apply' ? { property: target.flag.property, label: target.flag.label } : null,
     graceHours: policy.graceHours,
     rule: target.rule.id,
     pair: `${target.rule.from}-${target.rule.to}`.replace(/[^A-Za-z0-9_-]/g, ''),

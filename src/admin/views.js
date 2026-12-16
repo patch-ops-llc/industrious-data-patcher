@@ -248,7 +248,9 @@ ${chips}
 function checksBlock(health, review) {
   const steps = stepTexts(health.steps, health.dryRun);
   if (!steps.length) return '';
-  const badge = (step) => (step.mode === null ? '<span class="badge info">Monitoring only</span>' : step.mode === 'apply' ? '<span class="badge warn">Switched on</span>' : '<span class="badge info">Report only</span>');
+  const badge = (step) => (step.flagging
+    ? '<span class="badge warn">Flagging, not archiving</span>'
+    : step.mode === null ? '<span class="badge info">Monitoring only</span>' : step.mode === 'apply' ? '<span class="badge warn">Switched on</span>' : '<span class="badge info">Report only</span>');
   return `
 <h3 class="checks-title">Checks and write rules</h3>
 <ul class="checks">
@@ -353,7 +355,7 @@ ${controls}
   const steps = stepTexts(summary, dry);
   const dealsHeld = Number(summary.dealAmount?.heldCount) || 0;
   const dealsFailed = (Number(summary.dealAmount?.failed) || 0) + (Number(summary.partsDeal?.failed) || 0)
-    + (summary.orphanArchive?.targets || []).reduce((sum, target) => sum + (Number(target.failed) || 0), 0);
+    + (summary.orphanArchive?.targets || []).reduce((sum, target) => sum + (Number(target.failed) || 0) + (Number(target.flag?.failed) || 0) + (Number(target.flag?.clearFailed) || 0) + (Number(target.restore?.failed) || 0), 0);
   const deal = steps.map((step) => `<p class="deal-line">${esc(step.text)}</p>`).join('\n');
 
   // Epicor Quote to Epicor Contact: the same run, counted the way that rule is described.

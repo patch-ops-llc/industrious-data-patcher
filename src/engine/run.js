@@ -20,7 +20,9 @@ import { newDealQuoteNumberStats, syncDealQuoteNumbers } from './dealQuoteNumber
 import { classifyLinks } from './health.js';
 import { ingestAll, objectsToIngest, resolveMergedTargets } from './ingest.js';
 import { archiveOrphans, newOrphanStats } from './orphans.js';
+import { ensureOwnedProperties } from './ownedProperties.js';
 import { newPartsDealStats, syncPartsDeals } from './partsDeals.js';
+import { restoreArchived } from './restore.js';
 
 const MAX_LINK_ROWS = 200_000;
 const MS_PER_DAY = 86_400_000;
@@ -38,7 +40,8 @@ export function startLockHeartbeat(db, holder, now) {
 
 function summarizeStatus(summary) {
   const failures = summary.rules.reduce((n, r) => n + r.failed, 0)
-    + (summary.orphanArchive ? summary.orphanArchive.targets.reduce((n, t) => n + t.failed, 0) : 0)
+    + (summary.ownedProperties || []).filter((p) => p.status === 'failed' || p.status === 'unusable').length
+    + (summary.orphanArchive ? summary.orphanArchive.targets.reduce((n, t) => n + t.failed + (t.flag ? t.flag.failed + t.flag.clearFailed : 0) + (t.restore ? t.restore.failed : 0), 0) : 0)
     + (summary.partsDeal ? summary.partsDeal.failed : 0)
     + (summary.dealAmount ? summary.dealAmount.failed : 0)
     + (summary.dealQuoteNumber ? summary.dealQuoteNumber.failed : 0);
@@ -129,7 +132,11 @@ async function recordLinkHealth(ctx, run, summary, { stamped = null, values }) {
  *    company, quote to Epicor Contact). Matching happens in the staging database.
  * 3. Orphan lines and tasks (orphans.js): a line that is not quoted, or a
  *    task at or above the Key1 cutoff, whose quote is not in HubSpot is
- *    archived once it is older than the grace period.
+ *    flagged "Waiting for quote header" once it is older than the grace
+ *    period, and the flag is cleared when its quote arrives. (A target in
+ *    mode "apply" archives instead; that was stopped on 2026-12-16.) The
+ *    records archived before then that Jitterbit did not send again are
+ *    created again, flagged (restore.js).
  * 4. Parts deals (partsDeals.js): a quote with no deal gets one.
  * 5. Line confidence against deal confidence (confidence.js): monitoring
  *    only, exceptions are listed.
@@ -139,9 +146,13 @@ async function recordLinkHealth(ctx, run, summary, { stamped = null, values }) {
  *    the deal it is associated with, when the deal has exactly one quote and
  *    no quote number yet (dealQuoteNumber.js).
  *
- * Steps 3, 4 and 6 each have a mode of their own, "report" unless it is set
- * to "apply": in report mode a step lists what it would do and writes
- * nothing, in a live run as well.
+ * Before step 1 the properties the service owns are looked up in HubSpot
+ * and, on a live run, created when they are missing (ownedProperties.js).
+ *
+ * Archiving in step 3 and steps 4 and 6 each have a mode of their own,
+ * "report" unless it is set to "apply": in report mode nothing is archived,
+ * created or changed, in a live run as well. Flagging in step 3 has no mode:
+ * it follows DRY_RUN, like the association rules.
  *
  * After step 4 every record is put under one Link Health reason per line
  * (health.js), and a live run brings the review list in line with it.
@@ -170,6 +181,7 @@ export async function executeRun(ctx, { mode = 'incremental', limit = null } = {
     startedAt: startedAt.toISOString(),
     finishedAt: null,
     status: 'failed',
+    ownedProperties: [],
     ingest: {},
     rules: [],
     merged: [],
@@ -223,6 +235,11 @@ export async function executeRun(ctx, { mode = 'incremental', limit = null } = {
 
     const dealCfg = mapping.dealAmount;
 
+    // The service's own properties come first: one that was just created is read with the records below.
+    summary.ownedProperties = await ensureOwnedProperties(ctx);
+    run.owned = summary.ownedProperties;
+    if (summary.ownedProperties.length) log.info('owned properties checked', { properties: summary.ownedProperties.map((p) => `${p.object}.${p.name}: ${p.status}`) });
+
     const ingested = await ingestAll(ctx, objectsToIngest(mapping), { full: mode === 'full', runId: summary.runId, startedAt });
     for (const [key, result] of Object.entries(ingested)) {
       const { changed, objectKey, ...counts } = result;
@@ -270,7 +287,11 @@ export async function executeRun(ctx, { mode = 'incremental', limit = null } = {
     summary.orphanArchive = newOrphanStats(mapping, settings);
     if (summary.orphanArchive) {
       await archiveOrphans(ctx, run, summary.orphanArchive);
-      for (const { items, failures, ...counts } of summary.orphanArchive.targets) log.info('orphan records processed', counts);
+      await restoreArchived(ctx, run, summary.orphanArchive);
+      for (const { items, failures, restore, ...counts } of summary.orphanArchive.targets) {
+        const { items: restoreItems, failures: restoreFailures, ...restoreCounts } = restore || {};
+        log.info('orphan records processed', { ...counts, restore: restore ? restoreCounts : null });
+      }
     }
     summary.partsDeal = newPartsDealStats(mapping, settings);
     if (summary.partsDeal) {

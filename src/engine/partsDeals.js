@@ -3,6 +3,8 @@ import { insertPartsDealsCreated, replaceAssociations, saveReviewItems, stagedRe
 import { reasonCode } from '../linkReasons.js';
 import { compareIds, isBlank, plainNumber } from '../util.js';
 import { overrideReason } from './health.js';
+import { ownedState, ownedUsable } from './ownedProperties.js';
+import { checkMarkerExclusions } from './workflowGuard.js';
 
 const MAX_ROWS = 50_000;
 const MS_PER_HOUR = 3_600_000;
@@ -54,6 +56,14 @@ export function newPartsDealStats(mapping, settings) {
     held: policy.held,
     hold: policy.hold,
     askedMode: policy.asked,
+    // marker: the mark every created deal carries, whether its property is in HubSpot, and whether each workflow that must
+    // leave marked deals out does so. blocked: one of them is not in place, so nothing is created whatever the mode.
+    marker: policy.marker ? { property: policy.marker.property, label: policy.marker.label, value: policy.marker.value, propertyState: null, exclusions: [], ok: false } : null,
+    blocked: false,
+    // sample: how many quotes the sample names (PARTS_DEAL_ONLY_QUOTE_IDS), or null when every quote is in scope.
+    // outsideSample: quotes that would get a deal and are not named.
+    sample: policy.mode === 'apply' && policy.only ? policy.only.size : null,
+    outsideSample: 0,
     pipelineFound: null,
     stageFound: null,
     pipelineLabel: null,
@@ -140,6 +150,17 @@ export function newPartsDealStats(mapping, settings) {
  * twice; every created deal is logged in parts_deals_created. A hold in the
  * mapping (partsDeal.hold) keeps the step in report mode whatever mode is
  * asked for; the reports say why.
+ *
+ * Every created deal carries the service's mark (partsDeal.marker, the
+ * checkbox "Created by cleanup service"), set in the same request that
+ * creates the deal, so a workflow never sees the deal without it. Two
+ * workflows of the portal would carry a new deal on to Epicor through
+ * Jitterbit; each must leave marked deals out. Every run reads them and
+ * checks that (workflowGuard.js); until the mark's property exists and every
+ * exclusion is in place, nothing is created, whatever the mode.
+ *
+ * A sample (PARTS_DEAL_ONLY_QUOTE_IDS) narrows what mode "apply" creates to
+ * the quotes it names; the others are reported as in report mode.
  */
 export async function syncPartsDeals(ctx, run, stats) {
   const { api, db, mapping, settings } = ctx;
@@ -166,6 +187,22 @@ export async function syncPartsDeals(ctx, run, stats) {
   }
   candidates.sort(compareIds);
   stats.quotesWithoutDeal = candidates.length;
+
+  // The mark and the exclusions it waits for are checked on every run, so every report says whether a deal could be created.
+  let applying = policy.mode === 'apply';
+  if (policy.marker) {
+    stats.marker.propertyState = ownedState(run.owned, cfg.deal, policy.marker.property)?.status ?? null;
+    stats.marker.exclusions = await checkMarkerExclusions(api, policy.marker);
+    stats.marker.ok = ownedUsable(run.owned, cfg.deal, policy.marker.property) && stats.marker.exclusions.every((w) => w.ok);
+    if (!stats.marker.ok) {
+      stats.blocked = true;
+      if (applying) {
+        applying = false;
+        stats.mode = 'report';
+        stats.sample = null;
+      }
+    }
+  }
   if (candidates.length === 0) return finish(ctx, run, stats);
 
   const info = await stagedRecordInfo(db, { objectKey: cfg.header, ids: candidates });
@@ -301,9 +338,21 @@ export async function syncPartsDeals(ctx, run, stats) {
   }
   const canCreate = stats.pipelineFound && stats.stageFound;
 
-  if (policy.mode !== 'apply' || api.dryRun) {
+  // With a sample in force, only the quotes it names get a deal; the rest are reported.
+  if (applying && policy.only) {
+    const outside = due.filter((id) => !policy.only.has(id));
+    for (const id of outside) {
+      stats.outsideSample += 1;
+      stats.proposed += 1;
+      stats.proposedByClass[rows.get(id).partsClass] += 1;
+      if (rows.get(id).stage) stats.proposedByStage[rows.get(id).stage] += 1;
+      settle(id, 'proposed');
+    }
+    due = due.filter((id) => policy.only.has(id));
+  }
+
+  if (!applying || api.dryRun) {
     for (const id of due) {
-      const applying = policy.mode === 'apply';
       if (applying) stats.planned += 1;
       else stats.proposed += 1;
       stats.proposedByClass[rows.get(id).partsClass] += 1;
@@ -359,6 +408,8 @@ export async function syncPartsDeals(ctx, run, stats) {
     if (amountProp && !isBlank(p[amountProp])) properties.amount = String(p[amountProp]).trim();
     if (ownerProp && !isBlank(p[ownerProp])) properties.hubspot_owner_id = String(p[ownerProp]).trim();
     properties[dealQuoteProp] = String(number).trim();
+    // The mark goes into the request that creates the deal, so no workflow sees the deal without it.
+    if (policy.marker) properties[policy.marker.property] = policy.marker.value;
     delete properties[NEVER_WRITTEN];
     const associations = [{ toId: id, category: cfg.associations.quote.category, typeId: cfg.associations.quote.typeId }];
     for (const name of Object.keys(related)) {

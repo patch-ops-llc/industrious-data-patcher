@@ -223,10 +223,17 @@ test('staging database: migrations create every table once, are safe to repeat, 
   const tables = (await db.query(`SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() ORDER BY 1`)).rows.map((r) => r.table_name);
   assert.deepEqual(tables, [
     'admin_password', 'alert_settings', 'alert_state', 'association_actions', 'contact_cleanup_removals', 'deal_amount_baselines', 'deal_amount_changes', 'deal_amount_holds',
-    'deal_quote_number_writes', 'ingest_cursors', 'merged_lookups', 'parts_deals_created', 'record_archives', 'review_items', 'run_lock', 'runs', 'schedule_settings', 'schema_migrations',
+    'deal_quote_number_writes', 'ingest_cursors', 'merged_lookups', 'parts_deals_created', 'record_archives', 'record_flag_changes', 'review_items', 'run_lock', 'runs', 'schedule_settings', 'schema_migrations',
     'staging_associations', 'staging_records',
   ]);
   assert.ok(applied.includes('010_archive_parts_deals_amounts.sql'));
+  // Migration 011: what became of an archived record, and the log of flags set and cleared.
+  assert.ok(applied.includes('011_orphan_flag_restore.sql'));
+  const outcome = (await db.query(
+    `SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'record_archives'
+     AND column_name IN ('outcome', 'outcome_at', 'outcome_run_id', 'live_hubspot_id', 'restored_properties') ORDER BY 1`,
+  )).rows.map((r) => r.column_name);
+  assert.deepEqual(outcome, ['live_hubspot_id', 'outcome', 'outcome_at', 'outcome_run_id', 'restored_properties']);
   // The columns behind "only when the quote gained a new line" (migration 003).
   const added = (await db.query(
     `SELECT table_name, column_name, data_type FROM information_schema.columns

@@ -600,14 +600,80 @@ export async function recordArchiveCounts(db) {
   return Object.fromEntries(rows.map((row) => [row.object_key, row.n]));
 }
 
-/** The records the service archived, newest first. */
+/** The records the service archived, newest first, each with what became of it (outcome, liveId). */
 export async function recordArchives(db, { limit = 100_000 } = {}) {
   const { rows } = await db.query(
-    `SELECT run_id, object_key, object_type, hubspot_id, record_key, quote_number, reason, properties, hs_created_at, archived_at FROM record_archives
+    `SELECT run_id, object_key, object_type, hubspot_id, record_key, quote_number, reason, properties, hs_created_at, archived_at, outcome, outcome_at, live_hubspot_id FROM record_archives
      ORDER BY archived_at DESC, length(hubspot_id), hubspot_id LIMIT $1`,
     [limit],
   );
-  return rows.map((row) => ({ runId: row.run_id, objectKey: row.object_key, objectType: row.object_type, id: row.hubspot_id, recordKey: row.record_key, quoteNumber: row.quote_number, reason: row.reason, properties: row.properties || {}, createdAt: row.hs_created_at ? iso(row.hs_created_at) : null, archivedAt: iso(row.archived_at) }));
+  return rows.map((row) => ({ runId: row.run_id, objectKey: row.object_key, objectType: row.object_type, id: row.hubspot_id, recordKey: row.record_key, quoteNumber: row.quote_number, reason: row.reason, properties: row.properties || {}, createdAt: row.hs_created_at ? iso(row.hs_created_at) : null, archivedAt: iso(row.archived_at), outcome: row.outcome ?? null, outcomeAt: row.outcome_at ? iso(row.outcome_at) : null, liveId: row.live_hubspot_id ?? null }));
+}
+
+/** How many archived records of one object are settled, by outcome: { returned, restored, superseded, open }. */
+export async function recordArchiveOutcomes(db, { objectKey }) {
+  const { rows } = await db.query(
+    "SELECT coalesce(outcome, 'open') AS outcome, count(*)::int AS n FROM record_archives WHERE object_key = $1 GROUP BY 1",
+    [objectKey],
+  );
+  return { returned: 0, restored: 0, superseded: 0, open: 0, ...Object.fromEntries(rows.map((row) => [row.outcome, row.n])) };
+}
+
+/** The archived records of one object that are not settled yet, newest first: [{ rowId, id, recordKey, quoteNumber, properties, archivedAt }]. */
+export async function openRecordArchives(db, { objectKey }) {
+  const { rows } = await db.query(
+    `SELECT id, hubspot_id, record_key, quote_number, properties, archived_at FROM record_archives
+     WHERE object_key = $1 AND outcome IS NULL ORDER BY archived_at DESC, id DESC`,
+    [objectKey],
+  );
+  return rows.map((row) => ({ rowId: String(row.id), id: row.hubspot_id, recordKey: row.record_key, quoteNumber: row.quote_number, properties: row.properties || {}, archivedAt: iso(row.archived_at) }));
+}
+
+/** Records what became of archived records. rows: [{ rowId, outcome, liveId, properties }]; a row that is settled already is left as it is. */
+export async function settleRecordArchives(db, { runId, rows, now }) {
+  for (const group of chunk(rows, BULK)) {
+    const data = group.map((r) => ({ id: String(r.rowId), outcome: r.outcome, live: r.liveId === null || r.liveId === undefined ? null : String(r.liveId), properties: r.properties ?? null }));
+    await db.query(
+      `UPDATE record_archives AS a SET outcome = x.outcome, outcome_at = $3::timestamptz, outcome_run_id = $1, live_hubspot_id = x.live, restored_properties = x.properties
+       FROM jsonb_to_recordset($2::jsonb) AS x(id text, outcome text, live text, properties jsonb)
+       WHERE a.id = x.id::bigint AND a.outcome IS NULL`,
+      [runId, JSON.stringify(data), iso(now)],
+    );
+  }
+}
+
+/** The archived records one run created again, of one object, as the database holds them. */
+export async function recordRestoresOfRun(db, { runId, objectKey }) {
+  const { rows } = await db.query(
+    `SELECT hubspot_id, live_hubspot_id, record_key, quote_number, restored_properties FROM record_archives
+     WHERE outcome_run_id = $1 AND object_key = $2 AND outcome = 'restored' ORDER BY length(hubspot_id), hubspot_id`,
+    [runId, objectKey],
+  );
+  return rows.map((row) => ({ id: row.hubspot_id, liveId: row.live_hubspot_id, recordKey: row.record_key, quoteNumber: row.quote_number, properties: row.restored_properties || {} }));
+}
+
+/** Keeps every flag a live run set or cleared. rows: [{ objectKey, objectType, id, recordKey, quoteNumber, property, value, reason }]. */
+export async function insertRecordFlagChanges(db, { runId, rows, now }) {
+  for (const group of chunk(rows, BULK)) {
+    const data = group.map((r) => ({ object_key: r.objectKey, object_type: r.objectType, hubspot_id: String(r.id), record_key: String(r.recordKey ?? ''), quote_number: String(r.quoteNumber ?? ''), property: r.property, value: String(r.value ?? ''), reason: r.reason }));
+    await db.query(
+      `INSERT INTO record_flag_changes (run_id, object_key, object_type, hubspot_id, record_key, quote_number, property, value, reason, changed_at)
+       SELECT $1, x.object_key, x.object_type, x.hubspot_id, x.record_key, x.quote_number, x.property, x.value, x.reason, $3::timestamptz
+       FROM jsonb_to_recordset($2::jsonb) AS x(object_key text, object_type text, hubspot_id text, record_key text, quote_number text, property text, value text, reason text)`,
+      [runId, JSON.stringify(data), iso(now)],
+    );
+  }
+}
+
+/** How many flags one run set and cleared on the records of one object, as the database holds them: { set, cleared }. */
+export async function recordFlagChangesOfRun(db, { runId, objectKey }) {
+  const { rows } = await db.query(
+    "SELECT (value <> '') AS is_set, count(*)::int AS n FROM record_flag_changes WHERE run_id = $1 AND object_key = $2 GROUP BY 1",
+    [runId, objectKey],
+  );
+  const out = { set: 0, cleared: 0 };
+  for (const row of rows) out[row.is_set ? 'set' : 'cleared'] = row.n;
+  return out;
 }
 
 /** The records one run archived of one object, as the database holds them. */

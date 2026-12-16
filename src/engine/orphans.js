@@ -1,7 +1,8 @@
 import { orphanArchivePolicy, skipBelowPolicy } from '../config.js';
-import { insertRecordArchives, markMissingByIds, recordArchivesOfRun, stagedPropertyValues, stagedRecordInfo } from '../db/store.js';
+import { insertRecordArchives, insertRecordFlagChanges, markMissingByIds, recordArchivesOfRun, recordFlagChangesOfRun, setStagedProperty, stagedPropertyValues, stagedRecordInfo } from '../db/store.js';
 import { compareIds, isBlank, plainNumber } from '../util.js';
 import { overrideReason, pairOf } from './health.js';
+import { ownedState, ownedUsable } from './ownedProperties.js';
 
 const MAX_ROWS = 50_000;
 const MS_PER_HOUR = 3_600_000;
@@ -42,6 +43,34 @@ function newTargetStats(target, mapping, policy) {
     sample: target.mode === 'apply' && target.only ? target.only.size : null,
     outsideSample: 0,
     kept: { flagNotFalse: 0, flagNotRead: 0, belowCutoff: 0, keyNotANumber: 0, blankQuoteNumber: 0 },
+    // The flag that takes the place of archiving (null when the target has none, or archives): see flagOrphans.
+    flag: target.flag && target.mode !== 'apply'
+      ? {
+        property: target.flag.property,
+        label: target.flag.label,
+        // exists, created, missing (a dry run would create it), unusable or failed: the property in HubSpot in this run.
+        state: null,
+        usable: false,
+        // Orphans past the grace period that carried the flag already, and ones inside it that carry it (records created again).
+        alreadySet: 0,
+        carried: 0,
+        set: 0,
+        wouldSet: 0,
+        failed: 0,
+        // Not flagged because the record carries a value that makes any write to it reach Epicor (neverFlagWhenKnown).
+        held: 0,
+        notAttempted: 0,
+        // Records that carry the flag and are no longer orphans: linked to their quote, or no longer one that qualifies.
+        cleared: 0,
+        wouldClear: 0,
+        clearFailed: 0,
+        clearHeld: 0,
+        // Rows the database holds for this run in record_flag_changes, read back after they were written.
+        logged: { set: 0, cleared: 0 },
+      }
+      : null,
+    // What became of the records archived earlier (restore.js); null until that step has looked.
+    restore: null,
     items: [],
     itemsTruncated: false,
     failures: [],
@@ -51,7 +80,7 @@ function newTargetStats(target, mapping, policy) {
 export function newOrphanStats(mapping, settings) {
   const policy = orphanArchivePolicy(mapping, settings);
   if (!policy) return null;
-  return { graceHours: policy.graceHours, maxPerRun: policy.maxPerRun, targets: policy.targets.map((target) => newTargetStats(target, mapping, policy)) };
+  return { graceHours: policy.graceHours, maxPerRun: policy.maxPerRun, restoreAfterMinutes: policy.restore?.afterMinutes ?? null, targets: policy.targets.map((target) => newTargetStats(target, mapping, policy)) };
 }
 
 /**
@@ -73,8 +102,21 @@ export function newOrphanStats(mapping, settings) {
  * A record with a blank quote number is never archived here: no header can be
  * expected for it, and the association rule already reports it.
  *
- * Mode "report" (the default) only lists what would be archived, whatever
- * DRY_RUN says. Mode "apply" archives on a live run. Before a record is
+ * Archiving was stopped on 2026-12-16 (Zach's decision): an orphan is
+ * flagged instead. A target that names a flag (flagProperty, a checkbox the
+ * service owns, "Waiting for quote header") and is not in mode "apply" sets
+ * the flag on every orphan past the grace period and clears it as soon as the
+ * record is linked to its quote, or is no longer an orphan that qualifies.
+ * Flagging has no mode of its own: it follows DRY_RUN, like the association
+ * rules. A flagged record counts as expected in Link Health. The flag is
+ * neither set nor cleared on a record that carries one of neverFlagWhenKnown
+ * (a line with a percent confidence): any write to such a line puts it on the
+ * list Jitterbit reads to update Epicor. Every flag set or cleared is logged
+ * in record_flag_changes.
+ *
+ * Mode "report" (the default) archives nothing, whatever DRY_RUN says: it
+ * flags, or without a flag only lists. Mode "apply" archives on a live run
+ * and does not flag. Before a record is
  * archived it is read from HubSpot again, with its associations, and HubSpot
  * is searched for a quote with its number; only a record that is still an
  * orphan is archived. Every archive is logged in record_archives with the
@@ -108,6 +150,16 @@ async function archiveTarget(ctx, run, policy, target, stats, budget) {
   const toObj = mapping.objects[rule.to];
   const pair = pairOf(rule);
   const found = run.outcomes.get(pair) || new Map();
+  // The records that carry the flag now, by the staging copy (read at the start of this run).
+  const flagging = Boolean(stats.flag);
+  const carrying = new Set();
+  if (flagging) {
+    stats.flag.state = ownedState(run.owned, rule.from, target.flag.property)?.status ?? null;
+    stats.flag.usable = ownedUsable(run.owned, rule.from, target.flag.property);
+    for (const [id, value] of await stagedPropertyValues(db, { objectKey: rule.from, property: target.flag.property })) {
+      if (String(value ?? '').trim().toLowerCase() === 'true') carrying.add(id);
+    }
+  }
   const skip = skipBelowPolicy(mapping, rule, settings);
   stats.cutoff = skip?.cutoff ?? null;
   const quoteProp = fromObj.properties[rule.match[0].from];
@@ -135,7 +187,7 @@ async function archiveTarget(ctx, run, policy, target, stats, budget) {
       if (!noNumber(number) && !parents.has(norm(number))) stats.kept.belowCutoff += 1;
     }
   }
-  if (unmatched.length === 0) return 0;
+  if (unmatched.length === 0) return flagging ? flagOrphans(ctx, run, { target, stats, carrying, due: [], inGrace: [], info: new Map(), item: null, budget }) : 0;
 
   const info = await stagedRecordInfo(db, { objectKey: rule.from, ids: unmatched });
   const graceEnds = run.startedAt.getTime() - policy.graceHours * MS_PER_HOUR;
@@ -175,6 +227,7 @@ async function archiveTarget(ctx, run, policy, target, stats, budget) {
   };
 
   const due = [];
+  const inGrace = [];
   for (const id of unmatched.sort(compareIds)) {
     const record = info.get(id);
     if (!record) continue;
@@ -192,7 +245,14 @@ async function archiveTarget(ctx, run, policy, target, stats, budget) {
     const created = record.createdAt ? Date.parse(record.createdAt) : NaN;
     if (!(created <= graceEnds)) {
       stats.inGrace += 1;
-      item(id, record, 'in_grace');
+      inGrace.push(id);
+      // A record that carries the flag inside the grace period is one the service created again: it keeps the flag.
+      if (flagging && carrying.has(id)) {
+        stats.flag.carried += 1;
+        item(id, record, 'flagged');
+      } else {
+        item(id, record, 'in_grace');
+      }
     } else {
       due.push(id);
     }
@@ -200,6 +260,7 @@ async function archiveTarget(ctx, run, policy, target, stats, budget) {
 
   if (target.mode !== 'apply') {
     stats.proposed = due.length;
+    if (flagging) return flagOrphans(ctx, run, { target, stats, carrying, due, inGrace, info, item, budget });
     for (const id of due) item(id, info.get(id), 'proposed');
     return 0;
   }
@@ -287,4 +348,127 @@ async function archiveTarget(ctx, run, policy, target, stats, budget) {
     if (logged.length > MAX_LOGGED_LINES) ctx.logger?.info('archives logged', { runId: run.runId, kind: target.id, logged: logged.length, linesWritten: MAX_LOGGED_LINES });
   }
   return selected.length;
+}
+
+/**
+ * Sets the flag on the orphans past the grace period that do not carry it,
+ * and clears it on the records that carry it and are orphans no longer.
+ * Returns how many records were written to.
+ */
+async function flagOrphans(ctx, run, { target, stats, carrying, due, inGrace, info, item, budget }) {
+  const { api, db, mapping } = ctx;
+  const rule = target.rule;
+  const fromObj = mapping.objects[rule.from];
+  const found = run.outcomes.get(pairOf(rule)) || new Map();
+  const flag = stats.flag;
+  const property = target.flag.property;
+  const quoteProp = fromObj.properties[rule.match[0].from];
+  const neverWrite = (properties) => target.flag.neverWhenKnown.some((name) => !isBlank(properties?.[name]));
+  const keyOf = (properties) => (target.keyProperty ? String(properties?.[target.keyProperty] ?? '').trim() : '');
+
+  const toSet = [];
+  for (const id of due) {
+    const record = info.get(id);
+    if (carrying.has(id)) {
+      flag.alreadySet += 1;
+      item(id, record, 'flagged');
+    } else if (neverWrite(record.properties)) {
+      flag.held += 1;
+      item(id, record, 'flag_held');
+    } else {
+      toSet.push(id);
+    }
+  }
+
+  // Carries the flag and is not an orphan that qualifies: linked to its quote by now, or no longer one of the candidates.
+  const candidates = new Set([...due, ...inGrace]);
+  const stale = [...carrying].filter((id) => !candidates.has(id) && found.has(id) && found.get(id).outcome !== 'gone').sort(compareIds);
+  const staleInfo = stale.length ? await stagedRecordInfo(db, { objectKey: rule.from, ids: stale }) : new Map();
+  const clearRow = (id, result, error = null) => {
+    const properties = staleInfo.get(id)?.properties || {};
+    const row = { id, target: target.id, result, recordKey: keyOf(properties), quoteNumber: String(properties[quoteProp] ?? '').trim(), flag: '', key1: '', createdAt: staleInfo.get(id)?.createdAt ?? null, ...(error ? { error } : {}) };
+    if (stats.items.length < MAX_ROWS) stats.items.push(row);
+    else stats.itemsTruncated = true;
+    return row;
+  };
+  const toClear = [];
+  for (const id of stale) {
+    if (!staleInfo.has(id)) continue;
+    if (neverWrite(staleInfo.get(id).properties)) {
+      flag.clearHeld += 1;
+      clearRow(id, 'flag_clear_held');
+    } else {
+      toClear.push(id);
+    }
+  }
+
+  // Without the property (a dry run does not create it, or HubSpot refused it) and in a dry run nothing is written.
+  if (!flag.usable || api.dryRun) {
+    for (const id of toSet) {
+      flag.wouldSet += 1;
+      item(id, info.get(id), 'flag_pending');
+    }
+    for (const id of toClear) {
+      flag.wouldClear += 1;
+      clearRow(id, 'flag_clear_pending');
+    }
+    return 0;
+  }
+
+  const selected = toSet.slice(0, Math.max(0, budget));
+  for (const id of toSet.slice(selected.length)) {
+    flag.notAttempted += 1;
+    item(id, info.get(id), 'flag_pending');
+  }
+  const clearing = toClear.slice(0, Math.max(0, budget - selected.length));
+  for (const id of toClear.slice(clearing.length)) {
+    flag.notAttempted += 1;
+    clearRow(id, 'flag_clear_pending');
+  }
+
+  const log = [];
+  const logRow = (id, properties, value, reason) => log.push({ objectKey: rule.from, objectType: fromObj.objectType, id, recordKey: keyOf(properties), quoteNumber: String(properties?.[quoteProp] ?? '').trim(), property, value, reason });
+  if (selected.length) {
+    const failed = new Map((await api.updateObjects(fromObj.objectType, selected.map((id) => ({ id, properties: { [property]: 'true' } })))).map((f) => [String(f.id), f.error]));
+    for (const id of selected) {
+      const record = info.get(id);
+      if (failed.has(id)) {
+        flag.failed += 1;
+        const row = item(id, record, 'flag_failed', failed.get(id));
+        if (stats.failures.length < MAX_ROWS) stats.failures.push(row);
+        continue;
+      }
+      flag.set += 1;
+      item(id, record, 'flagged');
+      logRow(id, record.properties, 'true', `orphan_${target.id}`);
+    }
+  }
+  if (clearing.length) {
+    const failed = new Map((await api.updateObjects(fromObj.objectType, clearing.map((id) => ({ id, properties: { [property]: '' } })))).map((f) => [String(f.id), f.error]));
+    for (const id of clearing) {
+      if (failed.has(id)) {
+        flag.clearFailed += 1;
+        const row = clearRow(id, 'flag_clear_failed', failed.get(id));
+        if (stats.failures.length < MAX_ROWS) stats.failures.push(row);
+        continue;
+      }
+      flag.cleared += 1;
+      clearRow(id, 'flag_cleared');
+      logRow(id, staleInfo.get(id).properties, '', found.get(id)?.primary === 'linked' ? 'linked_to_quote' : 'no_longer_an_orphan');
+    }
+  }
+  if (log.length) {
+    // The staging copy is brought in line with what was written, and every change is logged and read back.
+    for (const value of ['true', '']) {
+      const values = log.filter((row) => row.value === value).map((row) => ({ id: row.id, value }));
+      if (values.length) await setStagedProperty(db, { objectKey: rule.from, property, values });
+    }
+    await insertRecordFlagChanges(db, { runId: run.runId, rows: log, now: run.startedAt });
+    flag.logged = await recordFlagChangesOfRun(db, { runId: run.runId, objectKey: rule.from });
+    for (const row of log.slice(0, MAX_LOGGED_LINES)) {
+      ctx.logger?.info(row.value === '' ? 'flag cleared' : 'flag set', { runId: run.runId, kind: target.id, recordId: row.id, recordKey: row.recordKey, quoteNumber: row.quoteNumber, property, why: row.reason });
+    }
+    if (log.length > MAX_LOGGED_LINES) ctx.logger?.info('flags logged', { runId: run.runId, kind: target.id, ...flag.logged, linesWritten: MAX_LOGGED_LINES });
+  }
+  return selected.length + clearing.length;
 }

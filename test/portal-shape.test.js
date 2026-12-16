@@ -567,6 +567,8 @@ test('nothing but HubSpot is ever contacted: every request of a full cycle goes 
   await runPreflight(ctx);
   assert.ok(fake.requests.length > 20);
   assert.deepEqual([...hosts], ['fake.hubspot.test']);
-  for (const p of paths) assert.match(p, /^(crm\/(objects|associations|properties|pipelines)|crm-object-schemas\/)/);
+  // automation/v4 is HubSpot's workflows API: the parts deal step reads two workflow definitions, and only reads them.
+  for (const p of paths) assert.match(p, /^(crm\/(objects|associations|properties|pipelines)|crm-object-schemas\/|automation\/v4)/);
+  assert.ok(fake.requests.filter((r) => r.path.startsWith('/automation/')).every((r) => r.method === 'GET'));
   await h.cleanup();
 });

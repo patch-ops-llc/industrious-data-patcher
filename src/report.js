@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { BUCKETS, fillAction, healthShare } from './linkReasons.js';
 import { dealQuoteNumberHoldText } from './review.js';
-import { flaggedSplit, modeText, PARTS_CLASS_TITLES, stepTexts } from './steps.js';
+import { flaggedSplit, modeText, orphanFlags, orphanFlagText, orphanModeText, orphanRestoreText, PARTS_CLASS_TITLES, stepTexts } from './steps.js';
 import { runStamp } from './util.js';
 
 function csvCell(value) {
@@ -32,19 +32,63 @@ const ORPHAN_RESULTS = {
   in_grace: 'inside the grace period',
   archived: 'archived',
   failed: 'failed',
+  flagged: 'waiting for its quote header: carries the flag',
+  flag_pending: 'waiting for its quote header: the flag is set on a coming live run',
+  flag_failed: 'HubSpot refused the flag',
+  flag_held: 'not flagged: carries a percent confidence',
+  flag_cleared: 'flag cleared: linked to its quote, or no longer qualifies',
+  flag_clear_pending: 'the flag is cleared on a coming live run',
+  flag_clear_failed: 'HubSpot refused to clear the flag',
+  flag_clear_held: 'flag not cleared: carries a percent confidence',
 };
 
-/** Orphan lines and tasks: what qualifies, what was or would be archived, and what is left alone. */
+const RESTORE_RESULTS = {
+  restored: 'created again, flagged',
+  pending: 'would be created again, flagged',
+  held: 'not created again',
+  raced: 'sent by Jitterbit while the service looked',
+  waiting: 'left for Jitterbit to send again',
+  failed: 'failed',
+  no_key: 'no unique key in the log',
+};
+
+/** The properties the service owns: whether each is in HubSpot, and what the run did about it. */
+function ownedPropertiesSection(owned, dry) {
+  const lines = ['## Properties the service owns', ''];
+  lines.push('The service marks records with checkboxes of its own (ownedProperties in the mapping). Nothing else writes them: not Jitterbit, and no workflow. A live run creates one that is missing; one that exists is never changed.');
+  lines.push('');
+  const states = {
+    exists: 'in HubSpot',
+    created: 'created in this run',
+    missing: dry ? 'not in HubSpot; a live run creates it' : 'not in HubSpot',
+    unusable: 'in HubSpot, and not usable',
+    failed: 'could not be read or created',
+  };
+  lines.push(table(
+    ['Object', 'Label', 'Internal name', 'State'],
+    owned.map((p) => [`${p.objectLabel} (${p.objectType})`, p.label, p.name, `${states[p.status] ?? p.status}${p.error ? `: ${p.error}` : ''}`]),
+  ));
+  lines.push('');
+  return lines;
+}
+
+/** Orphan lines and tasks: what qualifies, what was flagged, archived or would be, and what is left alone. */
 function orphanSection(o, dry) {
   const lines = ['## Orphan lines and tasks', ''];
-  lines.push(`A line or task whose quote number is on no Epicor Quote, and that has no Epicor Quote linked, is an orphan. It is archived in HubSpot once it is older than ${o.graceHours} hours (the grace period, so a header arriving in the same sync is not raced). When Jitterbit sends the record again, HubSpot creates a new record, which is linked once its header exists. Every archive is logged in the staging database (record_archives) with the values the record had.`);
+  const flagged = o.targets.filter(orphanFlags);
+  lines.push(flagged.length
+    ? `A line or task whose quote number is on no Epicor Quote, and that has no Epicor Quote linked, is an orphan: Epicor sends lines and tasks as soon as they exist and the quote only once it is quoted. Once an orphan is older than ${o.graceHours} hours (the grace period, so a header arriving in the same sync is not raced) the service sets the checkbox "${flagged[0].flag.label}" on it, and clears it as soon as the record is linked to its quote. A flagged record counts as expected in Link Health, and a dashboard can leave flagged records out. Orphans are no longer archived (Zach's decision of 2026-12-16). Every flag set or cleared is logged in the staging database (record_flag_changes).`
+    : `A line or task whose quote number is on no Epicor Quote, and that has no Epicor Quote linked, is an orphan. It is archived in HubSpot once it is older than ${o.graceHours} hours (the grace period, so a header arriving in the same sync is not raced). When Jitterbit sends the record again, HubSpot creates a new record, which is linked once its header exists. Every archive is logged in the staging database (record_archives) with the values the record had.`);
   lines.push('');
   for (const t of o.targets) {
     const applying = t.mode === 'apply';
-    lines.push(`### ${t.id === 'lines' ? 'Orphan lines' : 'Orphan tasks'}: ${modeText(t.mode, dry)}`);
+    const flags = orphanFlags(t);
+    lines.push(`### ${t.id === 'lines' ? 'Orphan lines' : 'Orphan tasks'}: ${orphanModeText(t, dry)}`);
     lines.push('');
     const sampled = applying && t.sample !== null && t.sample !== undefined;
-    const acted = applying && !dry ? [`Archived${sampled ? ' (sample)' : ''}`, `${t.archived}${t.archived ? ` (${count(t.logged)} logged in the database)` : ''}${sampled ? `; ${count(t.outsideSample)} more would be` : ''}`] : ['Would be archived', applying ? t.planned + count(t.outsideSample) : t.proposed];
+    const acted = flags
+      ? ['Past the grace period', t.proposed]
+      : applying && !dry ? [`Archived${sampled ? ' (sample)' : ''}`, `${t.archived}${t.archived ? ` (${count(t.logged)} logged in the database)` : ''}${sampled ? `; ${count(t.outsideSample)} more would be` : ''}`] : ['Would be archived', applying ? t.planned + count(t.outsideSample) : t.proposed];
     if (t.id === 'lines') {
       lines.push(table(
         ['Lines with no header', 'Quoted is false', 'Quoted is blank', 'Qualify', acted[0], `Inside the ${t.graceHours}-hour grace period`, 'Left alone: quoted', 'Failed'],
@@ -59,15 +103,32 @@ function orphanSection(o, dry) {
       if (count(t.kept?.flagNotRead)) lines.push(`${t.kept.flagNotRead} line(s) were left alone because their Quoted flag could not be read from HubSpot.`);
     } else {
       lines.push(table(
-        ['Tasks with no header, Key1 not below the cutoff', 'Qualify', acted[0], `Inside the ${t.graceHours}-hour grace period`, 'Below the Key1 cutoff (never archived)', 'Key1 blank or not a number (left alone)', 'Failed'],
+        ['Tasks with no header, Key1 not below the cutoff', 'Qualify', acted[0], `Inside the ${t.graceHours}-hour grace period`, `Below the Key1 cutoff (never ${flags ? 'flagged' : 'archived'})`, 'Key1 blank or not a number (left alone)', 'Failed'],
         [[t.withoutParent, t.candidates, acted[1], t.inGrace, count(t.kept?.belowCutoff), count(t.kept?.keyNotANumber), t.failed]],
       ));
       lines.push('');
       lines.push(t.cutoff === null || t.cutoff === undefined
         ? 'The task rule has no Key1 cutoff, so every orphan task qualifies.'
-        : `Only tasks whose Key1 is a number at or above ${t.cutoff} are archived. ${count(t.kept?.belowCutoff)} task(s) below it also carry a quote number that is on no Epicor Quote; they are reported here and never archived.`);
+        : `Only tasks whose Key1 is a number at or above ${t.cutoff} ${flags ? 'are flagged' : 'are archived'}. ${count(t.kept?.belowCutoff)} task(s) below it also carry a quote number that is on no Epicor Quote; they are reported here and never ${flags ? 'flagged' : 'archived'}.`);
     }
     lines.push('');
+    if (flags) {
+      lines.push(orphanFlagText(t, dry));
+      lines.push('');
+    }
+    const restoreText = orphanRestoreText(t, dry);
+    if (restoreText) {
+      lines.push(`${restoreText} HubSpot has no API that takes a record out of the recycling bin, so a record that did not come back is created again with the values it had and the same unique Epicor key; the new record has a new ID. The archived copies of records that came back stay in the recycling bin. What became of each archive is kept in record_archives (outcome).`);
+      lines.push('');
+      const listed = (t.restore.items || []).filter((r) => r.result !== 'returned').slice(0, MAX_REPORT_ROWS);
+      if (listed.length) {
+        lines.push(table(
+          ['Archived record ID', t.id === 'lines' ? 'Line item ID' : 'Task ID', 'Quote number', 'Archived at', 'Result', 'Record now'],
+          listed.map((r) => [r.archivedId, shown(r.recordKey), shown(r.quoteNumber), r.archivedAt || '', `${RESTORE_RESULTS[r.result] ?? r.result}${r.source === 'log' ? ' (values from the log)' : ''}${r.detail ? `: ${r.detail}` : ''}${r.error ? `: ${r.error}` : ''}`, r.liveId ?? '']),
+        ));
+        lines.push('');
+      }
+    }
     const more = [
       sampled ? `A sample is in force (${t.id === 'lines' ? 'ORPHAN_LINE_ARCHIVE_ONLY_IDS' : 'ORPHAN_TASK_ARCHIVE_ONLY_IDS'} names ${t.sample} record(s)): only those can be archived, and the other ${count(t.outsideSample)} that qualify are reported and not archived until the variable is removed` : '',
       count(t.kept?.blankQuoteNumber) ? `${t.kept.blankQuoteNumber} record(s) with no quote number are not orphans by this rule and are left alone` : '',
@@ -146,6 +207,29 @@ function partsDealSection(p, dry) {
   }
   if ((p.stages || []).length) lines.push(`Stages of that pipeline: ${p.stages.map((s) => `${s.label} (${s.id})`).join('; ')}.`);
   lines.push('');
+  if (p.marker) {
+    const m = p.marker;
+    const states = { exists: 'is in HubSpot', created: 'was created in this run', missing: 'is not in HubSpot yet; the first live run creates it' };
+    lines.push(`Every deal the service creates is marked "${m.label}" = Yes (deal property ${m.property}), in the same request that creates the deal, so no workflow sees the deal without the mark. Nothing else writes that property. The property ${states[m.propertyState] ?? 'could not be created or used in HubSpot'}.`);
+    lines.push('');
+    if ((m.exclusions || []).length) {
+      lines.push('Workflows that must leave marked deals out before any deal is created (read from HubSpot in this run, read-only):');
+      lines.push('');
+      lines.push(table(
+        ['Workflow', 'Switched on', 'Revision', 'Exclusion in place', 'Detail'],
+        m.exclusions.map((w) => [[w.workflow, w.name].filter(Boolean).join(' '), w.enabled === null ? 'unknown' : w.enabled ? 'yes' : 'no', w.revision ?? '', w.ok ? 'yes' : 'NO', w.detail]),
+      ));
+      lines.push('');
+    }
+    if (p.blocked) {
+      lines.push(`**Nothing is created, whatever the mode${p.askedMode === 'apply' ? ' (PARTS_DEAL_MODE asks for apply)' : ''}: the mark's property or an exclusion is not in place.** The exclusion to add in each workflow: inside the existing filter on the associated deal, with AND, "${m.label}" is unknown.`);
+      lines.push('');
+    }
+  }
+  if (p.sample !== null && p.sample !== undefined) {
+    lines.push(`A sample is in force (PARTS_DEAL_ONLY_QUOTE_IDS names ${p.sample} quote(s)): only those can get a deal, and the other ${count(p.outsideSample)} that would get one are reported and not created until the variable is removed.`);
+    lines.push('');
+  }
   if (p.held) {
     lines.push(`**Held: nothing is created, whatever the mode${p.askedMode === 'apply' ? ' (PARTS_DEAL_MODE asks for apply)' : ''}.** ${String(p.hold?.reason ?? '').trim()} The hold is partsDeal.hold in the mapping.`);
     lines.push('');
@@ -409,7 +493,14 @@ export function compactSummary(summary) {
     rules: (summary.rules || []).map(({ unresolved, links, ...counts }) => counts),
     // The steps keep their counts; their lists are in the report files and, after a live run, on the Review page.
     orphanArchive: summary.orphanArchive
-      ? { ...summary.orphanArchive, targets: summary.orphanArchive.targets.map(({ items, failures, ...counts }) => ({ ...counts, failures: (failures || []).slice(0, 20) })) }
+      ? {
+        ...summary.orphanArchive,
+        targets: summary.orphanArchive.targets.map(({ items, failures, restore, ...counts }) => ({
+          ...counts,
+          failures: (failures || []).slice(0, 20),
+          restore: restore ? (({ items: restoreItems, failures: restoreFailures, ...restoreCounts }) => ({ ...restoreCounts, failures: (restoreFailures || []).slice(0, 20) }))(restore) : null,
+        })),
+      }
       : null,
     partsDeal: summary.partsDeal
       ? (({ items, changes, failures, ...counts }) => ({ ...counts, changes: (changes || []).slice(0, 200), failures: (failures || []).slice(0, 20) }))(summary.partsDeal)
@@ -574,6 +665,7 @@ export function renderRunMarkdown(summary) {
     lines.push('');
   }
   for (const rule of contactRules) lines.push(...quoteContactSection(rule, dry));
+  if (summary.ownedProperties?.length) lines.push(...ownedPropertiesSection(summary.ownedProperties, dry));
   if (summary.orphanArchive?.targets?.length) lines.push(...orphanSection(summary.orphanArchive, dry));
   if (summary.partsDeal) lines.push(...partsDealSection(summary.partsDeal, dry));
   if (summary.confidenceCheck) lines.push(...confidenceSection(summary.confidenceCheck));
@@ -643,6 +735,8 @@ export function writeRunReport(dir, summary) {
     const rows = ['kind,record_id,record_key,quote_number,quoted,key1,created_at,mode,result,detail'];
     for (const t of summary.orphanArchive.targets) {
       for (const r of t.items) rows.push([t.id, r.id, r.recordKey, r.quoteNumber, t.id === 'lines' ? (r.flag === '' ? '(blank)' : r.flag) : '', r.key1, r.createdAt || '', t.mode, r.result, r.error || ''].map(csvCell).join(','));
+      // The records archived earlier: what became of each (the record ID is the archived one; the new record is in detail).
+      for (const r of t.restore?.items || []) rows.push([t.id, r.archivedId, r.recordKey, r.quoteNumber, '', '', '', t.mode, `archive_${r.result}`, r.error || r.detail || (r.liveId ? `record now ${r.liveId}` : '')].map(csvCell).join(','));
     }
     fs.writeFileSync(files.orphans, rows.join('\n') + '\n');
   }

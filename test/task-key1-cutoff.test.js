@@ -271,7 +271,7 @@ test('Key1 cutoff: a staging database from before the change reads every task ag
   assert.equal(h.rule(old, RULE).skip, undefined);
   assert.equal(h.rule(old, RULE).skipped, undefined);
   assert.ok(!('skipped' in taskGroup(old)));
-  assert.deepEqual((await getCursor(h.db, 'quoteTask')).propertiesRead, ['quote_id', 'task_id', 'customer_id']);
+  assert.deepEqual((await getCursor(h.db, 'quoteTask')).propertiesRead, ['quote_id', 'task_id', 'customer_id', 'waiting_for_quote_header']);
   assert.equal((await h.db.query(`SELECT properties ? 'key1' AS has FROM staging_records WHERE object_key = 'quoteTask' AND hubspot_id = $1`, [t.below])).rows[0].has, false);
 
   // The new version: no task has changed in HubSpot, and all of them are read again because Key1 is new.
@@ -281,7 +281,7 @@ test('Key1 cutoff: a staging database from before the change reads every task ag
   const run = await executeRun(h.ctx({ dryRun: true }), { mode: 'incremental' });
   assert.equal(run.ingest.quoteTask.mode, 'full');
   assert.equal(run.ingest.quoteTask.records, 18);
-  assert.deepEqual((await getCursor(h.db, 'quoteTask')).propertiesRead, ['quote_id', 'task_id', 'customer_id', 'key1']);
+  assert.deepEqual((await getCursor(h.db, 'quoteTask')).propertiesRead, ['quote_id', 'task_id', 'customer_id', 'waiting_for_quote_header', 'key1']);
   assert.equal(h.rule(run, RULE).skipped, 7);
   // After that only changed tasks are read.
   fake.advance(30);

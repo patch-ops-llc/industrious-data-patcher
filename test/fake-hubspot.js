@@ -48,6 +48,8 @@ export class FakeHubSpot {
     // HubSpot echoes objectWriteTraceId on a created record; switch off to test the fallback.
     this.echoWriteTraceId = true;
     this.pipelines = new Map();
+    this.flows = new Map();
+    this.propertyGroups = new Map();
     this.archived = [];
     this.nextId = 1000;
     this.fetch = this.fetch.bind(this);
@@ -67,7 +69,7 @@ export class FakeHubSpot {
     // hs_merged_object_ids ("Merged record IDs") is HubSpot's own property on the standard objects.
     const builtIn = ['hs_object_id', dates.created, dates.modified, ...(custom ? [] : ['hs_merged_object_ids'])];
     for (const p of builtIn) props.set(p, { name: p, label: p, type: 'string', hubspotDefined: true });
-    for (const p of properties) props.set(p.name ?? p, { name: p.name ?? p, label: p.label ?? p.name ?? p, type: p.type ?? 'string', hubspotDefined: false, ...(p.options ? { options: p.options } : {}) });
+    for (const p of properties) props.set(p.name ?? p, { name: p.name ?? p, label: p.label ?? p.name ?? p, type: p.type ?? 'string', hubspotDefined: false, ...(p.fieldType ? { fieldType: p.fieldType } : {}), ...(p.groupName ? { groupName: p.groupName } : {}), ...(p.options ? { options: p.options } : {}), ...(p.unique ? { hasUniqueValue: true } : {}) });
     this.types.set(type, { type, custom, name, dates, props, records: new Map(), merged: new Map(), primaryDisplayProperty, secondaryDisplayProperties });
   }
 
@@ -76,6 +78,27 @@ export class FakeHubSpot {
     const key = canon(type);
     if (!this.pipelines.has(key)) this.pipelines.set(key, []);
     this.pipelines.get(key).push({ id: String(id), label, displayOrder: this.pipelines.get(key).length, stages: stages.map((stage, index) => ({ id: String(stage.id), label: stage.label, displayOrder: index })) });
+  }
+
+  /** Adds one property to an object type that is already defined. */
+  defineProperty(type, property) {
+    const p = typeof property === 'string' ? { name: property } : property;
+    this.#type(type).props.set(p.name, { label: p.name, type: 'string', hubspotDefined: false, ...p });
+  }
+
+  /** Removes a property from an object type, as if it had never been created. */
+  removeProperty(type, name) {
+    this.#type(type).props.delete(name);
+  }
+
+  /** A workflow as GET /automation/v4/flows/{id} answers it. */
+  defineFlow(id, flow) {
+    this.flows.set(String(id), { id: String(id), ...flow });
+  }
+
+  /** The property groups of an object type. Until a type has any defined, every group name is accepted. */
+  definePropertyGroups(type, names) {
+    this.propertyGroups.set(canon(type), new Set(names));
   }
 
   defineAssociation(typeA, typeB, { aToB, bToA, label = null, category = 'USER_DEFINED', unlabeled = false }) {
@@ -212,7 +235,7 @@ export class FakeHubSpot {
       return json(injected.status, injected.body, injected.headers);
     }
 
-    return this.#route(method, url.pathname, body, rawBody);
+    return this.#route(method, url.pathname, body, rawBody, url.searchParams);
   }
 
   listen(port = 0) {
@@ -227,7 +250,7 @@ export class FakeHubSpot {
     return new Promise((resolve) => server.listen(port, '127.0.0.1', () => resolve(server)));
   }
 
-  #route(method, path, body, rawBody) {
+  #route(method, path, body, rawBody, query = new URLSearchParams()) {
     let m;
     if ((m = path.match(/^\/crm\/(?:v3\/objects|objects\/\d{4}-\d{2})\/([^/]+)\/search$/)) && method === 'POST') {
       return this.#search(decodeURIComponent(m[1]), body, rawBody);
@@ -266,6 +289,16 @@ export class FakeHubSpot {
       if (!t) return json(404, { status: 'error', message: 'object type not found', category: 'OBJECT_NOT_FOUND' });
       return json(200, { results: [...t.props.values()] });
     }
+    if ((m = path.match(/^\/crm\/(?:v3\/properties|properties\/\d{4}-\d{2})\/([^/]+)$/)) && method === 'POST') {
+      return this.#createProperty(decodeURIComponent(m[1]), body);
+    }
+    if ((m = path.match(/^\/crm\/(?:v3\/objects|objects\/\d{4}-\d{2})\/([^/]+)\/(\d+)$/)) && method === 'GET') {
+      return this.#readOne(decodeURIComponent(m[1]), m[2], query);
+    }
+    if ((m = path.match(/^\/automation\/v4\/flows\/([^/]+)$/)) && method === 'GET') {
+      const flow = this.flows.get(decodeURIComponent(m[1]));
+      return flow ? json(200, flow) : json(404, { status: 'error', message: 'flow not found', category: 'OBJECT_NOT_FOUND' });
+    }
     return json(404, { status: 'error', message: `no route for ${method} ${path}` });
   }
 
@@ -299,6 +332,41 @@ export class FakeHubSpot {
       for (const name of propertiesWithHistory) out.propertiesWithHistory[name] = record.history[name] || [];
     }
     return out;
+  }
+
+  /** Create a property, as documented: the name must be new, the group must exist, and a checkbox needs its two options. */
+  #createProperty(type, body) {
+    const t = this.types.get(canon(type));
+    if (!t) return json(404, { status: 'error', message: 'object type not found', category: 'OBJECT_NOT_FOUND' });
+    if (!body?.name || !body.label || !body.type || !body.fieldType || !body.groupName) return bad('name, label, type, fieldType and groupName are required');
+    if (!/^[a-z][a-z0-9_]*$/.test(body.name)) return bad(`Property name ${body.name} is not valid`);
+    if (t.props.has(body.name)) return json(409, { status: 'error', message: `Property named '${body.name}' already exists.`, category: 'OBJECT_ALREADY_EXISTS' });
+    const groups = this.propertyGroups.get(canon(type));
+    if (groups && !groups.has(body.groupName)) return bad(`Property group ${body.groupName} does not exist`);
+    if (body.fieldType === 'booleancheckbox' && !['true', 'false'].every((value) => (body.options || []).some((option) => option.value === value))) {
+      return bad('A booleancheckbox property needs the options true and false');
+    }
+    const property = { name: body.name, label: body.label, type: body.type, fieldType: body.fieldType, groupName: body.groupName, description: body.description ?? '', options: body.options || [], hubspotDefined: false };
+    t.props.set(body.name, property);
+    this.writes.push({ kind: 'create-property', type: canon(type), property: body });
+    return json(201, property);
+  }
+
+  /** One record by ID. With archived=true only a record in the recycling bin is returned, with the values it had. */
+  #readOne(type, id, query) {
+    const t = this.types.get(canon(type));
+    if (!t) return bad(`Unable to infer object type from: ${type}`);
+    const properties = (query.get('properties') || '').split(',').filter(Boolean);
+    const notFound = () => json(404, { status: 'error', message: 'resource not found', category: 'OBJECT_NOT_FOUND' });
+    if (query.get('archived') === 'true') {
+      const gone = this.archived.find((a) => a.type === canon(type) && a.id === String(id));
+      if (!gone) return notFound();
+      const out = { id: gone.id, properties: { hs_object_id: gone.id }, createdAt: gone.createdAt, updatedAt: gone.updatedAt, archived: true, archivedAt: gone.archivedAt };
+      for (const name of properties) out.properties[name] = gone.properties[name] ?? null;
+      return json(200, out);
+    }
+    const record = t.records.get(String(id));
+    return record ? json(200, this.#view(record, properties)) : notFound();
   }
 
   #matches(record, filter) {
@@ -444,6 +512,13 @@ export class FakeHubSpot {
         if (!t.props.has(name)) return bad(`Property ${name} does not exist`);
       }
       if (reject?.(input)) return bad(`could not create ${input.objectWriteTraceId ?? 'a record'}`);
+      // A property with unique values: no two records in HubSpot (the recycling bin does not count) carry the same value.
+      for (const [name, value] of Object.entries(input.properties || {})) {
+        if (!t.props.get(name).hasUniqueValue || value === null || value === '') continue;
+        const taken = [...t.records.values()].some((record) => record.properties[name] === String(value))
+          || resolved.some((other) => String(other.input.properties?.[name] ?? '') === String(value));
+        if (taken) return json(409, { status: 'error', message: `${value} already has that value for the unique property ${name}`, category: 'CONFLICT', correlationId: 'fake' });
+      }
       const links = [];
       for (const assoc of input.associations || []) {
         const target = [...this.types.values()].find((other) => other.records.has(String(assoc.to?.id))
@@ -478,7 +553,7 @@ export class FakeHubSpot {
     for (const { id } of body.inputs) {
       const record = t.records.get(String(id));
       if (!record) continue;
-      this.archived.push({ type: canon(type), id: String(id), properties: { ...record.properties } });
+      this.archived.push({ type: canon(type), id: String(id), properties: { ...record.properties }, createdAt: record.createdAt, updatedAt: record.updatedAt, archivedAt: new Date(this.clock).toISOString() });
       t.records.delete(String(id));
       for (const [key, byFrom] of this.links) {
         const [fromType, toType] = key.split('>');

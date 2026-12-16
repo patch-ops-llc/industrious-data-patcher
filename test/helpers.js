@@ -119,11 +119,78 @@ export const P = {
   deal: 'deals',
 };
 
+/** A single checkbox as the portal has them, and as the service creates its own. */
+export const CHECKBOX = { type: 'enumeration', fieldType: 'booleancheckbox', options: [{ label: 'Yes', value: 'true' }, { label: 'No', value: 'false' }] };
+
+/** The properties the service owns, as they are in the portal once its first live run has created them. */
+export function seedOwnedProperties(fake) {
+  fake.defineProperty(P.line, { name: 'waiting_for_quote_header', label: 'Waiting for quote header', groupName: 'epicor_quote_line_items_information', ...CHECKBOX });
+  fake.defineProperty(P.task, { name: 'waiting_for_quote_header', label: 'Waiting for quote header', groupName: 'epicor_tasks_information', ...CHECKBOX });
+  fake.defineProperty('deals', { name: 'created_by_cleanup_service', label: 'Created by cleanup service', groupName: 'dealinformation', ...CHECKBOX });
+}
+
+/** The portal with the service's own properties in place. seedPortalSchemaBare is the portal before the service created them. */
 export function seedPortalSchema(fake) {
+  seedPortalSchemaBare(fake);
+  seedOwnedProperties(fake);
+}
+
+/**
+ * The enrollment trigger of the two workflows that would carry a created deal
+ * into Epicor, as the portal has them: an Epicor Quote enrols when a deal
+ * associated with it (association type 99) meets the filters. With excluded,
+ * the filter Zach adds is in place: the deal's "Created by cleanup service"
+ * is unknown.
+ */
+export function partsDealFlow({ excluded = true, filters = [], enabled = true, name = 'workflow' } = {}) {
+  const exclusion = { property: 'created_by_cleanup_service', operation: { operator: 'IS_UNKNOWN', operationType: 'ALL_PROPERTY', includeObjectsWithNoValueSet: false } };
+  return {
+    name,
+    isEnabled: enabled,
+    revisionId: '7',
+    objectTypeId: P.quote,
+    enrollmentCriteria: {
+      type: 'LIST_BASED',
+      shouldReEnroll: false,
+      listFilterBranch: {
+        filterBranchType: 'OR',
+        filterBranchOperator: 'OR',
+        filters: [],
+        filterBranches: [{
+          filterBranchType: 'AND',
+          filterBranchOperator: 'AND',
+          filters: [],
+          filterBranches: [{
+            filterBranchType: 'ASSOCIATION',
+            filterBranchOperator: 'AND',
+            objectTypeId: '0-3',
+            operator: 'IN_LIST',
+            associationTypeId: 99,
+            associationCategory: 'USER_DEFINED',
+            filterBranches: [],
+            filters: [...filters, ...(excluded ? [exclusion] : [])],
+          }],
+        }],
+      },
+    },
+  };
+}
+
+/** Both workflows with (or without) the exclusion, as the parts deal step reads them every run. */
+export function seedPartsDealFlows(fake, { excluded = true } = {}) {
+  fake.defineFlow('1713001647', partsDealFlow({ excluded, name: 'Epicor Quote Creates Deal > Write Deal ID Back to Epicor Quote', filters: [{ property: 'hs_object_id', operation: { operator: 'IS_KNOWN', operationType: 'ALL_PROPERTY' } }] }));
+  fake.defineFlow('1744251267', partsDealFlow({ excluded, name: 'Deal = Closed Lost > Update Epicor Quote Status to Lost', filters: [{ property: 'dealstage', operation: { operator: 'IS_ANY_OF', operationType: 'ENUMERATION', values: ['1033270571', 'closedlost'] } }] }));
+}
+
+export function seedPortalSchemaBare(fake) {
   // date_quoted is a text property in the portal, written like 2025-01-15T00:00:00.
   fake.defineObject(P.quote, { name: 'epicor_quotes', properties: ['quote_number', 'customer_uid', 'shipping_customer_id', 'hubspot_deal_id', { name: 'amount', type: 'number' }, 'ship_to', 'person_contact_number', 'date_quoted', 'parts_inquiry_y_n', 'name', 'hubspot_owner_id', 'percent_confidence', 'closed_reason', 'closed_date'] });
-  fake.defineObject(P.line, { name: 'epicor_quote_line_items', properties: ['quote_number', 'quote_line', 'line_item_id', { name: 'amount', type: 'number' }, 'quoted', 'parts_inquiry_y_n', 'percent_confidence'] });
-  fake.defineObject(P.task, { name: 'epicor_tasks', properties: ['quote_id', 'key1', 'task_id', 'customer_id'] });
+  // line_item_id and task_id hold unique values in the portal: HubSpot refuses a second live record with the same one.
+  fake.defineObject(P.line, { name: 'epicor_quote_line_items', properties: ['quote_number', 'quote_line', { name: 'line_item_id', unique: true }, { name: 'amount', type: 'number' }, 'quoted', 'parts_inquiry_y_n', 'percent_confidence', 'part_number', 'line_description'] });
+  fake.defineObject(P.task, { name: 'epicor_tasks', properties: ['quote_id', 'key1', { name: 'task_id', unique: true }, 'customer_id', 'reason_code', 'task_description'] });
+  fake.definePropertyGroups(P.line, ['epicor_quote_line_items_information']);
+  fake.definePropertyGroups(P.task, ['epicor_tasks_information']);
+  fake.definePropertyGroups('deals', ['dealinformation', 'deal_custom_properties_group']);
   fake.defineObject(P.ic, { name: 'customer_ic_codes', properties: ['customer_uid', 'ic_code_uid'] });
   // The object's own properties and its display property, as in its schema in the portal on 2026-11-24: name is the
   // primary display property (and required); there are no secondary display properties.

@@ -133,8 +133,8 @@ test('link health: the shipped mapping gives every reason a bucket, an owner and
   assert.equal(mapping.objects.quoteHeader.properties.partsInquiry, 'parts_inquiry_y_n');
   // The properties the checks read are optional, so a portal that lacks one cannot fail a run.
   assert.deepEqual(mapping.objects.quoteHeader.optional, ['partsInquiry', 'confidence']);
-  assert.deepEqual(mapping.objects.quoteLine.optional, ['quoted', 'lineItemId', 'partsInquiry', 'confidence']);
-  assert.deepEqual(mapping.objects.quoteTask.optional, ['taskId']);
+  assert.deepEqual(mapping.objects.quoteLine.optional, ['quoted', 'lineItemId', 'partsInquiry', 'confidence', 'waitingForHeader']);
+  assert.deepEqual(mapping.objects.quoteTask.optional, ['taskId', 'waitingForHeader']);
   assert.deepEqual(mapping.objects.deal.optional, ['mergedIds', 'confidence', 'confidenceFraction']);
   assert.deepEqual(mapping.rules.find((r) => r.id === 'header_to_deal').resolveMerged, { property: 'mergedIds', maxLookups: 2000 });
   // The table for the README: one row per reason, in bucket order.

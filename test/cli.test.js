@@ -350,10 +350,13 @@ test('CLI: the service answers the health check and the admin page, runs straigh
       const reviewText = await review.text();
       assert.match(reviewText, /As of the live run finished/);
       assert.match(reviewText, /<section class="review-pair" id="quoteHeader-deal">\n<h3>Epicor Quote <span class="health-to">to<\/span> Deal<\/h3>/);
-      // The checks and write rules are listed with their mode; as shipped, every one only reports.
+      // The checks and write rules are listed with their mode; as shipped, orphans are flagged, not archived, and the other rules only report.
       const checks = reviewText.slice(reviewText.indexOf('<section class="card" id="checks">'));
-      for (const name of ['Orphan lines', 'Orphan tasks', 'Parts deals for quotes with no deal', 'Deal amounts that differ from the quote']) {
+      for (const name of ['Parts deals for quotes with no deal', 'Deal amounts that differ from the quote']) {
         assert.match(checks, new RegExp(`<p class="check-name">${name} <span class="badge[^"]*">Report only</span></p>`), name);
+      }
+      for (const name of ['Orphan lines', 'Orphan tasks']) {
+        assert.match(checks, new RegExp(`<p class="check-name">${name} <span class="badge[^"]*">Flagging, not archiving</span></p>`), name);
       }
       assert.match(checks, /Deal amounts \(report only, nothing is written\): 1 deal has a quote; 0 carry the quote amount, 1 differ: 1 would be set to the quote amount\. Open deals 1 \(1 up \+100\.00, 0 down 0\.00, net \+100\.00\)/);
       // The address of the page of the earlier rule leads to the list of the deal amount true-up.

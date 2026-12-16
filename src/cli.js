@@ -53,6 +53,12 @@ each have a mode of their own, "report" unless it is set to "apply"
 (ORPHAN_LINE_ARCHIVE_MODE, ORPHAN_TASK_ARCHIVE_MODE, PARTS_DEAL_MODE,
 DEAL_AMOUNT_MODE). In report mode a rule lists what it would do and writes
 nothing, with --apply as well.
+
+Orphan lines and tasks are flagged, not archived: while the two orphan modes
+are "report", a live run sets the checkbox "Waiting for quote header" on an
+orphan past the grace period and clears it when its quote arrives. A parts
+deal is created only once two workflows of the portal leave out deals marked
+"Created by cleanup service"; every run checks that, read-only.
 `;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

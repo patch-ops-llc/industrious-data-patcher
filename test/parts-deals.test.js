@@ -3,9 +3,10 @@ import fs from 'node:fs';
 import { test } from 'node:test';
 import { mappingProblems, normalizeMapping, partsDealPolicy, stageRuleFits } from '../src/config.js';
 import { executeRun } from '../src/engine/run.js';
+import { workflowExcludesMarked } from '../src/engine/workflowGuard.js';
 import { runPreflight } from '../src/preflight.js';
 import { renderRunMarkdown, summaryLines, writeRunReport } from '../src/report.js';
-import { makePortalHarness, P } from './helpers.js';
+import { makePortalHarness, P, partsDealFlow, seedPartsDealFlows, seedPortalSchemaBare } from './helpers.js';
 
 // Parts deals for quotes with no deal: a pass over the backlog the portal's
 // workflow never picked up. These tests run the shipped mapping against a
@@ -15,16 +16,18 @@ const DEAL_LINE = 'quoteHeader-deal';
 const FIRST_LOAD = '2025-08-28T15:00:00.000Z';
 const STAGE = '1033262470';
 const switchedOn = { ruleModes: { partsDeal: 'apply' }, partsDealStage: STAGE };
-// The shipped mapping holds the step (partsDeal.hold). These lift the hold, and take the stage rules away as well.
-const unheld = (m) => { m.partsDeal.hold.active = false; };
-const undecided = (m) => { m.partsDeal.hold.active = false; m.partsDeal.dealProperties.stages = []; };
+// The shipped mapping has no hold; what keeps the step from creating is the exclusion two workflows must carry (partsDeal.marker).
+// seed() puts both workflows in the portal with the exclusion in place, as they are once Zach has added it.
+const undecided = (m) => { m.partsDeal.dealProperties.stages = []; };
+const MARK = 'created_by_cleanup_service';
 const WON = '1033270570';
 const LOST = '1033270571';
 const reasonOf = (run, id) => run.gaps.find((g) => g.line === DEAL_LINE && g.id === String(id))?.reason;
 const creates = (fake) => fake.writes.filter((w) => w.kind === 'create');
 const items = (run) => Object.fromEntries(run.partsDeal.items.map((item) => [item.id, item.result]));
 
-function seed(fake) {
+function seed(fake, { excluded = true } = {}) {
+  if (excluded !== null) seedPartsDealFlows(fake, { excluded });
   const backlog = { at: FIRST_LOAD };
   const company = fake.addRecord(P.company, { customer_uid: 'U1', epicor_customer_id: 'U1', epicor_customer_number: '11' }, backlog);
   const contact = fake.addRecord(P.contact, { email: 'buyer@example.com' }, backlog);
@@ -138,7 +141,7 @@ test('parts deals: with no stage chosen nothing is created, in a live run as wel
 });
 
 test('parts deals: switched on with a stage chosen, a live run creates one deal per flagged backlog quote that HubSpot has no deal for, by association or by quote_num, and logs it', async () => {
-  const h = await makePortalHarness({ settings: switchedOn, mutateMapping: unheld });
+  const h = await makePortalHarness({ settings: switchedOn });
   const { fake } = h;
   const { q, company, contact } = seed(fake);
   fake.advance(10);
@@ -182,7 +185,14 @@ test('parts deals: switched on with a stage chosen, a live run creates one deal 
     amount: '250.5',
     hubspot_owner_id: '77',
     quote_num: '5001',
+    // The mark goes out in the request that creates the deal: no workflow ever sees the deal without it.
+    [MARK]: 'true',
   });
+  assert.equal(fake.record(P.deal, p.changes[0].dealId).properties[MARK], 'true');
+  // Nothing but the create ever writes the mark, and no quote was written at all.
+  assert.ok(fake.writes.filter((w) => w.kind === 'update').every((w) => w.inputs.every((each) => !(MARK in (each.properties || {})))));
+  assert.ok(fake.writes.every((w) => w.kind !== 'update' || w.type !== P.quote));
+  assert.equal(fake.record(P.quote, q.flagged).properties.hubspot_deal_id ?? '', '');
   // The deal's text property quote_number is never written.
   for (const write of fake.writes) for (const each of write.inputs) assert.ok(!('quote_number' in (each.properties || {})), JSON.stringify(each));
   const dealId = p.changes[0].dealId;
@@ -220,7 +230,7 @@ test('parts deals: switched on with a stage chosen, a live run creates one deal 
 
 test('parts deals: scope and stage are configuration; a create is never sent twice; the grace period holds a quote back', async () => {
   // Every class in scope, and another stage: what the configuration says is what is created.
-  const all = await makePortalHarness({ settings: { ruleModes: { partsDeal: 'apply' }, partsDealStage: '1033591216', partsDealCreateFor: ['parts_flag', 'parts_line', 'neither'] }, mutateMapping: unheld });
+  const all = await makePortalHarness({ settings: { ruleModes: { partsDeal: 'apply' }, partsDealStage: '1033591216', partsDealCreateFor: ['parts_flag', 'parts_line', 'neither'] } });
   const first = seed(all.fake);
   all.fake.advance(10);
   const run = await executeRun(all.ctx(), { mode: 'incremental' });
@@ -235,7 +245,7 @@ test('parts deals: scope and stage are configuration; a create is never sent twi
   await all.cleanup();
 
   // A stage that is not in the pipeline: nothing is created, and the run says why.
-  const wrong = await makePortalHarness({ settings: { ruleModes: { partsDeal: 'apply' }, partsDealStage: 'nope' }, mutateMapping: unheld });
+  const wrong = await makePortalHarness({ settings: { ruleModes: { partsDeal: 'apply' }, partsDealStage: 'nope' } });
   seed(wrong.fake);
   wrong.fake.advance(10);
   const refused = await executeRun(wrong.ctx(), { mode: 'incremental' });
@@ -246,7 +256,7 @@ test('parts deals: scope and stage are configuration; a create is never sent twi
 
   // HubSpot answers the create with a server error: it is not sent again in that run. The next run asks HubSpot
   // whether the deal exists before it tries once more.
-  const flaky = await makePortalHarness({ settings: switchedOn, mutateMapping: unheld });
+  const flaky = await makePortalHarness({ settings: switchedOn });
   const third = seed(flaky.fake);
   flaky.fake.advance(10);
   flaky.fake.failNext({ pathIncludes: '/deals/batch/create', status: 502, times: 5 });
@@ -262,7 +272,8 @@ test('parts deals: scope and stage are configuration; a create is never sent twi
   await flaky.cleanup();
 
   // The grace period: with the backlog day moved past today, a quote created minutes ago waits, and gets its deal later.
-  const grace = await makePortalHarness({ settings: { ...switchedOn, partsDealBacklogBefore: '2027-01-01' }, mutateMapping: unheld });
+  const grace = await makePortalHarness({ settings: { ...switchedOn, partsDealBacklogBefore: '2027-01-01' } });
+  seedPartsDealFlows(grace.fake);
   const fresh = grace.fake.addRecord(P.quote, { quote_number: '7001', customer_uid: 'U9', shipping_customer_id: '19', person_contact_number: '0', hubspot_deal_id: '', parts_inquiry_y_n: 'true' });
   grace.fake.advance(10);
   const early = await executeRun(grace.ctx(), { mode: 'incremental' });
@@ -282,21 +293,24 @@ test('parts deals: scope and stage are configuration; a create is never sent twi
   await off.cleanup();
 });
 
-test('parts deals: as shipped the deals would be created closed, Closed Won for a quote with a won reason and Closed Lost with reason L18 for the others, and the step is held: nothing is created whatever the mode', async () => {
+test('parts deals: as shipped the deals would be created closed, Closed Won for a quote with a won reason and Closed Lost with reason L18 for the others; without the exclusion in both workflows nothing is created whatever the mode', async () => {
   const h = await makePortalHarness();
   const { fake } = h;
-  const { q } = seed(fake);
+  // The portal as it is today: both workflows are there, and neither leaves marked deals out.
+  const { q } = seed(fake, { excluded: false });
   fake.advance(10);
 
   const policy = partsDealPolicy(h.mapping, h.settings);
-  assert.deepEqual([policy.mode, policy.asked, policy.undecided, policy.held, policy.backlogBefore, policy.pipeline, policy.dealstage, policy.createFor], ['report', 'report', false, true, '2025-09-01', '707027574', null, ['parts_flag']]);
+  assert.deepEqual([policy.mode, policy.asked, policy.undecided, policy.held, policy.backlogBefore, policy.pipeline, policy.dealstage, policy.createFor], ['report', 'report', false, false, '2025-09-01', '707027574', null, ['parts_flag']]);
   assert.deepEqual(policy.stages.map((entry) => [entry.id, entry.dealstage, entry.static]), [['won', WON, {}], ['lost', LOST, { closed_lost_reason_code: 'L18' }]]);
+  assert.deepEqual([policy.marker.property, policy.marker.value, policy.marker.label, policy.marker.dealObjectTypeId, policy.marker.exclusions.map((e) => e.workflow)], [MARK, 'true', 'Created by cleanup service', '0-3', ['1713001647', '1744251267']]);
 
   const run = await executeRun(h.ctx(), { mode: 'incremental' });
   assert.equal(run.status, 'ok');
   assert.deepEqual(creates(fake), []);
   const p = run.partsDeal;
-  assert.deepEqual([p.mode, p.held, p.undecided, p.proposed, p.created, p.stageFound], ['report', true, false, 3, 0, true]);
+  assert.deepEqual([p.mode, p.held, p.blocked, p.undecided, p.proposed, p.created, p.stageFound], ['report', false, true, false, 3, 0, true]);
+  assert.deepEqual([p.marker.propertyState, p.marker.ok, p.marker.exclusions.map((e) => [e.workflow, e.ok, e.enabled])], ['exists', false, [['1713001647', false, true], ['1744251267', false, true]]]);
   // The split: one quote says it was won, two do not.
   assert.deepEqual(p.proposedByStage, { won: 1, lost: 2 });
   const rows = Object.fromEntries(p.items.map((item) => [item.id, [item.stageLabel, String(item.closeDate).slice(0, 10)]]));
@@ -306,36 +320,73 @@ test('parts deals: as shipped the deals would be created closed, Closed Won for 
   assert.deepEqual(rows[q.staleByAssociation], ['Closed Lost', new Date(run.startedAt).toISOString().slice(0, 10)]);
 
   const text = summaryLines(run).join('\n');
-  assert.match(text, /3 would be created \(3 flagged as parts inquiry, 0 not flagged \(0 with a parts line, 0 with none\)\), 2 in a class that gets no deal, 3 that cannot get one \(quote number blank, not a number, or on more than one quote\)\. By stage: 1 in Closed Won, 2 in Closed Lost\. Held, so nothing is created whatever the mode: A created parts deal would reach Epicor through Jitterbit \(check of 2026-12-16\), so the rule is not to be enabled until Zach decides\./);
+  assert.match(text, /3 would be created \(3 flagged as parts inquiry, 0 not flagged \(0 with a parts line, 0 with none\)\), 2 in a class that gets no deal, 3 that cannot get one \(quote number blank, not a number, or on more than one quote\)\. By stage: 1 in Closed Won, 2 in Closed Lost\. Every deal the service creates is marked "Created by cleanup service" \(created_by_cleanup_service\) = Yes\. The deal property is in HubSpot\. The exclusion for marked deals is not in place in workflow 1713001647 \(the filter on the associated deal does not ask that created_by_cleanup_service is unknown\) and 1744251267 \(the filter on the associated deal does not ask that created_by_cleanup_service is unknown\)\. Until the property exists and every exclusion is in place, nothing is created whatever the mode\./);
   const markdown = renderRunMarkdown(run);
   assert.match(markdown, /\| 1033270570 \(Closed Won\) \| closed_reason starts with W \| nothing more \| closed_date, else date_quoted; when blank, the day the deal is created \| 1 \|/);
   assert.match(markdown, /\| 1033270571 \(Closed Lost\) \| every other quote \| closed_lost_reason_code = L18 \| closed_date, else date_quoted; when blank, the day the deal is created \| 2 \|/);
-  assert.match(markdown, /\*\*Held: nothing is created, whatever the mode\.\*\* A created parts deal would reach Epicor through Jitterbit/);
-  assert.match(markdown, /- Every created deal: workflow 1713001647 writes the deal's ID to the quote \(hubspot_deal_id\)\. The quote then enters list 241/);
-  assert.match(markdown, /- A deal created in Closed Lost: workflow 1744251267 sets Closed Lost = Yes on the quote\. The quote's Epicor Tasks then enter list 308/);
-  // Every workflow that was checked is listed, with the two that reach Epicor marked.
+  assert.match(markdown, /Every deal the service creates is marked "Created by cleanup service" = Yes \(deal property created_by_cleanup_service\), in the same request that creates the deal/);
+  assert.match(markdown, /\| 1713001647 Epicor Quote Creates Deal > Write Deal ID Back to Epicor Quote \| yes \| 7 \| NO \| the filter on the associated deal does not ask that created_by_cleanup_service is unknown \|/);
+  assert.match(markdown, /\| 1744251267 Deal = Closed Lost > Update Epicor Quote Status to Lost \| yes \| 7 \| NO \|/);
+  assert.match(markdown, /\*\*Nothing is created, whatever the mode: the mark's property or an exclusion is not in place\.\*\* The exclusion to add in each workflow: inside the existing filter on the associated deal, with AND, "Created by cleanup service" is unknown\./);
+  // Every workflow that was checked is listed, with the two that would reach Epicor and what keeps them from firing.
   for (const workflow of ['1713001647', '1744251267', '560066058', '1695293054', '1632151885', '1632139168', '1785647671']) assert.ok(markdown.includes(workflow), workflow);
-  assert.equal(markdown.match(/Reaches Epicor\./g).length, 2);
+  assert.equal(markdown.match(/Kept from firing by the (same )?exclusion/g).length, 2);
   const files = writeRunReport(h.outputDir, run);
   const csv = fs.readFileSync(files.partsDeals, 'utf8').trim().split('\n');
   assert.match(csv[0], /quote_created_at,deal_stage,close_date,mode,result/);
   assert.ok(csv.some((row) => row.includes(q.flagged) && row.includes(',Closed Won,2024-09-26,report,proposed')), csv.join('\n'));
   await h.cleanup();
 
-  // PARTS_DEAL_MODE=apply does not get past the hold: a live run still creates nothing, and says that apply was asked for.
-  const eager = await makePortalHarness({ settings: { ruleModes: { partsDeal: 'apply' } } });
-  seed(eager.fake);
-  eager.fake.advance(10);
-  const asked = await executeRun(eager.ctx(), { mode: 'incremental' });
-  assert.deepEqual([asked.partsDeal.mode, asked.partsDeal.askedMode, asked.partsDeal.held, asked.partsDeal.proposed, asked.partsDeal.created], ['report', 'apply', true, 3, 0]);
-  assert.deepEqual(creates(eager.fake), []);
-  assert.equal(await eager.count('parts_deals_created'), 0);
-  assert.match(summaryLines(asked).join('\n'), /Parts deals \(report only, nothing is written\): .* Held, so nothing is created whatever the mode \(PARTS_DEAL_MODE asks for apply\): A created parts deal would reach Epicor/);
-  await eager.cleanup();
+  // PARTS_DEAL_MODE=apply does not get past a missing exclusion: a live run still creates nothing, and says that apply was asked for.
+  // One workflow with the exclusion and one without is not enough, and neither is a workflow HubSpot does not have or cannot be read.
+  const cases = {
+    'neither workflow': (fake) => seedPartsDealFlows(fake, { excluded: false }),
+    'only the first': (fake) => { seedPartsDealFlows(fake, { excluded: true }); fake.defineFlow('1744251267', partsDealFlow({ excluded: false })); },
+    'no such workflow': (fake) => { seedPartsDealFlows(fake, { excluded: true }); fake.flows.delete('1713001647'); },
+    'not readable': (fake) => { seedPartsDealFlows(fake, { excluded: true }); fake.failNext({ pathIncludes: '/automation/v4/flows/1744251267', status: 403, times: 50 }); },
+  };
+  for (const [name, arrange] of Object.entries(cases)) {
+    const eager = await makePortalHarness({ settings: { ruleModes: { partsDeal: 'apply' } } });
+    seed(eager.fake, { excluded: null });
+    arrange(eager.fake);
+    eager.fake.advance(10);
+    const asked = await executeRun(eager.ctx(), { mode: 'incremental' });
+    assert.deepEqual([asked.partsDeal.mode, asked.partsDeal.askedMode, asked.partsDeal.blocked, asked.partsDeal.proposed, asked.partsDeal.created], ['report', 'apply', true, 3, 0], name);
+    assert.deepEqual(creates(eager.fake), [], name);
+    assert.equal(await eager.count('parts_deals_created'), 0, name);
+    assert.match(summaryLines(asked).join('\n'), /Parts deals \(report only, nothing is written\): .* Until the property exists and every exclusion is in place, nothing is created whatever the mode \(PARTS_DEAL_MODE asks for apply\)\./, name);
+    // Workflows are only ever read.
+    assert.ok(eager.fake.requests.filter((r) => r.path.startsWith('/automation/')).every((r) => r.method === 'GET'), name);
+    await eager.cleanup();
+  }
+
+  // The mark's property is not in HubSpot and this is a dry run, which creates nothing: the exclusions are in place, and still nothing would be created.
+  const bare = await makePortalHarness({ settings: { ruleModes: { partsDeal: 'apply' } }, seed: seedPortalSchemaBare });
+  seed(bare.fake);
+  bare.fake.advance(10);
+  const without = await executeRun(bare.ctx({ dryRun: true }), { mode: 'incremental' });
+  assert.deepEqual([without.partsDeal.mode, without.partsDeal.blocked, without.partsDeal.marker.propertyState, without.partsDeal.marker.exclusions.every((e) => e.ok), without.partsDeal.created], ['report', true, 'missing', true, 0]);
+  assert.deepEqual(bare.fake.writes, []);
+  // The live run creates the property first, and then the deals carry it.
+  bare.fake.advance(30);
+  const withProperty = await executeRun(bare.ctx(), { mode: 'incremental' });
+  assert.deepEqual([withProperty.partsDeal.mode, withProperty.partsDeal.blocked, withProperty.partsDeal.marker.propertyState, withProperty.partsDeal.created], ['apply', false, 'created', 3]);
+  assert.ok(creates(bare.fake).flatMap((w) => w.inputs).every((input) => input.properties[MARK] === 'true'));
+  await bare.cleanup();
+
+  // The hold is still a switch of the mapping: active, nothing is created whatever the mode and whatever the workflows say.
+  const held = await makePortalHarness({ settings: { ruleModes: { partsDeal: 'apply' } }, mutateMapping: (m) => { m.partsDeal.hold = { active: true, reason: 'Waiting for a decision.', findings: ['One finding.'] }; } });
+  seed(held.fake);
+  held.fake.advance(10);
+  const stopped = await executeRun(held.ctx(), { mode: 'incremental' });
+  assert.deepEqual([stopped.partsDeal.mode, stopped.partsDeal.held, stopped.partsDeal.blocked, stopped.partsDeal.created], ['report', true, false, 0]);
+  assert.match(summaryLines(stopped).join('\n'), /Held, so nothing is created whatever the mode \(PARTS_DEAL_MODE asks for apply\): Waiting for a decision\./);
+  assert.match(renderRunMarkdown(stopped), /\*\*Held: nothing is created, whatever the mode \(PARTS_DEAL_MODE asks for apply\)\.\*\* Waiting for a decision\./);
+  await held.cleanup();
 });
 
-test('parts deals: once the hold is lifted and the rule switched on, each deal is created in the stage its quote says, with the loss reason and a close date from the quote', async () => {
-  const h = await makePortalHarness({ settings: { ruleModes: { partsDeal: 'apply' } }, mutateMapping: unheld });
+test('parts deals: once both workflows carry the exclusion and the rule is switched on, each deal is created in the stage its quote says, with the loss reason and a close date from the quote', async () => {
+  const h = await makePortalHarness({ settings: { ruleModes: { partsDeal: 'apply' } } });
   const { fake } = h;
   const { q } = seed(fake);
   fake.advance(10);
@@ -411,7 +462,10 @@ test('parts deals: preflight says that no stage is chosen, names the stage once 
   assert.equal(shipped.parts[`parts deals: stage ${WON}`], 'ok "Closed Won"');
   assert.equal(shipped.parts[`parts deals: stage ${LOST}`], 'ok "Closed Lost"');
   assert.equal(shipped.parts['parts deals: deal property closed_lost_reason_code = L18'], 'ok');
-  assert.match(shipped.parts['parts deals: hold'], /^ok held, nothing is created whatever the mode \(partsDeal\.hold\): A created parts deal would reach Epicor/);
+  // As shipped the rule is report-only, so a workflow that does not carry the exclusion yet is said, and is no failure.
+  assert.equal(shipped.parts['parts deals: hold'], undefined);
+  assert.equal(shipped.parts['parts deals: workflow 1713001647 leaves out deals marked created_by_cleanup_service'], 'ok not in place (HubSpot has no workflow with this ID): nothing is created until it is');
+  assert.equal(shipped.parts['parts deals: workflow 1744251267 leaves out deals marked created_by_cleanup_service'], 'ok not in place (HubSpot has no workflow with this ID): nothing is created until it is');
   // A loss reason the deal's dropdown does not have is caught before anything is created.
   const wrongReason = await check({}, (m) => { m.partsDeal.dealProperties.stages[1].static.closed_lost_reason_code = 'L99'; });
   assert.equal(wrongReason.ok, false);
@@ -439,4 +493,106 @@ test('parts deals: preflight says that no stage is chosen, names the stage once 
   const wrongType = await check({}, (m) => { m.partsDeal.associations.company.typeId = 999; });
   assert.equal(wrongType.ok, false);
   assert.match(wrongType.parts['parts deals: association to company, type 999'], /^FAIL not found from the deal\. Available: /);
+});
+
+test('parts deals: the exclusion is read from the workflow as HubSpot defines it; only a filter inside the associated-deal group that keeps marked deals out counts', () => {
+  const marker = { property: MARK, value: 'true', dealObjectTypeId: '0-3' };
+  const ok = (flow) => workflowExcludesMarked(flow, marker).ok;
+  const unknown = { property: MARK, operation: { operator: 'IS_UNKNOWN', operationType: 'ALL_PROPERTY' } };
+  const stage = { property: 'dealstage', operation: { operator: 'IS_ANY_OF', operationType: 'ENUMERATION', values: ['1033270571'] } };
+  const assoc = (filters, extra = {}) => ({ filterBranchType: 'ASSOCIATION', filterBranchOperator: 'AND', objectTypeId: '0-3', operator: 'IN_LIST', associationTypeId: 99, filterBranches: [], filters, ...extra });
+  const and = (...branches) => ({ filterBranchType: 'AND', filterBranchOperator: 'AND', filters: [], filterBranches: branches });
+  const flow = (...alternatives) => ({ enrollmentCriteria: { type: 'LIST_BASED', listFilterBranch: { filterBranchType: 'OR', filterBranchOperator: 'OR', filters: [], filterBranches: alternatives } } });
+
+  // As Zach is asked to add it: "is unknown", joined with AND to the existing filter on the associated deal.
+  assert.equal(ok(partsDealFlow({ excluded: true })), true);
+  assert.equal(ok(flow(and(assoc([stage, unknown])))), true);
+  assert.match(workflowExcludesMarked(flow(and(assoc([stage, unknown]))), marker).detail, /asks that created_by_cleanup_service is unknown/);
+  // Other ways to say the same in HubSpot: is none of Yes, is not equal to Yes, is any of No.
+  for (const operation of [{ operator: 'IS_NONE_OF', values: ['true'] }, { operator: 'IS_NOT_EQUAL_TO', value: 'true' }, { operator: 'IS_ANY_OF', values: ['false'] }]) {
+    assert.equal(ok(flow(and(assoc([stage, { property: MARK, operation }])))), true, operation.operator);
+  }
+
+  // Not in place: no filter on the mark, the wrong way round, or on another property.
+  assert.equal(ok(partsDealFlow({ excluded: false })), false);
+  assert.equal(ok(flow(and(assoc([stage])))), false);
+  for (const operation of [{ operator: 'IS_KNOWN' }, { operator: 'IS_ANY_OF', values: ['true'] }, { operator: 'IS_NONE_OF', values: ['false'] }, { operator: 'IS_ANY_OF', values: [] }]) {
+    assert.equal(ok(flow(and(assoc([stage, { property: MARK, operation }])))), false, operation.operator);
+  }
+  assert.equal(ok(flow(and(assoc([stage, { property: 'something_else', operation: { operator: 'IS_UNKNOWN' } }])))), false);
+  // The filter is there, but in a second OR group: the first group still enrols a marked deal.
+  assert.equal(ok(flow(and(assoc([stage])), and(assoc([unknown])))), false);
+  // Every OR group carries it: fine.
+  assert.equal(ok(flow(and(assoc([stage, unknown])), and(assoc([unknown])))), true);
+  // The filter is on the quote itself, or on another associated object, not on the associated deal.
+  assert.equal(ok(flow({ filterBranchType: 'AND', filterBranchOperator: 'AND', filters: [unknown], filterBranches: [assoc([stage])] })), false);
+  assert.equal(ok(flow(and(assoc([stage]), assoc([unknown], { objectTypeId: '0-2' })))), false);
+  // "Has no associated deal that ..." turns the meaning round, so it does not count.
+  assert.equal(ok(flow(and(assoc([stage, unknown], { operator: 'NOT_IN_LIST' })))), false);
+  // A filter directly on the OR level, next to the groups, could enrol on its own.
+  assert.equal(ok({ enrollmentCriteria: { type: 'LIST_BASED', listFilterBranch: { filterBranchType: 'OR', filters: [stage], filterBranches: [and(assoc([unknown]))] } } }), false);
+  // Anything that cannot be read as a filter counts as not in place.
+  assert.match(workflowExcludesMarked({ enrollmentCriteria: { type: 'EVENT_BASED' } }, marker).detail, /not enrolled by a filter \(EVENT_BASED\)/);
+  assert.match(workflowExcludesMarked({}, marker).detail, /could not be read/);
+  assert.equal(ok(null), false);
+  assert.equal(ok(flow()), false);
+});
+
+test('parts deals: a sample creates deals only for the quotes it names; the quote never gets hubspot_deal_id and still counts as linked, through the association and the deal\'s quote number', async () => {
+  const h = await makePortalHarness({ settings: { ruleModes: { partsDeal: 'apply' } } });
+  const { fake } = h;
+  const { q } = seed(fake);
+  // A task on the Closed Lost quote of the sample.
+  const task = fake.addRecord(P.task, { quote_id: '5005', key1: '6500', task_id: 'T-1' }, { at: FIRST_LOAD });
+  fake.associate(P.task, task, P.quote, q.staleByNumber, 123);
+  h.settings.onlyIds = { partsDeal: [q.staleByNumber, q.neither, '999999'] };
+  fake.advance(10);
+  const quoteBefore = JSON.stringify(fake.record(P.quote, q.staleByNumber).properties);
+
+  const dry = await executeRun(h.ctx({ dryRun: true }), { mode: 'incremental' });
+  assert.deepEqual([dry.partsDeal.mode, dry.partsDeal.sample, dry.partsDeal.planned, dry.partsDeal.outsideSample, dry.partsDeal.created], ['apply', 3, 1, 2, 0]);
+  assert.deepEqual(fake.writes, []);
+
+  fake.advance(30);
+  const run = await executeRun(h.ctx(), { mode: 'incremental' });
+  assert.equal(run.status, 'ok');
+  const p = run.partsDeal;
+  // Of the three quotes that would get a deal, only the one the sample names got one; a quote out of scope gets none by being named.
+  assert.deepEqual([p.mode, p.sample, p.created, p.outsideSample, p.proposed], ['apply', 3, 1, 2, 2]);
+  assert.deepEqual(items(run), {
+    [q.staleByNumber]: 'created', [q.flagged]: 'proposed', [q.staleByAssociation]: 'proposed',
+    [q.partsLine]: 'not_selected', [q.neither]: 'not_selected', [q.notANumber]: 'skipped', [q.twinA]: 'skipped', [q.twinB]: 'skipped',
+  });
+  assert.equal(creates(fake).flatMap((w) => w.inputs).length, 1);
+  const [input] = creates(fake)[0].inputs;
+  assert.deepEqual([input.properties.quote_num, input.properties.dealstage, input.properties.closed_lost_reason_code, input.properties[MARK]], ['5005', LOST, 'L18', 'true']);
+  assert.match(summaryLines(run).join('\n'), /A sample is in force \(PARTS_DEAL_ONLY_QUOTE_IDS\)/);
+  assert.match(renderRunMarkdown(run), /PARTS_DEAL_ONLY_QUOTE_IDS/);
+
+  // The quote is exactly as it was: no hubspot_deal_id, no Closed Lost, nothing written to it or to its task.
+  assert.equal(JSON.stringify(fake.record(P.quote, q.staleByNumber).properties), quoteBefore);
+  assert.equal(fake.record(P.quote, q.staleByNumber).properties.hubspot_deal_id ?? '', '');
+  assert.ok(fake.writes.every((w) => w.kind !== 'update' || (w.type !== P.quote && w.type !== P.task)));
+  // In this run the quote is under "created"; no reason says its deal ID is missing.
+  assert.equal(reasonOf(run, q.staleByNumber), 'parts_deal_created');
+
+  // The next run: the quote is linked, found through the deal that carries its quote number, with hubspot_deal_id still blank.
+  fake.advance(30);
+  const next = await executeRun(h.ctx(), { mode: 'incremental' });
+  assert.equal(reasonOf(next, q.staleByNumber), undefined);
+  const line = next.health.find((g) => g.from === 'quoteHeader' && g.to === 'deal');
+  const before = run.health.find((g) => g.from === 'quoteHeader' && g.to === 'deal');
+  assert.equal(line.linked, before.linked + 1);
+  assert.equal(line.reasons.linked, before.reasons.linked + 1);
+  assert.equal(fake.record(P.quote, q.staleByNumber).properties.hubspot_deal_id ?? '', '');
+  assert.equal(next.partsDeal.created, 0);
+  assert.equal(creates(fake).length, 1);
+
+  // Without the sample the rest follows.
+  h.settings.onlyIds = { partsDeal: null };
+  fake.advance(30);
+  const rest = await executeRun(h.ctx(), { mode: 'incremental' });
+  assert.deepEqual([rest.partsDeal.sample, rest.partsDeal.created], [null, 2]);
+  assert.ok(creates(fake).flatMap((w) => w.inputs).every((each) => each.properties[MARK] === 'true'));
+  await h.cleanup();
 });

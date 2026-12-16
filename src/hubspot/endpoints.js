@@ -16,6 +16,8 @@ export function endpoints(version) {
       batchUpdate: (type) => `/crm/v3/objects/${enc(type)}/batch/update`,
       batchCreate: (type) => `/crm/v3/objects/${enc(type)}/batch/create`,
       batchArchive: (type) => `/crm/v3/objects/${enc(type)}/batch/archive`,
+      object: (type, id) => `/crm/v3/objects/${enc(type)}/${enc(id)}`,
+      flow: (id) => `/automation/v4/flows/${enc(id)}`,
       pipelines: (type) => `/crm/v3/pipelines/${enc(type)}`,
       associationsRead: (from, to) => `${assoc(from, to)}/batch/read`,
       associationsCreate: (from, to) => `${assoc(from, to)}/batch/create`,
@@ -34,6 +36,9 @@ export function endpoints(version) {
     batchUpdate: (type) => `/crm/objects/${v}/${enc(type)}/batch/update`,
     batchCreate: (type) => `/crm/objects/${v}/${enc(type)}/batch/create`,
     batchArchive: (type) => `/crm/objects/${v}/${enc(type)}/batch/archive`,
+    object: (type, id) => `/crm/objects/${v}/${enc(type)}/${enc(id)}`,
+    // Workflows have no date-versioned path; v4 is the one HubSpot serves.
+    flow: (id) => `/automation/v4/flows/${enc(id)}`,
     pipelines: (type) => `/crm/pipelines/${v}/${enc(type)}`,
     associationsRead: (from, to) => `${assoc(from, to)}/batch/read`,
     associationsCreate: (from, to) => `${assoc(from, to)}/batch/create`,

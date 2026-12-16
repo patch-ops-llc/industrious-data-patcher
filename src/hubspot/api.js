@@ -356,4 +356,38 @@ export class HubSpotApi {
     const response = await this.client.read('GET', this.paths.properties(objectType));
     return response?.results || [];
   }
+
+  /**
+   * Creates a property on an object: definition is { name, label, type,
+   * fieldType, groupName, description, options }. Returns the property as
+   * HubSpot created it. In dry run nothing is sent and null is returned.
+   */
+  async createProperty(objectType, definition) {
+    return this.client.write('POST', this.paths.properties(objectType), { body: definition, once: true });
+  }
+
+  /**
+   * One record in HubSpot's recycling bin, with the values it had, or null
+   * when HubSpot has no archived record with this ID (it was never archived,
+   * or its 90 days are over).
+   */
+  async readArchived(objectType, id, properties) {
+    try {
+      const record = await this.client.read('GET', this.paths.object(objectType, id), { query: { archived: 'true', properties: properties.join(',') } });
+      return record && record.archived === true ? record : null;
+    } catch (err) {
+      if (err instanceof HubSpotApiError && err.status === 404) return null;
+      throw err;
+    }
+  }
+
+  /** One workflow of the portal as HubSpot defines it (read-only), or null when there is none with this ID. */
+  async flow(id) {
+    try {
+      return await this.client.read('GET', this.paths.flow(id));
+    } catch (err) {
+      if (err instanceof HubSpotApiError && err.status === 404) return null;
+      throw err;
+    }
+  }
 }

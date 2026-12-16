@@ -43,7 +43,23 @@ const DEFAULT_DEAL_AMOUNT_REASONS = {
   quote_amount_zero: 'deal_amount_quote_zero',
   failed: 'deal_amount_failed',
 };
-const DEFAULT_ORPHAN_REASONS = { proposed: 'orphan_archive_proposed', in_grace: 'orphan_in_grace', pending: 'orphan_archive_pending', failed: 'orphan_archive_failed' };
+const DEFAULT_ORPHAN_REASONS = {
+  proposed: 'orphan_archive_proposed',
+  in_grace: 'orphan_in_grace',
+  pending: 'orphan_archive_pending',
+  failed: 'orphan_archive_failed',
+  // The flag that takes the place of archiving: the record carries it, gets it on a coming live run, could not get it, or must not get it.
+  flagged: 'orphan_waiting_for_header',
+  flag_pending: 'orphan_flag_pending',
+  flag_failed: 'orphan_flag_failed',
+  flag_held: 'orphan_flag_held',
+};
+// How a property the service owns is created in HubSpot: a single checkbox, Yes or No.
+export const OWNED_PROPERTY_SHAPE = {
+  type: 'enumeration',
+  fieldType: 'booleancheckbox',
+  options: [{ label: 'Yes', value: 'true', displayOrder: 0, hidden: false }, { label: 'No', value: 'false', displayOrder: 1, hidden: false }],
+};
 const DEFAULT_PARTS_DEAL_REASONS = {
   proposed: 'parts_deal_proposed',
   in_grace: 'parts_deal_in_grace',
@@ -175,6 +191,8 @@ export function loadSettings(env = process.env, overrides = {}) {
       orphanLines: parseIdList('ORPHAN_LINE_ARCHIVE_ONLY_IDS', env.ORPHAN_LINE_ARCHIVE_ONLY_IDS),
       orphanTasks: parseIdList('ORPHAN_TASK_ARCHIVE_ONLY_IDS', env.ORPHAN_TASK_ARCHIVE_ONLY_IDS),
       dealAmount: parseIdList('DEAL_AMOUNT_ONLY_DEAL_IDS', env.DEAL_AMOUNT_ONLY_DEAL_IDS),
+      // Parts deals are named by the Epicor Quote a deal is created for.
+      partsDeal: parseIdList('PARTS_DEAL_ONLY_QUOTE_IDS', env.PARTS_DEAL_ONLY_QUOTE_IDS),
     },
     // Hours a record must have existed before it is archived, or a deal is created for it.
     graceHours: {
@@ -293,8 +311,13 @@ export function normalizeMapping(input) {
     reasons: reasonMap(amountCfg.reasons, DEFAULT_DEAL_AMOUNT_REASONS),
     ...(amountCfg.notes ? { notes: amountCfg.notes } : {}),
   };
+  // Properties the service creates in HubSpot and that nothing else writes: [{ object, name, label, groupName, description }].
+  mapping.ownedProperties = Array.isArray(mapping.ownedProperties) ? mapping.ownedProperties : [];
   const orphanCfg = section(mapping.orphanArchive);
-  const orphanTarget = (given, defaults) => ({ mode: DEFAULT_RULE_MODE, archiveWhen: null, keyProperty: null, ...defaults, ...section(given) });
+  // flagProperty: the property a record past the grace period is flagged with instead of being archived (null: no flag).
+  // neverFlagWhenKnown: the flag is neither set nor cleared on a record that carries one of these.
+  // restoreHoldWhenKnown: an archived record that carried one of these HubSpot properties is not created again.
+  const orphanTarget = (given, defaults) => ({ mode: DEFAULT_RULE_MODE, archiveWhen: null, keyProperty: null, flagProperty: null, neverFlagWhenKnown: [], restoreHoldWhenKnown: [], ...defaults, ...section(given) });
   mapping.orphanArchive = {
     // Off unless the mapping switches it on: it archives records.
     enabled: false,
@@ -303,6 +326,8 @@ export function normalizeMapping(input) {
     ...orphanCfg,
     lines: orphanTarget(orphanCfg.lines, { rule: 'lines_to_header' }),
     tasks: orphanTarget(orphanCfg.tasks, { rule: 'tasks_to_header' }),
+    // Records the service archived that Jitterbit did not send again are created again, flagged. Off unless the mapping says so.
+    restore: { enabled: false, afterMinutes: 60, maxPerRun: 50, ...section(orphanCfg.restore) },
     reasons: reasonMap(orphanCfg.reasons, DEFAULT_ORPHAN_REASONS),
   };
   const partsCfg = section(mapping.partsDeal);
@@ -328,6 +353,10 @@ export function normalizeMapping(input) {
     dealProperties: { pipeline: null, dealstage: null, stages: [], closeDateDays: 60, nameFrom: 'name', amountFrom: 'amount', ownerFrom: 'owner', static: {}, ...section(partsCfg.dealProperties) },
     // A hold keeps the step in report mode whatever PARTS_DEAL_MODE says, with the reason shown in every report.
     hold: { active: false, reason: '', findings: [], ...section(partsCfg.hold) },
+    // The mark every created deal carries, and the workflows that must leave marked deals out before any deal is created.
+    marker: partsCfg.marker && typeof partsCfg.marker === 'object' && !Array.isArray(partsCfg.marker)
+      ? { property: null, value: 'true', dealObjectTypeId: '0-3', exclusions: [], ...partsCfg.marker }
+      : null,
     associations: { quote: null, company: null, contact: null, ...section(partsCfg.associations) },
     reasons: reasonMap(partsCfg.reasons, DEFAULT_PARTS_DEAL_REASONS),
   };
@@ -655,10 +684,18 @@ export function orphanArchivePolicy(mapping, settings = null) {
     const when = target.archiveWhen && name(target.archiveWhen.property)
       ? { property: name(target.archiveWhen.property), values: target.archiveWhen.values.map((v) => String(v).trim().toLowerCase()), includeBlank: target.archiveWhen.includeBlank === true }
       : null;
+    // The flag that takes the place of archiving. A target in mode "apply" archives and does not flag.
+    const flagName = name(target.flagProperty);
+    const owned = flagName ? mapping.ownedProperties.find((p) => p.object === rule.from && p.name === flagName) : null;
+    const flag = flagName
+      ? { property: flagName, label: owned?.label ?? flagName, neverWhenKnown: (Array.isArray(target.neverFlagWhenKnown) ? target.neverFlagWhenKnown : []).map(name).filter(Boolean) }
+      : null;
+    const restoreHold = (Array.isArray(target.restoreHoldWhenKnown) ? target.restoreHoldWhenKnown : []).map(String);
     // A target that names a flag the mapping cannot resolve archives nothing rather than everything.
-    targets.push({ id, mode, rule, objectKey: rule.from, archiveWhen: when, flagMissing: Boolean(target.archiveWhen) && !when, keyProperty: name(target.keyProperty), only: sampleIds(settings, id === 'lines' ? 'orphanLines' : 'orphanTasks') });
+    targets.push({ id, mode, rule, objectKey: rule.from, archiveWhen: when, flagMissing: Boolean(target.archiveWhen) && !when, keyProperty: name(target.keyProperty), flag, restoreHoldWhenKnown: restoreHold, only: sampleIds(settings, id === 'lines' ? 'orphanLines' : 'orphanTasks') });
   }
-  return { graceHours: settings?.graceHours?.orphanArchive ?? cfg.graceHours, maxPerRun: cfg.maxPerRun ?? null, reasons: cfg.reasons, targets };
+  const restore = cfg.restore?.enabled === true ? { afterMinutes: Number(cfg.restore.afterMinutes) || 0, maxPerRun: cfg.restore.maxPerRun ?? null } : null;
+  return { graceHours: settings?.graceHours?.orphanArchive ?? cfg.graceHours, maxPerRun: cfg.maxPerRun ?? null, reasons: cfg.reasons, restore, targets };
 }
 
 /** Parts deals as a run reads them: the mode, grace period and classes in force. Null when the step is off. */
@@ -691,6 +728,19 @@ export function partsDealPolicy(mapping, settings = null) {
     undecided,
     held,
     hold: held ? { reason: String(cfg.hold.reason ?? ''), findings: Array.isArray(cfg.hold.findings) ? cfg.hold.findings.map(String) : [] } : null,
+    // marker: what every created deal is marked with, and the workflows that must leave marked deals out. Without all of
+    // them in place nothing is created, whatever the mode (see workflowGuard.js).
+    marker: cfg.marker?.property
+      ? {
+        property: String(cfg.marker.property),
+        value: String(cfg.marker.value ?? 'true'),
+        label: mapping.ownedProperties.find((p) => p.object === cfg.deal && p.name === cfg.marker.property)?.label ?? String(cfg.marker.property),
+        dealObjectTypeId: String(cfg.marker.dealObjectTypeId ?? '0-3'),
+        exclusions: (Array.isArray(cfg.marker.exclusions) ? cfg.marker.exclusions : []).map((w) => ({ workflow: String(w.workflow), name: String(w.name ?? ''), why: String(w.why ?? '') })),
+      }
+      : null,
+    // A sample (PARTS_DEAL_ONLY_QUOTE_IDS): in mode "apply" only the quotes it names get a deal.
+    only: sampleIds(settings, 'partsDeal'),
     graceHours: settings?.graceHours?.partsDeal ?? cfg.graceHours,
     maxPerRun: cfg.maxPerRun ?? null,
     createFor: settings?.partsDealCreateFor || cfg.createFor,
@@ -773,11 +823,34 @@ export function mappingProblems(mapping, { forCleanup = false } = {}) {
     checkReasonMap(mapping, deal.reasons, 'dealAmount.reasons', Object.keys(DEFAULT_DEAL_AMOUNT_REASONS), problems);
   }
 
+  const ownedList = mapping.ownedProperties;
+  const ownedSeen = new Set();
+  ownedList.forEach((entry, index) => {
+    const where = `ownedProperties[${index}]`;
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      problems.push(`${where} must be { object, name, label, groupName, description }`);
+      return;
+    }
+    checkObject(mapping, entry.object, where, problems);
+    if (typeof entry.name !== 'string' || !/^[a-z][a-z0-9_]*$/.test(entry.name)) problems.push(`${where}.name must be a HubSpot property name: lower-case letters, digits and underscores, starting with a letter`);
+    for (const key of ['label', 'groupName']) {
+      if (typeof entry[key] !== 'string' || entry[key].trim() === '') problems.push(`${where}.${key} must be filled in`);
+    }
+    if (entry.description !== undefined && typeof entry.description !== 'string') problems.push(`${where}.description must be text`);
+    if (ownedSeen.has(`${entry.object}.${entry.name}`)) problems.push(`${where} lists ${entry.object}.${entry.name} a second time`);
+    ownedSeen.add(`${entry.object}.${entry.name}`);
+  });
+  const isOwned = (objectKey, name) => ownedList.some((entry) => entry && entry.object === objectKey && entry.name === name);
+
   const orphan = mapping.orphanArchive;
   if (typeof orphan.enabled !== 'boolean') problems.push('orphanArchive.enabled must be true or false');
   if (orphan.enabled === true) {
     hoursProblem(orphan.graceHours, 'orphanArchive.graceHours');
     capProblem(orphan.maxPerRun, 'orphanArchive.maxPerRun');
+    const restore = orphan.restore;
+    if (typeof restore.enabled !== 'boolean') problems.push('orphanArchive.restore.enabled must be true or false');
+    if (typeof restore.afterMinutes !== 'number' || !Number.isFinite(restore.afterMinutes) || restore.afterMinutes < 0) problems.push('orphanArchive.restore.afterMinutes must be a number of minutes, 0 or more');
+    capProblem(restore.maxPerRun, 'orphanArchive.restore.maxPerRun');
     checkReasonMap(mapping, orphan.reasons, 'orphanArchive.reasons', Object.keys(DEFAULT_ORPHAN_REASONS), problems);
     for (const name of ['lines', 'tasks']) {
       const target = orphan[name];
@@ -792,6 +865,17 @@ export function mappingProblems(mapping, { forCleanup = false } = {}) {
       if (!rule.enabled) problems.push(`${where}.rule "${target.rule}" must be enabled: the rule finds the records that have no ${mapping.objects[rule.to]?.label || rule.to}`);
       if (rule.matcher) problems.push(`${where}.rule must be a rule that matches on Epicor IDs`);
       if (target.keyProperty !== null) checkProperty(mapping, rule.from, target.keyProperty, where, problems);
+      if (target.flagProperty !== null) {
+        checkProperty(mapping, rule.from, target.flagProperty, where, problems);
+        const flagName = mapping.objects[rule.from]?.properties?.[target.flagProperty];
+        // The flag is the service's own: a property something else writes would be cleared and set against that writer.
+        if (flagName && !isOwned(rule.from, flagName)) problems.push(`${where}.flagProperty must be a property the service owns: list ${rule.from}.${flagName} under ownedProperties`);
+        if (!(mapping.objects[rule.from]?.optional || []).includes(target.flagProperty)) problems.push(`${where}.flagProperty must be listed in objects.${rule.from}.optional: the property does not exist until the service has created it`);
+      }
+      if (!Array.isArray(target.neverFlagWhenKnown) || target.neverFlagWhenKnown.some((key) => typeof key !== 'string')) problems.push(`${where}.neverFlagWhenKnown must be a list of property keys of the record`);
+      else for (const key of target.neverFlagWhenKnown) checkProperty(mapping, rule.from, key, `${where}.neverFlagWhenKnown`, problems);
+      if (!Array.isArray(target.restoreHoldWhenKnown) || target.restoreHoldWhenKnown.some((name) => typeof name !== 'string' || name.trim() === '')) problems.push(`${where}.restoreHoldWhenKnown must be a list of HubSpot property names`);
+      if (restore.enabled === true && target.keyProperty === null) problems.push(`${where}.keyProperty is needed by orphanArchive.restore: a record is created again by its unique Epicor key`);
       if (target.archiveWhen !== null) {
         if (!target.archiveWhen || typeof target.archiveWhen !== 'object' || !valueList(target.archiveWhen.values) || !['boolean', 'undefined'].includes(typeof target.archiveWhen.includeBlank)) {
           problems.push(`${where}.archiveWhen must be null or { property, values, includeBlank }`);
@@ -872,6 +956,14 @@ export function mappingProblems(mapping, { forCleanup = false } = {}) {
       problems.push('partsDeal.hold must be { active (true or false), reason, findings (a list of sentences) }');
     } else if (hold.active && hold.reason.trim() === '') {
       problems.push('partsDeal.hold.reason must say why the step is held');
+    }
+    const marker = parts.marker;
+    if (marker !== null) {
+      const usable = typeof marker.property === 'string' && /^[a-z][a-z0-9_]*$/.test(marker.property) && typeof marker.value === 'string' && marker.value.trim() !== ''
+        && typeof marker.dealObjectTypeId === 'string' && Array.isArray(marker.exclusions)
+        && marker.exclusions.every((w) => w && typeof w === 'object' && typeof w.workflow === 'string' && /^\d+$/.test(w.workflow));
+      if (!usable) problems.push('partsDeal.marker must be null or { property, value, dealObjectTypeId, exclusions: [{ workflow (its ID, digits), name, why }] }');
+      else if (!isOwned(parts.deal, marker.property)) problems.push(`partsDeal.marker.property must be a property the service owns: list ${parts.deal}.${marker.property} under ownedProperties`);
     }
     for (const key of ['nameFrom', 'amountFrom', 'ownerFrom']) {
       if (props[key] !== null) checkProperty(mapping, parts.header, props[key], 'partsDeal.dealProperties', problems);

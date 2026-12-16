@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { executeRun } from '../src/engine/run.js';
 import { startAdmin } from './admin-helpers.js';
-import { makePortalHarness, P } from './helpers.js';
+import { makePortalHarness, P, seedPartsDealFlows } from './helpers.js';
 
 // The admin pages of the four checks and write rules: what the Overview and
 // Review pages show, the list of each rule, its CSV, and the downloads of what
@@ -69,11 +69,16 @@ test('admin: the checks and write rules are on the Overview and Review pages wit
   const home = await a.request('GET', '/', { cookie });
   const health = home.text.slice(home.text.indexOf('<h2>Link health</h2>'), home.text.indexOf('<h2>Last run</h2>'));
   assert.match(health, /<h3 class="checks-title">Checks and write rules<\/h3>/);
-  for (const name of ['Orphan lines', 'Orphan tasks', 'Parts deals', 'Deal amounts']) {
+  for (const name of ['Parts deals', 'Deal amounts']) {
     assert.ok(health.includes(`<p class="check-name">${name} <span class="badge info">Report only</span></p>`), name);
   }
+  // Orphans are flagged, not archived: the badge says so, and the flag was set by this live run.
+  for (const name of ['Orphan lines', 'Orphan tasks']) {
+    assert.ok(health.includes(`<p class="check-name">${name} <span class="badge warn">Flagging, not archiving</span></p>`), name);
+  }
   assert.ok(health.includes('<p class="check-name">Confidence <span class="badge info">Monitoring only</span></p>'));
-  assert.match(health, /Orphan lines \(report only, nothing is written\): 1 Epicor Quote Line Item has a quote number that matches no Epicor Quote and no Epicor Quote linked\. 1 qualify \(1 with Quoted false, 0 with a blank Quoted flag, which counts as not quoted\): 1 would be archived/);
+  assert.match(health, /Orphan lines \(flagged, not archived\): 1 Epicor Quote Line Item has a quote number that matches no Epicor Quote and no Epicor Quote linked\. 1 qualify \(1 with Quoted false, 0 with a blank Quoted flag, which counts as not quoted\): 1 past the grace period, 0 inside the 24-hour grace period\. Flag &quot;Waiting for quote header&quot; \(waiting_for_quote_header\): 1 carry it \(1 set in this run, 0 from before\), 0 cleared/);
+  assert.match(health, /Orphan tasks \(flagged, not archived\): 1 Epicor Task has .* 1 carry it \(1 set in this run, 0 from before\)/);
   assert.match(health, /Parts deals \(report only, nothing is written\): 2 quotes have no deal \(1 flagged as parts inquiry, 1 not flagged/);
   assert.match(health, /Deal amounts \(report only, nothing is written\): 3 deals have a quote; 0 carry the quote amount, 1 differ: 1 would be set to the quote amount/);
   assert.match(health, /Held, not changed: 1 with more than one quote, 0 whose quote is on more than one deal, 1 whose quote amount is 0\./);
@@ -84,7 +89,10 @@ test('admin: the checks and write rules are on the Overview and Review pages wit
   // Review: one block per rule, with links to its records.
   const review = await a.request('GET', '/review', { cookie });
   const checks = review.text.slice(review.text.indexOf('<section class="card" id="checks">'));
-  assert.match(checks, /<a href="\/review\/records\?line=quoteLine-quoteHeader&amp;reason=orphan_archive_proposed">1 no quote in HubSpot: would be archived<\/a>/);
+  assert.match(checks, /<a href="\/review\/records\?line=quoteLine-quoteHeader&amp;reason=orphan_waiting_for_header">1 waiting for its quote header \(flagged\)<\/a>/);
+  assert.match(checks, /<a href="\/review\/records\?line=quoteTask-quoteHeader&amp;reason=orphan_waiting_for_header">1 waiting for its quote header \(flagged\)<\/a>/);
+  // A flagged orphan is expected: it is listed, and left out of the Link health percentage.
+  assert.match(review.text, /\d+ records are expected: listed, and left out of the Link health percentage\./);
   assert.match(checks, /<a class="button" href="\/review\/list\?list=parts_deal">Open the list \(2\)<\/a> <a href="\/review\/list\?list=parts_deal&amp;status=proposed">1 would be created<\/a> &middot; <a href="\/review\/list\?list=parts_deal&amp;status=not_selected">1 class gets no deal<\/a>/);
   assert.match(checks, /<a class="button" href="\/review\/list\?list=quote_confidence">Open the list \(1\)<\/a>/);
   assert.match(checks, /<a class="button" href="\/review\/list\?list=line_confidence">Open the list \(1\)<\/a>/);
@@ -96,20 +104,20 @@ test('admin: the checks and write rules are on the Overview and Review pages wit
   assert.match(review.text, /deal_amount&amp;status=quote_amount_zero/);
 
   // The orphan line is listed under its line, by reason, with its Quoted flag.
-  const orphans = await a.request('GET', '/review/records?line=quoteLine-quoteHeader&reason=orphan_archive_proposed', { cookie });
+  const orphans = await a.request('GET', '/review/records?line=quoteLine-quoteHeader&reason=orphan_waiting_for_header', { cookie });
   assert.equal(orphans.status, 200);
   assert.equal(rowsOf(orphans.text).length, 1);
   assert.ok(rowsOf(orphans.text)[0].includes(link(P.line, ids.orphanLine)));
   assert.ok(rowsOf(orphans.text)[0].includes('<td data-label="Quoted">false</td>'));
-  assert.match(rowsOf(orphans.text)[0], /No action for Industrious\. This Epicor Quote Line Item carries quote number 9001, which is on no Epicor Quote\./);
+  assert.match(rowsOf(orphans.text)[0], /No action\. This Epicor Quote Line Item carries quote number 9001, which is on no Epicor Quote yet/);
+  assert.match(rowsOf(orphans.text)[0], /The record carries the flag (&#39;|')Waiting for quote header(&#39;|')/);
 
-  // Parts deals: the backlog quotes, flagged or not, the workflows a created deal would set off, the stage each deal would go into, and the hold.
+  // Parts deals: the backlog quotes, flagged or not, the workflows a created deal would set off, the stage each deal would go into, and the mark with the exclusions it waits for.
   const parts = await a.request('GET', '/review/list?list=parts_deal', { cookie });
   assert.equal(parts.status, 200);
   assert.match(parts.text, /<h2>Parts deals for quotes with no deal <span class="badge info">Report only<\/span><\/h2>/);
-  assert.match(parts.text, /Held, so nothing is created whatever the mode: A created parts deal would reach Epicor through Jitterbit/);
-  assert.match(parts.text, /<div class="notice info"><p><strong>Held: nothing is created, whatever the mode\.<\/strong> A created parts deal would reach Epicor through Jitterbit/);
-  assert.match(parts.text, /<li>Every created deal: workflow 1713001647 writes the deal&#39;s ID to the quote|<li>Every created deal: workflow 1713001647 writes the deal's ID to the quote/);
+  assert.match(parts.text, /Every deal the service creates is marked &quot;Created by cleanup service&quot; \(created_by_cleanup_service\) = Yes\. The deal property is in HubSpot\./);
+  assert.match(parts.text, /The exclusion for marked deals is not in place in workflow 1713001647 \(HubSpot has no workflow with this ID\) and 1744251267 \(HubSpot has no workflow with this ID\)\. Until the property exists and every exclusion is in place, nothing is created whatever the mode\./);
   assert.match(parts.text, /<th>Deal stage<\/th><th>Close date<\/th>/);
   const partRows = rowsOf(parts.text);
   assert.equal(partRows.length, 2);
@@ -120,7 +128,7 @@ test('admin: the checks and write rules are on the Overview and Review pages wit
   assert.ok(flagged.includes('<td data-label="Parts inquiry">Flagged: parts flag is Yes</td>'));
   assert.ok(partRows.find((row) => row.includes(link(P.quote, ids.notFlagged))).includes('<td data-label="Parts inquiry">Not flagged, no parts line</td>'));
   assert.match(parts.text, /<h3>Workflows a created deal would set off, or that were checked<\/h3>/);
-  for (const workflow of ['1695293054', '1744251267', '1632151885', '1632139168', '560066058']) assert.ok(parts.text.includes(workflow), workflow);
+  for (const workflow of ['1713001647', '1695293054', '1744251267', '1632151885', '1632139168', '560066058']) assert.ok(parts.text.includes(workflow), workflow);
   const onlyProposed = await a.request('GET', '/review/list?list=parts_deal&status=proposed', { cookie });
   assert.equal(rowsOf(onlyProposed.text).length, 1);
   const partsCsv = csvLines((await a.request('GET', '/review/list.csv?list=parts_deal', { cookie })).text);
@@ -188,8 +196,10 @@ test('admin: the checks and write rules are on the Overview and Review pages wit
 
 test('admin: once the rules are switched on, the pages say so and offer what was archived, created and changed as downloads', async () => {
   const modes = { ORPHAN_LINE_ARCHIVE_MODE: 'apply', ORPHAN_TASK_ARCHIVE_MODE: 'apply', PARTS_DEAL_MODE: 'apply', PARTS_DEAL_STAGE: STAGE, DEAL_AMOUNT_MODE: 'apply' };
-  const h = await makePortalHarness({ settings: { ruleModes: { orphanLines: 'apply', orphanTasks: 'apply', partsDeal: 'apply', dealAmount: 'apply' }, partsDealStage: STAGE }, mutateMapping: (m) => { m.partsDeal.hold.active = false; } });
+  const h = await makePortalHarness({ settings: { ruleModes: { orphanLines: 'apply', orphanTasks: 'apply', partsDeal: 'apply', dealAmount: 'apply' }, partsDealStage: STAGE }, });
   const { fake } = h;
+  // Both workflows carry the exclusion for marked deals, so the parts deal step may create.
+  seedPartsDealFlows(fake);
   const ids = seed(fake);
   fake.advance(10);
   const a = await startAdmin(h, { mapping: h.mapping, env: { DRY_RUN: 'false', ...modes }, now: () => new Date(fake.clock) });
@@ -216,7 +226,7 @@ test('admin: once the rules are switched on, the pages say so and offer what was
 
   // What was archived: the record, its Epicor key, its quote number and the values it had.
   const lines = csvLines((await a.request('GET', '/review/log.csv?log=archived-lines', { cookie })).text);
-  assert.equal(lines[0], 'Epicor Quote Line Item record ID,Line item ID,Quote number,Why,Record created,Archived at,Run ID,Values the record had');
+  assert.equal(lines[0], 'Epicor Quote Line Item record ID,Line item ID,Quote number,Why,Record created,Archived at,Run ID,What became of it,Record now,Settled at,Values the record had');
   assert.equal(lines.length, 2);
   assert.ok(lines[1].startsWith(`${ids.orphanLine},L-1,9001,orphan_lines,`), lines[1]);
   assert.ok(lines[1].includes(run.runId));

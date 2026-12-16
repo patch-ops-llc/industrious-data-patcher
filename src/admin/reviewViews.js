@@ -593,7 +593,7 @@ function checksCard({ catalog, dryRun, listCounts, steps, logs, reasonCounts }) 
       .filter(([, code]) => reasons[code] > 0)
       .map(([, code]) => `<a href="${esc(lineUrl(target.pair, { reason: code }))}">${count(reasons[code])} ${esc(lowerFirst(describeReason(catalog.linkHealth, code, null).title))}</a>`);
     const log = Number(logs[target.log.id]) || 0;
-    blocks.push(`<li><p class="check-name">${esc(target.title)} ${modeBadge(target.mode)}</p>
+    blocks.push(`<li><p class="check-name">${esc(target.title)} ${target.flagging ? '<span class="badge warn">Flagging, not archiving</span>' : modeBadge(target.mode)}</p>
 ${found(`orphan_${target.id}`)}
 <p class="actions">${links.length ? links.join(' &middot; ') : '<span class="muted">Nothing is on the list.</span>'}${log ? ` <a class="button secondary" href="${esc(logUrl(target.log.id))}">${esc(target.log.title)} (${count(log)})</a>` : ''}</p></li>`);
   }
@@ -732,9 +732,10 @@ const json = (value) => JSON.stringify(value ?? {});
 
 /** The CSV download of every record the service archived of one kind, with the values the record had. */
 export function archiveLogCsvRows(catalog, target, archives) {
-  const rows = [[`${target.label} record ID`, target.id === 'lines' ? 'Line item ID' : 'Task ID', 'Quote number', 'Why', 'Record created', 'Archived at', 'Run ID', 'Values the record had']];
+  const became = { returned: 'Sent again by Jitterbit', restored: 'Created again by the service, flagged', superseded: 'Archived again later' };
+  const rows = [[`${target.label} record ID`, target.id === 'lines' ? 'Line item ID' : 'Task ID', 'Quote number', 'Why', 'Record created', 'Archived at', 'Run ID', 'What became of it', 'Record now', 'Settled at', 'Values the record had']];
   for (const a of archives.filter((row) => row.objectKey === target.objectKey)) {
-    rows.push([a.id, a.recordKey, a.quoteNumber, a.reason, a.createdAt ?? '', a.archivedAt, a.runId, json(a.properties)]);
+    rows.push([a.id, a.recordKey, a.quoteNumber, a.reason, a.createdAt ?? '', a.archivedAt, a.runId, a.outcome ? became[a.outcome] ?? a.outcome : 'Not settled yet', a.liveId ?? '', a.outcomeAt ?? '', json(a.properties)]);
   }
   return rows;
 }

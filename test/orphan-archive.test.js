@@ -45,19 +45,24 @@ function seed(fake) {
   return { quote, l, t };
 }
 
-test('orphan archive: as shipped a live run archives nothing; it reports what it would archive, blank Quoted apart from false, and how many tasks are below the Key1 cutoff', async () => {
+test('orphan archive: as shipped a live run archives nothing; it flags the orphans past the grace period instead, counts blank Quoted apart from false, and says how many tasks are below the Key1 cutoff', async () => {
   const h = await makePortalHarness();
   const { fake } = h;
   const { l, t } = seed(fake);
   fake.advance(10);
 
-  // DRY_RUN=false and no mode set anywhere but the mapping: report only.
+  // DRY_RUN=false and no mode set anywhere but the mapping: nothing is archived, in a live run as well.
   const run = await executeRun(h.ctx(), { mode: 'incremental' });
   assert.equal(run.status, 'ok');
   assert.equal(run.dryRun, false);
   assert.deepEqual(archiveWrites(fake), []);
   assert.deepEqual(fake.archived, []);
   assert.equal(await h.count('record_archives'), 0);
+  // The only writes are the flag on the three orphans that are past the grace period.
+  assert.deepEqual(fake.writes.filter((w) => w.kind !== 'associate').map((w) => [w.kind, w.type, w.inputs.map((i) => [i.id, i.properties])]), [
+    ['update', P.line, [[l.notQuoted, { waiting_for_quote_header: 'true' }], [l.blankFlag, { waiting_for_quote_header: 'true' }]]],
+    ['update', P.task, [[t.atCutoff, { waiting_for_quote_header: 'true' }]]],
+  ]);
 
   const lines = target(run, 'lines');
   assert.equal(lines.mode, 'report');
@@ -65,39 +70,60 @@ test('orphan archive: as shipped a live run archives nothing; it reports what it
     [lines.withoutParent, lines.candidates, lines.flagFalse, lines.flagBlank, lines.inGrace, lines.proposed, lines.archived],
     [4, 3, 2, 1, 1, 2, 0],
   );
+  assert.deepEqual([lines.flag.property, lines.flag.set, lines.flag.alreadySet, lines.flag.cleared, lines.flag.failed, lines.flag.logged], ['waiting_for_quote_header', 2, 0, 0, 0, { set: 2, cleared: 0 }]);
   assert.deepEqual(lines.kept, { flagNotFalse: 1, flagNotRead: 0, belowCutoff: 0, keyNotANumber: 0, blankQuoteNumber: 1 });
   const tasks = target(run, 'tasks');
   assert.equal(tasks.mode, 'report');
   assert.equal(tasks.cutoff, 6000);
-  assert.deepEqual([tasks.withoutParent, tasks.candidates, tasks.inGrace, tasks.proposed, tasks.archived], [3, 2, 1, 1, 0]);
+  assert.deepEqual([tasks.withoutParent, tasks.candidates, tasks.inGrace, tasks.proposed, tasks.archived, tasks.flag.set], [3, 2, 1, 1, 0, 1]);
   // The task below the cutoff that has no quote is counted; the one below the cutoff whose quote exists is not.
   assert.deepEqual(tasks.kept, { flagNotFalse: 0, flagNotRead: 0, belowCutoff: 1, keyNotANumber: 1, blankQuoteNumber: 0 });
 
-  // Link Health says what the step decided for each record.
-  assert.equal(reasonOf(run, LINES, l.notQuoted), 'orphan_archive_proposed');
-  assert.equal(reasonOf(run, LINES, l.blankFlag), 'orphan_archive_proposed');
+  // Link Health says what the step decided for each record: a flagged orphan is waiting, which is expected.
+  assert.equal(reasonOf(run, LINES, l.notQuoted), 'orphan_waiting_for_header');
+  assert.equal(reasonOf(run, LINES, l.blankFlag), 'orphan_waiting_for_header');
   assert.equal(reasonOf(run, LINES, l.fresh), 'orphan_in_grace');
   assert.equal(reasonOf(run, LINES, l.quoted), 'line_quote_missing');
   assert.equal(reasonOf(run, LINES, l.noNumber), 'line_quote_number_blank');
   assert.equal(reasonOf(run, LINES, l.linked), undefined);
-  assert.equal(reasonOf(run, TASKS, t.atCutoff), 'orphan_archive_proposed');
+  assert.equal(reasonOf(run, TASKS, t.atCutoff), 'orphan_waiting_for_header');
   assert.equal(reasonOf(run, TASKS, t.fresh), 'orphan_in_grace');
   assert.equal(reasonOf(run, TASKS, t.below), 'task_key1_below_cutoff');
   assert.equal(reasonOf(run, TASKS, t.notANumber), 'task_quote_missing');
   const group = run.health.find((g) => g.from === 'quoteLine');
-  assert.deepEqual([group.reasons.orphan_archive_proposed, group.reasons.orphan_in_grace], [2, 1]);
+  assert.deepEqual([group.reasons.orphan_waiting_for_header, group.reasons.orphan_in_grace, group.reasons.orphan_archive_proposed], [2, 1, undefined]);
+  assert.equal(group.buckets.expected, 2);
 
   // The run report, the summary lines and the CSV carry the same counts and the list.
   const text = summaryLines(run).join('\n');
-  assert.match(text, /Orphan lines \(report only, nothing is written\): 4 Epicor Quote Line Item records have a quote number that matches no Epicor Quote and no Epicor Quote linked\. 3 qualify \(2 with Quoted false, 1 with a blank Quoted flag, which counts as not quoted\): 2 would be archived, 1 inside the 24-hour grace period\. Left alone: 1 quoted, 1 with no quote number\./);
-  assert.match(text, /Orphan tasks \(report only, nothing is written\): 3 Epicor Task records have a quote number that matches no Epicor Quote and no Epicor Quote linked\. 2 qualify \(Key1 at or above 6000\): 1 would be archived, 1 inside the 24-hour grace period\. Left alone: 1 whose Key1 is blank or not a number\. 1 more with no Epicor Quote is below the Key1 cutoff of 6000 and never archived\./);
+  assert.match(text, /Orphan lines \(flagged, not archived\): 4 Epicor Quote Line Item records have a quote number that matches no Epicor Quote and no Epicor Quote linked\. 3 qualify \(2 with Quoted false, 1 with a blank Quoted flag, which counts as not quoted\): 2 past the grace period, 1 inside the 24-hour grace period\. Flag "Waiting for quote header" \(waiting_for_quote_header\): 2 carry it \(2 set in this run, 0 from before\), 0 cleared because the record is linked to its quote or no longer qualifies\. Left alone: 1 quoted, 1 with no quote number\./);
+  assert.match(text, /Orphan tasks \(flagged, not archived\): 3 Epicor Task records have a quote number that matches no Epicor Quote and no Epicor Quote linked\. 2 qualify \(Key1 at or above 6000\): 1 past the grace period, 1 inside the 24-hour grace period\. Flag "Waiting for quote header" \(waiting_for_quote_header\): 1 carry it \(1 set in this run, 0 from before\), 0 cleared because the record is linked to its quote or no longer qualifies\. Left alone: 1 whose Key1 is blank or not a number\. 1 more with no Epicor Quote is below the Key1 cutoff of 6000 and never flagged\./);
   const markdown = renderRunMarkdown(run);
   assert.match(markdown, /## Orphan lines and tasks/);
+  assert.match(markdown, /### Orphan lines: flagged, not archived/);
+  assert.match(markdown, /Orphans are no longer archived \(Zach's decision of 2026-12-16\)/);
   const files = writeRunReport(h.outputDir, run);
   const csv = fs.readFileSync(files.orphans, 'utf8').trim().split('\n');
   assert.equal(csv.length, 1 + 5);
-  assert.ok(csv.some((row) => row.includes(l.notQuoted) && row.includes('L-2') && row.includes('9001')), csv.join('\n'));
+  assert.ok(csv.some((row) => row.includes(l.notQuoted) && row.includes('L-2') && row.includes('9001') && row.endsWith(',report,flagged,')), csv.join('\n'));
   assert.ok(csv.some((row) => row.includes(t.atCutoff) && row.includes('T-2')), csv.join('\n'));
+  await h.cleanup();
+});
+
+test('orphan archive: a mapping without a flag still reports what it would archive, and a live run in report mode writes nothing but links', async () => {
+  const h = await makePortalHarness({ mutateMapping: (m) => { delete m.orphanArchive.lines.flagProperty; delete m.orphanArchive.lines.neverFlagWhenKnown; delete m.orphanArchive.tasks.flagProperty; } });
+  const { fake } = h;
+  const { l, t } = seed(fake);
+  fake.advance(10);
+  const run = await executeRun(h.ctx(), { mode: 'incremental' });
+  assert.equal(run.status, 'ok');
+  assert.deepEqual(fake.writes.filter((w) => w.kind !== 'associate'), []);
+  assert.deepEqual([target(run, 'lines').flag, target(run, 'lines').proposed, target(run, 'tasks').proposed], [null, 2, 1]);
+  assert.equal(reasonOf(run, LINES, l.notQuoted), 'orphan_archive_proposed');
+  assert.equal(reasonOf(run, TASKS, t.atCutoff), 'orphan_archive_proposed');
+  const text = summaryLines(run).join('\n');
+  assert.match(text, /Orphan lines \(report only, nothing is written\): .* 3 qualify \(2 with Quoted false, 1 with a blank Quoted flag, which counts as not quoted\): 2 would be archived, 1 inside the 24-hour grace period\./);
+  assert.match(text, /Orphan tasks \(report only, nothing is written\): .* 1 more with no Epicor Quote is below the Key1 cutoff of 6000 and never archived\./);
   await h.cleanup();
 });
 

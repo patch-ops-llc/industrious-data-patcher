@@ -1,5 +1,6 @@
 import { dealAmountMode, enabledRules, isPlaceholder, orphanArchivePolicy, partsDealPolicy } from './config.js';
 import { displayPropertyNames, resolveDisplay } from './engine/display.js';
+import { checkMarkerExclusions } from './engine/workflowGuard.js';
 
 const STANDARD_OBJECTS = new Set(['contacts', 'contact', 'companies', 'company', 'deals', 'deal', '0-1', '0-2', '0-3']);
 
@@ -90,6 +91,8 @@ export async function runPreflight(ctx) {
         add(`property ${key}.${propKey}`, !required, required ? 'not filled in' : 'not filled in (only needed by a part that is switched off)');
       } else if (properties.has(name)) {
         add(`property ${key}.${propKey} (${name})`, true, `type ${properties.get(name).type}`);
+      } else if ((mapping.ownedProperties || []).some((p) => p.object === key && p.name === name)) {
+        add(`property ${key}.${propKey} (${name})`, true, 'a property the service owns, and not on this object yet: the first live run creates it');
       } else if ((obj.optional || []).includes(propKey)) {
         // An optional property is left out of the read when the object does not have it; the run goes on without it.
         add(`property ${key}.${propKey} (${name})`, true, 'optional, and not on this object: left out of the read, so what it feeds stays blank');
@@ -133,9 +136,25 @@ export async function runPreflight(ctx) {
     }
   }
 
-  // Orphan archive: the flag that says a line is not quoted. Without it no line is archived.
+  // The properties the service owns: a checkbox each. One that is missing is created by the first live run; one that
+  // exists must be able to hold "true", and its property group must exist for it to be created.
+  for (const entry of mapping.ownedProperties || []) {
+    const obj = mapping.objects[entry.object];
+    if (!obj || isPlaceholder(obj.objectType)) continue;
+    const name = `owned property ${entry.object}.${entry.name} ("${entry.label}")`;
+    try {
+      const found = (await api.properties(obj.objectType)).find((p) => p.name === entry.name);
+      if (!found) add(name, true, `not in HubSpot yet: the first live run creates it as a single checkbox in the group ${entry.groupName}`);
+      else if (found.type === 'bool' || (found.options || []).some((option) => String(option.value) === 'true')) add(name, true, `in HubSpot, type ${found.type}/${found.fieldType ?? ''}`);
+      else add(name, false, `in HubSpot as ${found.type}/${found.fieldType ?? ''}, which has no choice "true": it must be a single checkbox`);
+    } catch (err) {
+      add(name, false, message(err));
+    }
+  }
+
+  // Orphan lines and tasks: the flag that says a line is not quoted. Without it no line qualifies.
   for (const target of orphanArchivePolicy(mapping, ctx.settings)?.targets || []) {
-    if (target.flagMissing) add(`orphan archive, ${target.id}: the flag in archiveWhen`, false, 'not filled in: no record of this kind would be archived');
+    if (target.flagMissing) add(`orphan lines and tasks, ${target.id}: the flag in archiveWhen`, false, 'not filled in: no record of this kind would qualify');
   }
 
   // Parts deals: the pipeline and stage a created deal goes into, and the association types it is created with.
@@ -168,6 +187,13 @@ export async function runPreflight(ctx) {
       }
     }
     if (parts.held) add('parts deals: hold', true, `held, nothing is created whatever the mode (partsDeal.hold): ${parts.hold.reason}`);
+    // The workflows that must leave the service's deals out. Until they do nothing is created, so a missing exclusion
+    // only fails the check when the step is asked to create.
+    if (parts.marker) {
+      for (const w of await checkMarkerExclusions(api, parts.marker)) {
+        add(`parts deals: workflow ${w.workflow} leaves out deals marked ${parts.marker.property}`, w.ok || parts.asked !== 'apply', w.ok ? w.detail : `not in place (${w.detail}): nothing is created until it is`);
+      }
+    }
     for (const [name, assoc] of Object.entries(mapping.partsDeal.associations)) {
       if (!assoc) continue;
       const to = mapping.objects[name === 'quote' ? mapping.partsDeal.header : assoc.object]?.objectType;

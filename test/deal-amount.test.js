@@ -231,7 +231,7 @@ test('deal amounts: the sample variable is a list of record IDs; anything else s
   assert.equal(loadSettings({}).onlyIds.dealAmount, null);
   assert.equal(loadSettings({ DEAL_AMOUNT_ONLY_DEAL_IDS: '  ' }).onlyIds.dealAmount, null);
   assert.deepEqual(loadSettings({ DEAL_AMOUNT_ONLY_DEAL_IDS: '101, 202;303\n404 101' }).onlyIds.dealAmount, ['101', '202', '303', '404']);
-  assert.deepEqual(loadSettings({ ORPHAN_LINE_ARCHIVE_ONLY_IDS: '5,6', ORPHAN_TASK_ARCHIVE_ONLY_IDS: '7' }).onlyIds, { orphanLines: ['5', '6'], orphanTasks: ['7'], dealAmount: null });
+  assert.deepEqual(loadSettings({ ORPHAN_LINE_ARCHIVE_ONLY_IDS: '5,6', ORPHAN_TASK_ARCHIVE_ONLY_IDS: '7' }).onlyIds, { orphanLines: ['5', '6'], orphanTasks: ['7'], dealAmount: null, partsDeal: null });
   assert.throws(() => loadSettings({ DEAL_AMOUNT_ONLY_DEAL_IDS: '101, ten' }), /DEAL_AMOUNT_ONLY_DEAL_IDS must be a list of HubSpot record IDs/);
   assert.throws(() => loadSettings({ ORPHAN_LINE_ARCHIVE_ONLY_IDS: 'all' }), /ORPHAN_LINE_ARCHIVE_ONLY_IDS must be a list of HubSpot record IDs/);
 });

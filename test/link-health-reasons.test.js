@@ -93,8 +93,8 @@ test('link health: the shipped mapping gives every reason a bucket, an owner and
   }
   // A merged deal that is not linked yet: the service links the survivor.
   assert.equal(bucket('merged_deal_link_pending'), 'next_run');
-  // Quote number on more than one deal, pre-2025 contact ties, and deal amounts held because there is no one amount to take: a decision.
-  for (const code of ['quote_number_on_multiple_deals', 'contact_tie_before_cutover', 'contact_tie_no_quote_date', 'deal_amount_multiple_quotes', 'deal_amount_multiple_deals']) assert.equal(bucket(code), 'needs_decision', code);
+  // Quote number on more than one deal, pre-2025 contact ties, and deal amounts held because there is no one amount to take or the quote amount is 0: a decision.
+  for (const code of ['quote_number_on_multiple_deals', 'contact_tie_before_cutover', 'contact_tie_no_quote_date', 'deal_amount_multiple_quotes', 'deal_amount_multiple_deals', 'deal_amount_quote_zero']) assert.equal(bucket(code), 'needs_decision', code);
   // Contact number "0" or blank: fix in Epicor.
   assert.equal(bucket('quote_contact_number_blank'), 'fix_in_epicor');
   assert.equal(action('quote_contact_number_blank'), 'Add the contact to the quote in Epicor.');

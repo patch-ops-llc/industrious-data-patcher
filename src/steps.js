@@ -28,9 +28,13 @@ const orphanNames = { lines: 'Orphan lines', tasks: 'Orphan tasks' };
 /** One sentence block for one kind of orphan record (a target of summary.orphanArchive). */
 export function orphanText(t, dryRun) {
   const applying = t.mode === 'apply';
+  const sampled = applying && t.sample !== null && t.sample !== undefined;
   const acted = applying && !dryRun
-    ? `${n(t.archived)} archived`
-    : `${n(applying ? t.planned : t.proposed)} would be archived`;
+    ? `${n(t.archived)} archived${t.logged !== undefined && n(t.logged) !== n(t.archived) ? ` (the database log holds ${n(t.logged)} of them)` : ''}${sampled ? `, ${n(t.outsideSample)} more would be archived` : ''}`
+    : `${n(applying ? t.planned + n(t.outsideSample) : t.proposed)} would be archived`;
+  const sample = sampled
+    ? ` A sample is in force (${t.id === 'lines' ? 'ORPHAN_LINE_ARCHIVE_ONLY_IDS' : 'ORPHAN_TASK_ARCHIVE_ONLY_IDS'}): only the ${plural(t.sample, 'record', 'records')} it names can be archived, and the others are only reported.`
+    : '';
   const blankCounts = t.archiveWhen?.includeBlank === true;
   const condition = t.id === 'lines'
     ? (t.flagMissing ? 'the Quoted flag is not mapped, so none qualifies' : `${n(t.flagFalse)} with Quoted false, ${n(t.flagBlank)} with a blank Quoted flag${blankCounts ? ', which counts as not quoted' : ''}`)
@@ -51,7 +55,7 @@ export function orphanText(t, dryRun) {
     n(t.notAttempted) ? `${n(t.notAttempted)} left for the next run` : '',
     n(t.noLongerOrphan) ? `${n(t.noLongerOrphan)} no longer orphans when read again` : '',
   ].filter(Boolean);
-  return `${orphanNames[t.id] ?? t.id} (${modeText(t.mode, dryRun)}): ${plural(t.withoutParent, `${t.label} has`, `${t.label} records have`)} a quote number that matches no ${t.parentLabel} and no ${t.parentLabel} linked. ${n(t.candidates)} qualify (${condition}): ${acted}, ${n(t.inGrace)} inside the ${n(t.graceHours)}-hour grace period${extra.length ? `, ${extra.join(', ')}` : ''}.${kept.length ? ` Left alone: ${kept.join(', ')}.` : ''}${below}`;
+  return `${orphanNames[t.id] ?? t.id} (${modeText(t.mode, dryRun)}): ${plural(t.withoutParent, `${t.label} has`, `${t.label} records have`)} a quote number that matches no ${t.parentLabel} and no ${t.parentLabel} linked. ${n(t.candidates)} qualify (${condition}): ${acted}, ${n(t.inGrace)} inside the ${n(t.graceHours)}-hour grace period${extra.length ? `, ${extra.join(', ')}` : ''}.${kept.length ? ` Left alone: ${kept.join(', ')}.` : ''}${below}${sample}`;
 }
 
 export function partsDealText(p, dryRun) {
@@ -96,15 +100,19 @@ export function confidenceText(c) {
 export function dealAmountText(d, dryRun) {
   const applying = d.mode === 'apply';
   const side = (t) => `${n(t?.count)} (${n(t?.up)} up ${signed(t?.upTotal)}, ${n(t?.down)} down ${signed(t?.downTotal)}, net ${signed(t?.net)})`;
+  const sampled = applying && d.sample !== null && d.sample !== undefined;
   const acted = applying && !dryRun
-    ? `${n(d.updated)} set to the quote amount`
-    : `${n(applying ? d.planned : d.proposed)} would be set to the quote amount`;
+    ? `${n(d.updated)} set to the quote amount${d.logged !== undefined && n(d.logged) !== n(d.updated) ? ` (the database log holds ${n(d.logged)} of them)` : ''}${sampled ? `, ${n(d.outsideSample)} more would be set` : ''}`
+    : `${n(applying ? d.planned + n(d.outsideSample) : d.proposed)} would be set to the quote amount`;
+  const sample = sampled
+    ? ` A sample is in force (DEAL_AMOUNT_ONLY_DEAL_IDS): only the ${plural(d.sample, 'deal', 'deals')} it names can be changed, and the others are only reported.`
+    : '';
   const extra = [
     n(d.failed) ? `${n(d.failed)} failed` : '',
     n(d.notAttempted) ? `${n(d.notAttempted)} left for the next run` : '',
     n(d.noLongerDiffers) ? `${n(d.noLongerDiffers)} no longer differed when read again` : '',
   ].filter(Boolean);
-  return `Deal amounts (${modeText(d.mode, dryRun)}): ${plural(d.dealsWithQuote, 'deal has', 'deals have')} a quote; ${n(d.inSync)} carry the quote amount, ${n(d.differs)} differ: ${acted}${extra.length ? `, ${extra.join(', ')}` : ''}. Open deals ${side(d.open)}; closed deals ${side(d.closed)}; total change ${signed(d.all?.net)}. ${n(d.toZero)} of them have a quote amount of 0. Held, not changed: ${n(d.heldByReason?.multiple_quotes)} with more than one quote, ${n(d.heldByReason?.multiple_deals)} whose quote is on more than one deal. ${n(d.skipped?.quote_amount_blank)} left alone because the quote has no amount.`;
+  return `Deal amounts (${modeText(d.mode, dryRun)}): ${plural(d.dealsWithQuote, 'deal has', 'deals have')} a quote; ${n(d.inSync)} carry the quote amount, ${n(d.differs)} differ: ${acted}${extra.length ? `, ${extra.join(', ')}` : ''}. Open deals ${side(d.open)}; closed deals ${side(d.closed)}; total change ${signed(d.all?.net)}. Held, not changed: ${n(d.heldByReason?.multiple_quotes)} with more than one quote, ${n(d.heldByReason?.multiple_deals)} whose quote is on more than one deal, ${n(d.heldByReason?.quote_amount_zero)} whose quote amount is 0. ${n(d.skipped?.quote_amount_blank)} left alone because the quote has no amount.${sample}`;
 }
 
 /**
@@ -220,21 +228,21 @@ export function stepLists(mapping, settings = null) {
     lists.push({
       id: DEAL_AMOUNT_LIST,
       title: 'Deal amounts that differ from the quote',
-      about: `The ${object(cfg.header).label} amount is the source of truth: a ${object(cfg.deal).label} amount that differs from it is set to it, open and closed deals alike. A deal with more than one quote, and a quote on more than one deal, are held instead.`,
+      about: `The ${object(cfg.header).label} amount is the source of truth: a ${object(cfg.deal).label} amount that differs from it is set to it, open and closed deals alike. A deal with more than one quote, a quote on more than one deal, and a quote amount of 0 are held instead.`,
       step: 'deal_amount',
       record: object(cfg.deal),
       other: object(cfg.header),
       mode: amountMode,
       // The statuses that wait for a decision by a person, counted with the records on the Review overview.
-      decisions: ['multiple_quotes', 'multiple_deals'],
-      statuses: { proposed: 'Would be set', pending: 'Being set', multiple_quotes: 'Held: more than one quote', multiple_deals: 'Held: quote on more than one deal', failed: 'Failed' },
+      decisions: ['multiple_quotes', 'multiple_deals', 'quote_amount_zero'],
+      statuses: { proposed: 'Would be set', pending: 'Being set', multiple_quotes: 'Held: more than one quote', multiple_deals: 'Held: quote on more than one deal', quote_amount_zero: 'Held: quote amount is 0', failed: 'Failed' },
       reasons: cfg.reasons,
       columns: [
         { label: 'Quote number', kind: 'text', value: (item) => item.key },
         { label: object(cfg.header).label, kind: 'records', object: object(cfg.header), value: (item) => (item.context?.quotes || []).map((q) => q.id) },
         { label: 'Deal amount now', kind: 'money', value: (item) => item.context?.from },
         { label: 'Quote amount', kind: 'money', value: (item) => (item.status === 'multiple_quotes' ? (item.context?.quotes || []).map((q) => q.amount) : item.context?.to) },
-        { label: 'Change', kind: 'change', value: (item) => (item.status === 'multiple_quotes' ? null : [item.context?.from, item.context?.to]) },
+        { label: 'Change', kind: 'change', value: (item) => (item.status === 'multiple_quotes' || item.status === 'quote_amount_zero' ? null : [item.context?.from, item.context?.to]) },
         { label: 'Deal is', kind: 'text', value: (item) => (item.context?.dealClosed ? 'closed' : 'open') },
       ],
       log: { id: 'deal-amounts', title: 'Download the amounts changed' },

@@ -238,3 +238,78 @@ test('orphan archive: lines and tasks have a mode each, the grace period is a se
   assert.deepEqual(noFlag.fake.archived, []);
   await noFlag.cleanup();
 });
+
+test('orphan archive: a sample narrows switched-on archiving to the records it names; the others are reported and not archived until the sample is removed', async () => {
+  const h = await makePortalHarness({ settings: apply });
+  const { fake } = h;
+  const { l, t } = seed(fake);
+  const second = fake.addRecord(P.task, { quote_id: '9002', key1: '6100', task_id: 'T-7' }, { at: fake.clock - 48 * HOUR });
+  // The sample names one orphan line, a line that does not qualify, a line inside the grace period, and one orphan task.
+  h.settings.onlyIds = { orphanLines: [l.blankFlag, l.quoted, l.fresh], orphanTasks: [second] };
+  fake.advance(10);
+
+  const dry = await executeRun(h.ctx({ dryRun: true }), { mode: 'incremental' });
+  assert.deepEqual([target(dry, 'lines').sample, target(dry, 'lines').planned, target(dry, 'lines').outsideSample], [3, 1, 1]);
+  assert.deepEqual([target(dry, 'tasks').sample, target(dry, 'tasks').planned, target(dry, 'tasks').outsideSample], [1, 1, 1]);
+  assert.deepEqual(fake.writes, []);
+
+  fake.advance(30);
+  const live = await executeRun(h.ctx(), { mode: 'incremental' });
+  assert.equal(live.status, 'ok');
+  const lines = target(live, 'lines');
+  const tasks = target(live, 'tasks');
+  assert.deepEqual([lines.candidates, lines.archived, lines.logged, lines.outsideSample, lines.proposed, lines.inGrace, lines.failed], [3, 1, 1, 1, 1, 1, 0]);
+  assert.deepEqual([tasks.candidates, tasks.archived, tasks.logged, tasks.outsideSample, tasks.proposed, tasks.inGrace], [3, 1, 1, 1, 1, 1]);
+  // Only the named orphans are archived. Being named does not make a record qualify: the quoted line and the one in the grace period stay.
+  assert.deepEqual(archivedIds(fake, P.line), [l.blankFlag]);
+  assert.deepEqual(archivedIds(fake, P.task), [second]);
+  for (const id of [l.linked, l.notQuoted, l.quoted, l.fresh, l.noNumber]) assert.ok(fake.record(P.line, id), id);
+  for (const id of [t.linked, t.atCutoff, t.below, t.belowWithQuote, t.notANumber, t.fresh]) assert.ok(fake.record(P.task, id), id);
+  assert.deepEqual((await logRows(h)).map((row) => [row.object_key, row.hubspot_id, row.record_key, row.quote_number]), [
+    ['quoteLine', l.blankFlag, 'L-3', '9002'],
+    ['quoteTask', second, 'T-7', '9002'],
+  ]);
+  // What the database holds for the run is read back and written to the service log, one line per archive.
+  assert.deepEqual(h.logs.filter((line) => line.msg === 'archive logged').map((line) => [line.runId, line.kind, line.recordId, line.recordKey, line.quoteNumber, line.why]), [
+    [live.runId, 'lines', l.blankFlag, 'L-3', '9002', 'orphan_lines'],
+    [live.runId, 'tasks', second, 'T-7', '9002', 'orphan_tasks'],
+  ]);
+  // The orphans outside the sample are reported as they are in report mode.
+  assert.equal(reasonOf(live, LINES, l.notQuoted), 'orphan_archive_proposed');
+  assert.equal(reasonOf(live, TASKS, t.atCutoff), 'orphan_archive_proposed');
+  const text = summaryLines(live).join('\n');
+  assert.match(text, /Orphan lines \(switched on\): .* 3 qualify \(2 with Quoted false, 1 with a blank Quoted flag, which counts as not quoted\): 1 archived, 1 more would be archived, 1 inside the 24-hour grace period\..* A sample is in force \(ORPHAN_LINE_ARCHIVE_ONLY_IDS\): only the 3 records it names can be archived, and the others are only reported\./);
+  assert.match(text, /Orphan tasks \(switched on\): .* 1 archived, 1 more would be archived, .* A sample is in force \(ORPHAN_TASK_ARCHIVE_ONLY_IDS\): only the 1 record it names can be archived/);
+  const markdown = renderRunMarkdown(live);
+  assert.match(markdown, /A sample is in force \(ORPHAN_LINE_ARCHIVE_ONLY_IDS names 3 record\(s\)\): only those can be archived, and the other 1 that qualify are reported and not archived until the variable is removed/);
+  const csv = fs.readFileSync(writeRunReport(h.outputDir, live).orphans, 'utf8').trim().split('\n');
+  assert.ok(csv.some((row) => row.includes(l.blankFlag) && row.includes(',archived,')), csv.join('\n'));
+  assert.ok(csv.some((row) => row.includes(l.notQuoted) && row.includes(',proposed,')), csv.join('\n'));
+
+  // The sample stays in force run after run: nothing more is archived.
+  fake.advance(30);
+  const again = await executeRun(h.ctx(), { mode: 'incremental' });
+  assert.deepEqual([target(again, 'lines').archived, target(again, 'lines').outsideSample, target(again, 'tasks').archived, target(again, 'tasks').outsideSample], [0, 1, 0, 1]);
+  assert.equal(await h.count('record_archives'), 2);
+
+  // With the sample removed the rest follow.
+  h.settings.onlyIds = { orphanLines: null, orphanTasks: null };
+  fake.advance(30);
+  const rest = await executeRun(h.ctx(), { mode: 'incremental' });
+  assert.deepEqual([target(rest, 'lines').sample, target(rest, 'lines').archived, target(rest, 'lines').logged, target(rest, 'tasks').archived], [null, 1, 1, 1]);
+  assert.deepEqual(archivedIds(fake, P.line), [l.blankFlag, l.notQuoted].sort());
+  assert.deepEqual(archivedIds(fake, P.task), [t.atCutoff, second].sort());
+  await h.cleanup();
+});
+
+test('orphan archive: in report mode a sample changes nothing', async () => {
+  const h = await makePortalHarness({ settings: { onlyIds: { orphanLines: ['1'], orphanTasks: ['2'] } } });
+  const { fake } = h;
+  seed(fake);
+  fake.advance(10);
+  const run = await executeRun(h.ctx(), { mode: 'incremental' });
+  assert.deepEqual([target(run, 'lines').mode, target(run, 'lines').sample, target(run, 'lines').proposed, target(run, 'tasks').proposed], ['report', null, 2, 1]);
+  assert.deepEqual(fake.archived, []);
+  assert.doesNotMatch(summaryLines(run).join('\n'), /sample/i);
+  await h.cleanup();
+});

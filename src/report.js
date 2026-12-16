@@ -43,7 +43,8 @@ function orphanSection(o, dry) {
     const applying = t.mode === 'apply';
     lines.push(`### ${t.id === 'lines' ? 'Orphan lines' : 'Orphan tasks'}: ${modeText(t.mode, dry)}`);
     lines.push('');
-    const acted = applying && !dry ? ['Archived', t.archived] : ['Would be archived', applying ? t.planned : t.proposed];
+    const sampled = applying && t.sample !== null && t.sample !== undefined;
+    const acted = applying && !dry ? [`Archived${sampled ? ' (sample)' : ''}`, `${t.archived}${t.archived ? ` (${count(t.logged)} logged in the database)` : ''}${sampled ? `; ${count(t.outsideSample)} more would be` : ''}`] : ['Would be archived', applying ? t.planned + count(t.outsideSample) : t.proposed];
     if (t.id === 'lines') {
       lines.push(table(
         ['Lines with no header', 'Quoted is false', 'Quoted is blank', 'Qualify', acted[0], `Inside the ${t.graceHours}-hour grace period`, 'Left alone: quoted', 'Failed'],
@@ -68,6 +69,7 @@ function orphanSection(o, dry) {
     }
     lines.push('');
     const more = [
+      sampled ? `A sample is in force (${t.id === 'lines' ? 'ORPHAN_LINE_ARCHIVE_ONLY_IDS' : 'ORPHAN_TASK_ARCHIVE_ONLY_IDS'} names ${t.sample} record(s)): only those can be archived, and the other ${count(t.outsideSample)} that qualify are reported and not archived until the variable is removed` : '',
       count(t.kept?.blankQuoteNumber) ? `${t.kept.blankQuoteNumber} record(s) with no quote number are not orphans by this rule and are left alone` : '',
       count(t.notAttempted) ? `${t.notAttempted} more were left for the next run (orphanArchive.maxPerRun, or --limit)` : '',
       count(t.noLongerOrphan) ? `${t.noLongerOrphan} were no longer orphans when HubSpot was read again, and were not archived` : '',
@@ -201,26 +203,31 @@ const AMOUNT_RESULTS = {
   failed: 'failed',
   multiple_quotes: 'held: the deal has more than one quote',
   multiple_deals: 'held: the quote is on more than one deal',
+  quote_amount_zero: 'held: the quote amount is 0',
 };
 
 /** Deal amounts: the quote amount is the source of truth. Open against closed, the dollar change, and what is held. */
 function dealAmountSection(d, dry) {
   const applying = d.mode === 'apply';
   const lines = [`## Deal amounts${d.item ? ` (Item ${d.item})` : ''}: ${modeText(d.mode, dry)}`, ''];
-  lines.push(`The ${d.quoteLabel} amount is the source of truth for the amount of the ${d.dealLabel} it is on. Where the two differ, the ${d.dealLabel} amount is set to the quote amount: open and closed deals alike, whatever the size of the change. Every change is logged in the staging database (deal_amount_changes) with the amount before and after, so it can be put back.`);
+  lines.push(`The ${d.quoteLabel} amount is the source of truth for the amount of the ${d.dealLabel} it is on. Where the two differ, the ${d.dealLabel} amount is set to the quote amount: open and closed deals alike, whatever the size of the change. A ${d.dealLabel} amount is never set to 0: a quote amount of 0 is held. Every change is logged in the staging database (deal_amount_changes) with the amount before and after, so it can be put back.`);
   lines.push('');
+  const sampled = applying && d.sample !== null && d.sample !== undefined;
   lines.push(table(
-    [`${d.dealLabel} records with a quote`, 'Carry the quote amount', 'Differ', applying && !dry ? 'Set to the quote amount' : 'Would be set', 'Held: more than one quote', 'Held: quote on more than one deal', 'Quote has no amount (left alone)', 'Failed'],
-    [[d.dealsWithQuote, d.inSync, d.differs, applying && !dry ? d.updated : (applying ? d.planned : d.proposed), count(d.heldByReason?.multiple_quotes), count(d.heldByReason?.multiple_deals), count(d.skipped?.quote_amount_blank), d.failed]],
+    [`${d.dealLabel} records with a quote`, 'Carry the quote amount', 'Differ and can be set', ...(applying && !dry ? ['Set to the quote amount', 'Logged in the database', ...(sampled ? ['Would be set (outside the sample)'] : [])] : ['Would be set']), 'Held: more than one quote', 'Held: quote on more than one deal', 'Held: quote amount is 0', 'Quote has no amount (left alone)', 'Failed'],
+    [[d.dealsWithQuote, d.inSync, d.differs, ...(applying && !dry ? [d.updated, count(d.logged), ...(sampled ? [count(d.outsideSample)] : [])] : [applying ? d.planned + count(d.outsideSample) : d.proposed]), count(d.heldByReason?.multiple_quotes), count(d.heldByReason?.multiple_deals), count(d.heldByReason?.quote_amount_zero), count(d.skipped?.quote_amount_blank), d.failed]],
   ));
   lines.push('');
+  if (sampled) {
+    lines.push(`A sample is in force (DEAL_AMOUNT_ONLY_DEAL_IDS names ${d.sample} deal(s)): only those can be changed. The other ${count(d.outsideSample)} that differ are reported and not changed until the variable is removed.`);
+    lines.push('');
+  }
   const side = (name, t) => [name, count(t?.count), count(t?.up), count(t?.upTotal), count(t?.down), count(t?.downTotal), count(t?.net)];
   lines.push('The deals that differ, before anything is changed:');
   lines.push('');
   lines.push(table(['', 'Deals', 'Amount goes up', 'Total up', 'Amount goes down', 'Total down', 'Net change'], [side('Open deals', d.open), side('Closed deals', d.closed), side('All', d.all)]));
   lines.push('');
   const more = [
-    count(d.toZero) ? `${d.toZero} of them have a quote amount of 0, so the deal amount ${applying && !dry ? 'goes' : 'would go'} to 0` : '',
     count(d.notAttempted) ? `${d.notAttempted} more were left for the next run (dealAmount.maxPerRun, or --limit)` : '',
     count(d.noLongerDiffers) ? `${d.noLongerDiffers} no longer differed, or were no longer one quote on one deal, when HubSpot was read again, and were not changed` : '',
   ].filter(Boolean);
@@ -229,7 +236,7 @@ function dealAmountSection(d, dry) {
     lines.push('');
   }
   if (d.heldCount > 0) {
-    lines.push(`Held, not changed, because there is no one amount to take: ${count(d.heldByReason?.multiple_quotes)} ${d.dealLabel} record(s) with more than one ${d.quoteLabel}, and ${count(d.heldByReason?.multiple_deals)} whose ${d.quoteLabel} is on more than one ${d.dealLabel}. They are in the deal amounts CSV and, after a live run, on the Review page.`);
+    lines.push(`Held, not changed: ${count(d.heldByReason?.multiple_quotes)} ${d.dealLabel} record(s) with more than one ${d.quoteLabel} and ${count(d.heldByReason?.multiple_deals)} whose ${d.quoteLabel} is on more than one ${d.dealLabel}, because there is no one amount to take; and ${count(d.heldByReason?.quote_amount_zero)} whose ${d.quoteLabel} amount is 0 while the ${d.dealLabel} carries another amount, because a quote amount of 0 does not say what the deal is worth. They are in the deal amounts CSV and, after a live run, on the Review page.`);
     lines.push('');
   }
   const rows = [...(d.failures || []).map((r) => ({ ...r, result: 'failed' })), ...(d.changes || []).map((r) => ({ ...r, result: applying && !dry ? 'updated' : (applying ? 'pending' : 'proposed') }))];
@@ -646,6 +653,7 @@ export function writeRunReport(dir, summary) {
     const line = (r, result, detail = '') => [r.dealId, r.quotes ? r.quotes.map((q) => q.id).join('; ') : r.headerId, r.quotes ? r.quotes.map((q) => q.quoteNumber).join('; ') : r.quoteNumber, r.dealClosed ? 'closed' : 'open', r.from, r.quotes && r.quotes.length > 1 ? r.quotes.map((q) => q.amount).join('; ') : r.to, r.quotes && r.quotes.length > 1 ? '' : amountChange(r.from, r.to), d.mode, result, detail].map(csvCell).join(',');
     for (const r of d.changes) rows.push(line(r, done));
     for (const r of d.items.filter((item) => item.result === 'pending' && done === 'updated')) rows.push(line(r, 'pending', 'left for the next run'));
+    for (const r of d.items.filter((item) => item.result === 'proposed' && done !== 'proposed')) rows.push(line(r, 'proposed', 'outside the sample (DEAL_AMOUNT_ONLY_DEAL_IDS)'));
     for (const r of d.held) rows.push(line(r, `held: ${r.result}`));
     for (const r of d.failures) rows.push(line(r, 'failed', r.error));
     fs.writeFileSync(files.dealChanges, rows.join('\n') + '\n');

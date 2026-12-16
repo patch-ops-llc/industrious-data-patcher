@@ -40,6 +40,7 @@ const DEFAULT_DEAL_AMOUNT_REASONS = {
   pending: 'deal_amount_pending',
   multiple_quotes: 'deal_amount_multiple_quotes',
   multiple_deals: 'deal_amount_multiple_deals',
+  quote_amount_zero: 'deal_amount_quote_zero',
   failed: 'deal_amount_failed',
 };
 const DEFAULT_ORPHAN_REASONS = { proposed: 'orphan_archive_proposed', in_grace: 'orphan_in_grace', pending: 'orphan_archive_pending', failed: 'orphan_archive_failed' };
@@ -92,6 +93,15 @@ function parseMode(name, value) {
   if (mode === '') return null;
   if (!RULE_MODES.includes(mode)) throw new ConfigError(`${name} must be one of ${RULE_MODES.join(', ')}`);
   return mode;
+}
+
+/** A list of HubSpot record IDs (commas, semicolons, spaces or new lines). Null when nothing is listed. */
+function parseIdList(name, value) {
+  const parts = String(value ?? '').split(/[\s,;]+/).map((part) => part.trim()).filter(Boolean);
+  if (parts.length === 0) return null;
+  const bad = parts.find((part) => !/^\d{1,20}$/.test(part));
+  if (bad !== undefined) throw new ConfigError(`${name} must be a list of HubSpot record IDs (digits only), separated by commas; "${bad.slice(0, 40)}" is not one`);
+  return [...new Set(parts)];
 }
 
 function parseNumber(name, value, fallback, { min = 0 } = {}) {
@@ -158,6 +168,13 @@ export function loadSettings(env = process.env, overrides = {}) {
       orphanTasks: parseMode('ORPHAN_TASK_ARCHIVE_MODE', env.ORPHAN_TASK_ARCHIVE_MODE),
       partsDeal: parseMode('PARTS_DEAL_MODE', env.PARTS_DEAL_MODE),
       dealAmount: parseMode('DEAL_AMOUNT_MODE', env.DEAL_AMOUNT_MODE),
+    },
+    // A sample: when one is set, the step in mode "apply" writes only the records listed, and reports the others as
+    // in report mode. Without it every record is in scope. Used to switch a step on for a few records first.
+    onlyIds: {
+      orphanLines: parseIdList('ORPHAN_LINE_ARCHIVE_ONLY_IDS', env.ORPHAN_LINE_ARCHIVE_ONLY_IDS),
+      orphanTasks: parseIdList('ORPHAN_TASK_ARCHIVE_ONLY_IDS', env.ORPHAN_TASK_ARCHIVE_ONLY_IDS),
+      dealAmount: parseIdList('DEAL_AMOUNT_ONLY_DEAL_IDS', env.DEAL_AMOUNT_ONLY_DEAL_IDS),
     },
     // Hours a record must have existed before it is archived, or a deal is created for it.
     graceHours: {
@@ -637,7 +654,7 @@ export function orphanArchivePolicy(mapping, settings = null) {
       ? { property: name(target.archiveWhen.property), values: target.archiveWhen.values.map((v) => String(v).trim().toLowerCase()), includeBlank: target.archiveWhen.includeBlank === true }
       : null;
     // A target that names a flag the mapping cannot resolve archives nothing rather than everything.
-    targets.push({ id, mode, rule, objectKey: rule.from, archiveWhen: when, flagMissing: Boolean(target.archiveWhen) && !when, keyProperty: name(target.keyProperty) });
+    targets.push({ id, mode, rule, objectKey: rule.from, archiveWhen: when, flagMissing: Boolean(target.archiveWhen) && !when, keyProperty: name(target.keyProperty), only: sampleIds(settings, id === 'lines' ? 'orphanLines' : 'orphanTasks') });
   }
   return { graceHours: settings?.graceHours?.orphanArchive ?? cfg.graceHours, maxPerRun: cfg.maxPerRun ?? null, reasons: cfg.reasons, targets };
 }
@@ -667,6 +684,12 @@ export function partsDealPolicy(mapping, settings = null) {
 }
 
 /** The mode of the deal amount true-up, or null when it is off. */
+/** The record IDs a step is narrowed to (settings.onlyIds), as a Set, or null when every record is in scope. */
+export function sampleIds(settings, name) {
+  const list = settings?.onlyIds?.[name];
+  return Array.isArray(list) && list.length ? new Set(list.map(String)) : null;
+}
+
 export function dealAmountMode(mapping, settings = null) {
   const cfg = mapping.dealAmount;
   if (!cfg?.enabled) return null;

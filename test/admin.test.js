@@ -346,7 +346,7 @@ test('admin: the page shows the last run status and never contains a secret, eve
   fake.advance(10);
   await executeRun(h.ctx(), { mode: 'incremental' });
   page = await a.request('GET', '/', { cookie });
-  assert.match(page.text, /Held, not changed: 1 with more than one quote, 0 whose quote is on more than one deal\./);
+  assert.match(page.text, /Held, not changed: 1 with more than one quote, 0 whose quote is on more than one deal, 0 whose quote amount is 0\./);
   assert.match(page.text, /<div class="stat warn">\n<p class="stat-label">Held for review<\/p>\n<p class="stat-value">4<\/p>\n<p class="stat-note">3 associations, 1 deal amount<\/p>/);
   assert.equal(fake.record(T.deal, family.deal).properties.amount, '1000');
 

@@ -610,6 +610,16 @@ export async function recordArchives(db, { limit = 100_000 } = {}) {
   return rows.map((row) => ({ runId: row.run_id, objectKey: row.object_key, objectType: row.object_type, id: row.hubspot_id, recordKey: row.record_key, quoteNumber: row.quote_number, reason: row.reason, properties: row.properties || {}, createdAt: row.hs_created_at ? iso(row.hs_created_at) : null, archivedAt: iso(row.archived_at) }));
 }
 
+/** The records one run archived of one object, as the database holds them. */
+export async function recordArchivesOfRun(db, { runId, objectKey }) {
+  const { rows } = await db.query(
+    `SELECT hubspot_id, record_key, quote_number, reason, properties, archived_at FROM record_archives
+     WHERE run_id = $1 AND object_key = $2 ORDER BY length(hubspot_id), hubspot_id`,
+    [runId, objectKey],
+  );
+  return rows.map((row) => ({ id: row.hubspot_id, recordKey: row.record_key, quoteNumber: row.quote_number, reason: row.reason, properties: row.properties || {}, archivedAt: iso(row.archived_at) }));
+}
+
 /** Keeps every deal a live run created: which deal, for which quote, with which values and associations. rows: [{ dealId, headerId, quoteNumber, partsClass, properties, associations }]. */
 export async function insertPartsDealsCreated(db, { runId, rows, now }) {
   for (const group of chunk(rows, BULK)) {
@@ -654,6 +664,16 @@ export async function insertDealAmountChanges(db, { runId, rows, now }) {
 export async function dealAmountChangeCount(db) {
   const { rows } = await db.query('SELECT count(*)::int AS n FROM deal_amount_changes');
   return rows[0].n;
+}
+
+/** The deal amounts one run changed, as the database holds them. */
+export async function dealAmountChangesOfRun(db, { runId }) {
+  const { rows } = await db.query(
+    `SELECT deal_id, header_id, quote_number, amount_before, amount_after, deal_closed FROM deal_amount_changes
+     WHERE run_id = $1 ORDER BY length(deal_id), deal_id`,
+    [runId],
+  );
+  return rows.map((row) => ({ dealId: row.deal_id, headerId: row.header_id, quoteNumber: row.quote_number, from: row.amount_before, to: row.amount_after, dealClosed: row.deal_closed }));
 }
 
 /** The deal amounts the service changed, newest first. */

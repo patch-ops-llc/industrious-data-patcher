@@ -33,6 +33,9 @@ function seed(fake) {
   ids.heldDeal = fake.addRecord(P.deal, { amount: '5', quote_num: '2002' }, old);
   ids.heldQuoteA = quote('2002', { amount: '7' }, ids.heldDeal);
   ids.heldQuoteB = quote('2003', { amount: '8' }, ids.heldDeal);
+  // A deal whose quote amount is 0: held.
+  ids.zeroDeal = fake.addRecord(P.deal, { amount: '4200', quote_num: '2006' }, old);
+  ids.zeroQuote = quote('2006', { amount: '0' }, ids.zeroDeal);
   // A backlog quote flagged as a parts inquiry, with no deal; and one that is not flagged.
   ids.backlog = quote('2004', { parts_inquiry_y_n: 'true', name: 'Seal kit <b>', amount: '250' });
   ids.notFlagged = quote('2005');
@@ -72,10 +75,11 @@ test('admin: the checks and write rules are on the Overview and Review pages wit
   assert.ok(health.includes('<p class="check-name">Confidence <span class="badge info">Monitoring only</span></p>'));
   assert.match(health, /Orphan lines \(report only, nothing is written\): 1 Epicor Quote Line Item has a quote number that matches no Epicor Quote and no Epicor Quote linked\. 1 qualify \(1 with Quoted false, 0 with a blank Quoted flag, which counts as not quoted\): 1 would be archived/);
   assert.match(health, /Parts deals \(report only, nothing is written\): 2 quotes have no deal \(1 flagged as parts inquiry, 1 not flagged/);
-  assert.match(health, /Deal amounts \(report only, nothing is written\): 2 deals have a quote; 0 carry the quote amount, 1 differ: 1 would be set to the quote amount/);
+  assert.match(health, /Deal amounts \(report only, nothing is written\): 3 deals have a quote; 0 carry the quote amount, 1 differ: 1 would be set to the quote amount/);
+  assert.match(health, /Held, not changed: 1 with more than one quote, 0 whose quote is on more than one deal, 1 whose quote amount is 0\./);
   assert.match(health, /The records behind these counts are listed under <a href="\/review#checks">Review<\/a>\./);
   // The held deal is counted with what waits on a decision.
-  assert.match(home.text, /1 deal has an amount that is held, not set/);
+  assert.match(home.text, /2 deals have an amount that is held, not set/);
 
   // Review: one block per rule, with links to its records.
   const review = await a.request('GET', '/review', { cookie });
@@ -84,11 +88,12 @@ test('admin: the checks and write rules are on the Overview and Review pages wit
   assert.match(checks, /<a class="button" href="\/review\/list\?list=parts_deal">Open the list \(2\)<\/a> <a href="\/review\/list\?list=parts_deal&amp;status=proposed">1 would be created<\/a> &middot; <a href="\/review\/list\?list=parts_deal&amp;status=not_selected">1 class gets no deal<\/a>/);
   assert.match(checks, /<a class="button" href="\/review\/list\?list=quote_confidence">Open the list \(1\)<\/a>/);
   assert.match(checks, /<a class="button" href="\/review\/list\?list=line_confidence">Open the list \(1\)<\/a>/);
-  assert.match(checks, /<a class="button" href="\/review\/list\?list=deal_amount">Open the list \(2\)<\/a> <a href="\/review\/list\?list=deal_amount&amp;status=proposed">1 would be set<\/a>/);
+  assert.match(checks, /<a class="button" href="\/review\/list\?list=deal_amount">Open the list \(3\)<\/a> <a href="\/review\/list\?list=deal_amount&amp;status=proposed">1 would be set<\/a>/);
   // Nothing was archived, created or changed, so there is no log to download yet.
   assert.doesNotMatch(checks, /\/review\/log\.csv/);
   // Only what waits on a decision is counted as held: the deal with two quotes, not what a rule would do.
   assert.match(review.text, /deal_amount&amp;status=multiple_quotes/);
+  assert.match(review.text, /deal_amount&amp;status=quote_amount_zero/);
 
   // The orphan line is listed under its line, by reason, with its Quoted flag.
   const orphans = await a.request('GET', '/review/records?line=quoteLine-quoteHeader&reason=orphan_archive_proposed', { cookie });
@@ -123,8 +128,12 @@ test('admin: the checks and write rules are on the Overview and Review pages wit
   // Deal amounts: what would be set, with the change, and what is held with its reason.
   const amounts = await a.request('GET', '/review/list?list=deal_amount', { cookie });
   const amountRows = rowsOf(amounts.text);
-  assert.equal(amountRows.length, 2);
-  const differing = amountRows.find((row) => row.includes(link('0-3', ids.deal)));
+  assert.equal(amountRows.length, 3);
+  const zero = amountRows.find((row) => row.includes(link('0-3', ids.zeroDeal)));
+  assert.ok(zero.includes('<td data-label="Result">Held: quote amount is 0</td>'), zero);
+  assert.match(zero, /Quote amount is 0: deal amount not set<span class="sub">Needs decision<\/span>/);
+  assert.match(zero, /Quote 2006 carries an amount of 0 and deal \d+ carries 4200, so the service does not set the deal amount to 0\./);
+  const differing = amountRows.find((row) => row.includes(link('0-3', ids.zeroDeal)) === false && row.includes(link('0-3', ids.deal)));
   assert.ok(differing.includes('<td data-label="Result">Would be set</td>'), differing);
   assert.match(differing, /No action for Industrious\. Deal \d+ carries 900 and its quote 2001 carries 1000\./);
   const held = amountRows.find((row) => row.includes(link('0-3', ids.heldDeal)));

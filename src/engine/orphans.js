@@ -1,10 +1,12 @@
 import { orphanArchivePolicy, skipBelowPolicy } from '../config.js';
-import { insertRecordArchives, markMissingByIds, stagedPropertyValues, stagedRecordInfo } from '../db/store.js';
+import { insertRecordArchives, markMissingByIds, recordArchivesOfRun, stagedPropertyValues, stagedRecordInfo } from '../db/store.js';
 import { compareIds, isBlank, plainNumber } from '../util.js';
 import { overrideReason, pairOf } from './health.js';
 
 const MAX_ROWS = 50_000;
 const MS_PER_HOUR = 3_600_000;
+// How many of the archives a run logged are also written to the service log, one line each, as read back from the database.
+const MAX_LOGGED_LINES = 100;
 
 function newTargetStats(target, mapping, policy) {
   const fromObj = mapping.objects[target.rule.from];
@@ -30,9 +32,15 @@ function newTargetStats(target, mapping, policy) {
     proposed: 0,
     planned: 0,
     archived: 0,
+    // Rows the database holds for this run in record_archives, read back after they were written.
+    logged: 0,
     failed: 0,
     notAttempted: 0,
     noLongerOrphan: 0,
+    // sample: how many records the sample names (ORPHAN_LINE_ARCHIVE_ONLY_IDS, ORPHAN_TASK_ARCHIVE_ONLY_IDS), or null when
+    // every record is in scope. outsideSample: records that would be archived and are not named.
+    sample: target.mode === 'apply' && target.only ? target.only.size : null,
+    outsideSample: 0,
     kept: { flagNotFalse: 0, flagNotRead: 0, belowCutoff: 0, keyNotANumber: 0, blankQuoteNumber: 0 },
     items: [],
     itemsTruncated: false,
@@ -70,7 +78,12 @@ export function newOrphanStats(mapping, settings) {
  * archived it is read from HubSpot again, with its associations, and HubSpot
  * is searched for a quote with its number; only a record that is still an
  * orphan is archived. Every archive is logged in record_archives with the
- * values the record had.
+ * values the record had; the rows are read back from the database and
+ * counted (logged).
+ *
+ * A sample (ORPHAN_LINE_ARCHIVE_ONLY_IDS, ORPHAN_TASK_ARCHIVE_ONLY_IDS)
+ * narrows what mode "apply" archives to the records it names; the others
+ * that qualify are reported as in report mode.
  *
  * What the step decides for a record becomes its Link Health reason
  * (run.overrides), and a record that was archived leaves Link Health.
@@ -190,14 +203,21 @@ async function archiveTarget(ctx, run, policy, target, stats, budget) {
     for (const id of due) item(id, info.get(id), 'proposed');
     return 0;
   }
+  // With a sample in force, only the records it names are archived; the rest are reported.
+  const inScope = target.only ? due.filter((id) => target.only.has(id)) : due;
+  for (const id of target.only ? due.filter((id) => !target.only.has(id)) : []) {
+    stats.outsideSample += 1;
+    stats.proposed += 1;
+    item(id, info.get(id), 'proposed');
+  }
   if (api.dryRun) {
-    stats.planned = due.length;
-    for (const id of due) item(id, info.get(id), 'pending');
+    stats.planned = inScope.length;
+    for (const id of inScope) item(id, info.get(id), 'pending');
     return 0;
   }
 
-  const selected = due.slice(0, Math.max(0, budget));
-  for (const id of due.slice(selected.length)) {
+  const selected = inScope.slice(0, Math.max(0, budget));
+  for (const id of inScope.slice(selected.length)) {
     stats.notAttempted += 1;
     item(id, info.get(id), 'pending');
   }
@@ -258,6 +278,13 @@ async function archiveTarget(ctx, run, policy, target, stats, budget) {
   if (done.length) {
     await insertRecordArchives(db, { runId: run.runId, rows: done, now: run.startedAt });
     await markMissingByIds(db, { objectKey: rule.from, ids: done.map((row) => row.id), now: run.startedAt });
+    // What the database now holds for this run, read back: the count goes into the run summary, and the rows into the service log.
+    const logged = await recordArchivesOfRun(db, { runId: run.runId, objectKey: rule.from });
+    stats.logged = logged.length;
+    for (const row of logged.slice(0, MAX_LOGGED_LINES)) {
+      ctx.logger?.info('archive logged', { runId: run.runId, kind: target.id, recordId: row.id, recordKey: row.recordKey, quoteNumber: row.quoteNumber, why: row.reason, valuesKept: Object.keys(row.properties).length });
+    }
+    if (logged.length > MAX_LOGGED_LINES) ctx.logger?.info('archives logged', { runId: run.runId, kind: target.id, logged: logged.length, linesWritten: MAX_LOGGED_LINES });
   }
   return selected.length;
 }

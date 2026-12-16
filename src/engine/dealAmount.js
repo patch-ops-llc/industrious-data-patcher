@@ -1,11 +1,14 @@
-import { DEAL_AMOUNT_LIST, dealAmountMode } from '../config.js';
-import { insertDealAmountChanges, saveReviewItems, setStagedProperty, stagedAssociationPairs, stagedPropertyValues } from '../db/store.js';
+import { DEAL_AMOUNT_LIST, dealAmountMode, sampleIds } from '../config.js';
+import { dealAmountChangesOfRun, insertDealAmountChanges, saveReviewItems, setStagedProperty, stagedAssociationPairs, stagedPropertyValues } from '../db/store.js';
 import { compareIds, isBlank, toNumber } from '../util.js';
 
 const MAX_ROWS = 50_000;
 
 export const HOLD_MULTIPLE_QUOTES = 'multiple_quotes';
 export const HOLD_MULTIPLE_DEALS = 'multiple_deals';
+export const HOLD_QUOTE_AMOUNT_ZERO = 'quote_amount_zero';
+// How many of the changes a run logged are also written to the service log, one line each, as read back from the database.
+const MAX_LOGGED_LINES = 100;
 
 const totals = () => ({ count: 0, up: 0, upTotal: 0, down: 0, downTotal: 0, net: 0 });
 
@@ -20,20 +23,24 @@ export function newDealAmountStats(mapping, settings) {
     quoteLabel: mapping.objects[cfg.header]?.label || cfg.header,
     dealsWithQuote: 0,
     inSync: 0,
-    // Deals whose amount is not their quote's amount, before anything is changed.
+    // Deals whose amount is not their quote's amount and that can be set, before anything is changed.
     differs: 0,
     open: totals(),
     closed: totals(),
     all: totals(),
-    toZero: 0,
     proposed: 0,
     planned: 0,
     updated: 0,
+    // Rows the database holds for this run in deal_amount_changes, read back after they were written.
+    logged: 0,
     failed: 0,
     notAttempted: 0,
     noLongerDiffers: 0,
+    // sample: how many deals DEAL_AMOUNT_ONLY_DEAL_IDS names, or null when every deal is in scope. outsideSample: deals that differ and are not named.
+    sample: mode === 'apply' ? sampleIds(settings, 'dealAmount')?.size ?? null : null,
+    outsideSample: 0,
     heldCount: 0,
-    heldByReason: { [HOLD_MULTIPLE_QUOTES]: 0, [HOLD_MULTIPLE_DEALS]: 0 },
+    heldByReason: { [HOLD_MULTIPLE_QUOTES]: 0, [HOLD_MULTIPLE_DEALS]: 0, [HOLD_QUOTE_AMOUNT_ZERO]: 0 },
     skipped: { quote_amount_blank: 0, quote_not_found: 0 },
     changes: [],
     items: [],
@@ -84,6 +91,9 @@ export function dealAmountText(row, stats) {
   if (row.result === HOLD_MULTIPLE_DEALS) {
     return `The ${quote} is on more than one ${deal}, so its amount ${shown(row.to)} is not set on this one (it carries ${shown(row.from)})`;
   }
+  if (row.result === HOLD_QUOTE_AMOUNT_ZERO) {
+    return `The ${quote} amount is 0 and the ${deal} carries ${shown(row.from)}, so the amount is not set: a quote amount of 0 does not say what the ${deal} is worth`;
+  }
   if (row.result === 'failed') return `HubSpot refused the amount ${shown(row.to)} (the ${deal} carries ${shown(row.from)}): ${row.error || ''}`.trim();
   const closed = row.dealClosed ? `closed ${deal}` : `open ${deal}`;
   if (row.result === 'pending') return `The ${closed} carries ${shown(row.from)} and its quote ${shown(row.to)}; the amount is set on a coming live run`;
@@ -97,19 +107,26 @@ export function dealAmountText(row, stats) {
  * the change, and whether or not the quote gained lines. Amount is the only
  * deal property written.
  *
- * Every run compares every deal that has an Epicor Quote. Two cases are held
- * with a reason instead of changed, because there is no one amount to take:
+ * Every run compares every deal that has an Epicor Quote. Three cases are
+ * held with a reason instead of changed:
  *
- *   multiple_quotes  the deal has more than one Epicor Quote
- *   multiple_deals   the deal's quote is on more than one deal
+ *   multiple_quotes    the deal has more than one Epicor Quote
+ *   multiple_deals     the deal's quote is on more than one deal
+ *   quote_amount_zero  the quote amount is 0 and the deal carries another
+ *                      amount: a deal amount is never set to 0
  *
- * A quote whose amount is blank or not a number is left alone and counted.
+ * In the first two there is no one amount to take. A quote whose amount is
+ * blank or not a number is left alone and counted.
  *
  * Mode "report" (the default) only lists what would change, whatever DRY_RUN
  * says. Mode "apply" changes deals on a live run. Before a deal is changed,
  * the deal, its quote and the associations between them are read from HubSpot
  * again, so a change never rests on the staging copy alone. Every change is
- * logged in deal_amount_changes with the amount before and after.
+ * logged in deal_amount_changes with the amount before and after; the rows
+ * are read back from the database and counted (logged).
+ *
+ * A sample (DEAL_AMOUNT_ONLY_DEAL_IDS) narrows what mode "apply" changes to
+ * the deals it names; the others that differ are reported as in report mode.
  *
  * plannedLinks are the quote to deal associations a dry run would have
  * created, so it reports what a live run would do.
@@ -174,12 +191,15 @@ export async function syncDealAmounts(ctx, run, { plannedLinks = [] } = {}, stat
       stats.inSync += 1;
       continue;
     }
+    if (toNumber(q.amount) === 0) {
+      hold({ dealId, result: HOLD_QUOTE_AMOUNT_ZERO, from, to: q.amount, dealClosed: closed, quotes: [q] });
+      continue;
+    }
     const change = { dealId, headerId: q.id, quoteNumber: q.quoteNumber, from, to: q.amount, dealClosed: closed };
     differing.push(change);
     stats.differs += 1;
     addTo(stats.all, change);
     addTo(closed ? stats.closed : stats.open, change);
-    if (toNumber(q.amount) === 0) stats.toZero += 1;
   }
 
   const listed = [];
@@ -187,20 +207,31 @@ export async function syncDealAmounts(ctx, run, { plannedLinks = [] } = {}, stat
     listed.push({ ...change, result, ...(error ? { error } : {}) });
   };
 
+  // With a sample in force, mode "apply" only changes the deals it names; the rest are reported.
+  const only = mode === 'apply' ? sampleIds(settings, 'dealAmount') : null;
+  const inScope = only ? differing.filter((change) => only.has(change.dealId)) : differing;
+  const outside = only ? differing.filter((change) => !only.has(change.dealId)) : [];
+  stats.outsideSample = outside.length;
+
   if (mode !== 'apply' || api.dryRun) {
     for (const change of differing) {
-      if (mode === 'apply') stats.planned += 1;
+      const applying = mode === 'apply' && (!only || only.has(change.dealId));
+      if (applying) stats.planned += 1;
       else stats.proposed += 1;
-      list(change, mode === 'apply' ? 'pending' : 'proposed');
+      list(change, applying ? 'pending' : 'proposed');
       if (stats.changes.length < MAX_ROWS) stats.changes.push(change);
     }
     return finish(ctx, run, stats, listed);
   }
 
+  for (const change of outside) {
+    stats.proposed += 1;
+    list(change, 'proposed');
+  }
   let budget = cfg.maxPerRun ?? Infinity;
   if (run.limit) budget = Math.min(budget, run.limit);
-  const selected = differing.slice(0, budget);
-  for (const change of differing.slice(selected.length)) {
+  const selected = inScope.slice(0, budget);
+  for (const change of inScope.slice(selected.length)) {
     stats.notAttempted += 1;
     list(change, 'pending');
   }
@@ -221,7 +252,7 @@ export async function syncDealAmounts(ctx, run, { plannedLinks = [] } = {}, stat
         && (dealsOf.get(change.headerId) || []).length === 1;
       const to = amountText(header?.properties?.[headerAmountProp]);
       const from = amountText(deal?.properties?.[dealAmountProp]);
-      if (!deal || !header || !oneToOne || toNumber(to) === null || sameAmount(to, from)) {
+      if (!deal || !header || !oneToOne || toNumber(to) === null || toNumber(to) === 0 || sameAmount(to, from)) {
         // Looked at again from scratch on the next run, with a fresh staging copy.
         stats.noLongerDiffers += 1;
         continue;
@@ -244,9 +275,18 @@ export async function syncDealAmounts(ctx, run, { plannedLinks = [] } = {}, stat
   if (done.length) {
     await insertDealAmountChanges(db, { runId: run.runId, rows: done, now: run.startedAt });
     await setStagedProperty(db, { objectKey: cfg.deal, property: dealAmountProp, values: done.map((w) => ({ id: w.dealId, value: w.to })) });
+    // What the database now holds for this run, read back: the count goes into the run summary, and the rows into the service log.
+    const logged = await dealAmountChangesOfRun(db, { runId: run.runId });
+    stats.logged = logged.length;
+    for (const row of logged.slice(0, MAX_LOGGED_LINES)) {
+      ctx.logger?.info('deal amount change logged', { runId: run.runId, dealId: row.dealId, quoteId: row.headerId, quoteNumber: row.quoteNumber, amountBefore: row.from, amountAfter: row.to, dealWas: row.dealClosed ? 'closed' : 'open' });
+    }
+    if (logged.length > MAX_LOGGED_LINES) ctx.logger?.info('deal amount changes logged', { runId: run.runId, logged: logged.length, linesWritten: MAX_LOGGED_LINES });
   }
   return finish(ctx, run, stats, listed);
 }
+
+const quoteNumbers = (row) => (row.quotes ? row.quotes.map((q) => q.quoteNumber).filter(Boolean) : [row.quoteNumber].filter(Boolean));
 
 /** On a live run, brings the Review list in line with what was found. A dry run records none of it. */
 async function finish(ctx, run, stats, listed) {
@@ -255,7 +295,6 @@ async function finish(ctx, run, stats, listed) {
   stats.itemsTruncated = stats.heldCount > stats.held.length || listed.length > MAX_ROWS;
   stats.items = listed.slice(0, MAX_ROWS);
   if (!run.persist || api.dryRun || stats.itemsTruncated) return stats;
-  const quoteNumbers = (row) => (row.quotes ? row.quotes.map((q) => q.quoteNumber).filter(Boolean) : [row.quoteNumber].filter(Boolean));
   await saveReviewItems(db, {
     ruleId: DEAL_AMOUNT_LIST,
     items: [...listed, ...stats.held].map((row) => ({

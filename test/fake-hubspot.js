@@ -194,6 +194,12 @@ export class FakeHubSpot {
     this.#link(toType, toId, fromType, fromId, def.reverse);
   }
 
+  /** Removes every association between two records, in both directions (test setup: a link removed by hand in HubSpot). */
+  dissociate(fromType, fromId, toType, toId) {
+    this.links.get(this.#linkKey(fromType, toType))?.get(String(fromId))?.delete(String(toId));
+    this.links.get(this.#linkKey(toType, fromType))?.get(String(toId))?.delete(String(fromId));
+  }
+
   associated(fromType, fromId, toType) {
     return [...(this.links.get(this.#linkKey(fromType, toType))?.get(String(fromId))?.keys() || [])];
   }

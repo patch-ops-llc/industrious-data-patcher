@@ -370,6 +370,12 @@ ${controls}
     return `<p class="deal-line">${esc(rule.label)}: ${count(skipped)} skipped, not evaluated (<code>${esc(rule.skip.property)}</code> is a number below ${esc(rule.skip.cutoff)}), ${count((Number(rule.sources) || 0) - skipped)} evaluated.</p>`;
   }).join('\n');
 
+  // Rules that count a record without an ID as linked when it is on the record its second key names (linkedWithoutKey).
+  const secondKeys = (summary.rules || []).filter((rule) => rule.linkedWithoutKey && Number(rule.linkedWithoutKey.linked) > 0).map((rule) => {
+    const other = rule.linkedWithoutKey;
+    return `<p class="deal-line">${esc(rule.label)}: ${count(other.linked)} with no ID count as linked: HubSpot already has each on the record whose <code>${esc(other.to)}</code> equals its <code>${esc(other.from)}</code>.</p>`;
+  }).join('\n');
+
   const quoteNumber = summary.dealQuoteNumber;
   const quoteNumbersHeld = Number(quoteNumber?.heldCount) || 0;
   const quoteNumbers = quoteNumber
@@ -412,6 +418,7 @@ ${rules}
 </tbody>
 </table></div>` : ''}
 ${skips}
+${secondKeys}
 ${contacts}
 ${deal}
 ${quoteNumbers}

@@ -1,4 +1,4 @@
-import { listedQuoteNumberProperty, mergedPolicy, QUOTE_CONTACT_MATCHER, skipBelowPolicy } from '../config.js';
+import { linkedWithoutKeyPolicy, listedQuoteNumberProperty, mergedPolicy, QUOTE_CONTACT_MATCHER, skipBelowPolicy } from '../config.js';
 import { matchQuoteContacts } from './quoteContact.js';
 
 /**
@@ -17,6 +17,9 @@ import { matchQuoteContacts } from './quoteContact.js';
  *               lists it with the records it could not link (listQuoteNumber)
  *   viaMerge    true when the key is the ID of a record that was merged into
  *               the target; only for a rule that follows merges (resolveMerged)
+ *   otherTargetIds  HubSpot IDs of the records the source's second key leads
+ *               to (Key1 of an Epicor Task onto the quote number); only for a
+ *               rule with linkedWithoutKey. Never used to create a link
  *
  * A rule with resolveMerged matches a source key that is the ID of a merged
  * record to the surviving record, which lists the IDs merged into it. An ID
@@ -68,6 +71,16 @@ export async function matchRule(db, mapping, rule, settings = null) {
         AND m.id <> '' AND m.id <> t.hubspot_id
         AND NOT EXISTS (SELECT 1 FROM staging_records x WHERE x.object_key = ${p(rule.to)} AND x.hubspot_id = m.id AND x.missing_since IS NULL)`
     : '';
+  const other = linkedWithoutKeyPolicy(mapping, rule);
+  const otherCte = other
+    ? `,
+    other AS (
+      SELECT s.hubspot_id, array_agg(t.hubspot_id ORDER BY length(t.hubspot_id), t.hubspot_id) AS target_ids
+      FROM (SELECT hubspot_id, ${keyExpr(other.from)} AS o FROM staging_records WHERE object_key = ${p(rule.from)} AND ${live}) s
+      JOIN (SELECT hubspot_id, ${keyExpr(other.to)} AS o FROM staging_records WHERE object_key = ${p(rule.to)} AND ${live}) t ON s.o = t.o
+      GROUP BY s.hubspot_id
+    )`
+    : '';
   const join = Array.from({ length: n }, (_, i) => `s.k${i} = t.k${i}`).join(' AND ');
   const anyBlank = Array.from({ length: n }, (_, i) => `s.k${i} IS NULL`).join(' OR ');
 
@@ -90,14 +103,14 @@ export async function matchRule(db, mapping, rule, settings = null) {
       FROM staging_associations
       WHERE from_object_type = ${p(fromObj.objectType)} AND to_object_type = ${p(toObj.objectType)}
       GROUP BY from_id
-    )
+    )${otherCte}
     SELECT s.hubspot_id AS id, s.raw, (${anyBlank}) AS missing_key,
            COALESCE(m.target_ids, ARRAY[]::text[]) AS target_ids,
            COALESCE(m.via_merge, false) AS via_merge,
-           COALESCE(k.to_ids, ARRAY[]::text[]) AS known_ids${carriedOut}
+           COALESCE(k.to_ids, ARRAY[]::text[]) AS known_ids${other ? ', COALESCE(o.target_ids, ARRAY[]::text[]) AS other_target_ids' : ''}${carriedOut}
     FROM src s
     LEFT JOIN matched m ON m.hubspot_id = s.hubspot_id
-    LEFT JOIN known k ON k.from_id = s.hubspot_id
+    LEFT JOIN known k ON k.from_id = s.hubspot_id${other ? '\n    LEFT JOIN other o ON o.hubspot_id = s.hubspot_id' : ''}
     ORDER BY length(s.hubspot_id), s.hubspot_id`;
 
   const { rows } = await db.query(sql, params);
@@ -109,6 +122,7 @@ export async function matchRule(db, mapping, rule, settings = null) {
     knownIds: row.known_ids,
     ...(merged ? { viaMerge: row.via_merge === true } : {}),
     ...(skip ? { skipValue: row.skip_value } : {}),
+    ...(other ? { otherTargetIds: row.other_target_ids } : {}),
     ...(quoteNumberProperty ? { quoteNumber: row.quote_number } : {}),
   }));
 }

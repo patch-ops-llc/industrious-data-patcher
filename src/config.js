@@ -521,6 +521,16 @@ function checkRule(mapping, rule, problems) {
     }
     if (rule.matcher !== undefined) problems.push(`${where}.skipBelow cannot be used together with a matcher`);
   }
+  if (rule.linkedWithoutKey !== undefined && rule.linkedWithoutKey !== null) {
+    const other = rule.linkedWithoutKey;
+    if (typeof other !== 'object' || Array.isArray(other) || !other.from || !other.to) {
+      problems.push(`${where}.linkedWithoutKey must be { from, to }, where from is named under objects.${rule.from}.properties and to under objects.${rule.to}.properties`);
+    } else {
+      checkProperty(mapping, rule.from, other.from, `${where}.linkedWithoutKey`, problems);
+      checkProperty(mapping, rule.to, other.to, `${where}.linkedWithoutKey`, problems);
+    }
+    if (rule.matcher !== undefined) problems.push(`${where}.linkedWithoutKey cannot be used together with a matcher`);
+  }
   if (rule.listQuoteNumber !== undefined && typeof rule.listQuoteNumber !== 'boolean') {
     problems.push(`${where}.listQuoteNumber must be true or false`);
   } else if (rule.listQuoteNumber) {
@@ -629,6 +639,24 @@ export function skipBelowPolicy(mapping, rule, settings) {
   if (!property || isPlaceholder(property)) return null;
   const fromEnv = settings?.taskKey1Cutoff;
   return { property, cutoff: fromEnv === null || fromEnv === undefined ? cfg.cutoff : fromEnv };
+}
+
+/**
+ * The second key of a rule (rule option linkedWithoutKey): { from, to }, the
+ * HubSpot property names on the rule's source and target records. A source
+ * record whose match key is blank counts as linked when it is already
+ * associated with a target record whose "to" value equals its "from" value
+ * (an Epicor Task with no quote number that is on the quote its Key1 names).
+ * The second key is never used to create an association. Null for a rule
+ * without the option.
+ */
+export function linkedWithoutKeyPolicy(mapping, rule) {
+  const cfg = rule?.linkedWithoutKey;
+  if (!cfg || typeof cfg !== 'object' || rule.matcher) return null;
+  const from = mapping.objects[rule.from]?.properties?.[cfg.from];
+  const to = mapping.objects[rule.to]?.properties?.[cfg.to];
+  if (!from || !to || isPlaceholder(from) || isPlaceholder(to)) return null;
+  return { from, to };
 }
 
 /**

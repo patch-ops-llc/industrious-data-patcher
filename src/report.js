@@ -428,6 +428,12 @@ export function skipLine(rule) {
   return `${skipped} skipped, not evaluated (${skipReason(rule.skip)}), ${rule.sources - skipped} evaluated`;
 }
 
+/** The records a rule with linkedWithoutKey counts as linked without an ID, in the words used everywhere they are shown. */
+export function linkedWithoutKeyLine(rule) {
+  const other = rule.linkedWithoutKey;
+  return `${other.linked || 0} record(s) with a blank Epicor ID count as linked, because HubSpot already has each of them associated with the record whose ${other.to} equals its ${other.from}. They are counted under "already associated", are healthy in Link health and are not counted under "Blank Epicor ID". No association is created by ${other.from}.`;
+}
+
 function dealQuoteNumberSection(q, dry) {
   const lines = ['## Deal quote numbers', ''];
   lines.push(`The quote number of an ${q.quoteLabel} (${q.quoteProperty}) is written onto the ${q.dealLabel} it is associated with (${q.dealProperty}), for associations this run made and for associations that were there already. It is written only when the ${q.dealLabel} is associated with exactly one ${q.quoteLabel} and ${q.dealProperty} is blank. A value that is already on a ${q.dealLabel} is never overwritten, and no association is changed.`);
@@ -633,6 +639,9 @@ export function renderRunMarkdown(summary) {
     lines.push(`${rule.label}: ${rule.skipped || 0} of the ${rule.sources} record(s) checked were skipped and not evaluated, because ${skipReason(rule.skip)}; ${rule.sources - (rule.skipped || 0)} were evaluated. Skipped records are not counted under "No match found", "More than one match" or "Blank Epicor ID", are expected in Link health (left out of the percentage), and keep the associations they have. Records where ${rule.skip.property} is blank or not a number are evaluated as usual.`);
   }
   if (skipRules.length) lines.push('');
+  const secondKeyRules = summary.rules.filter((r) => r.linkedWithoutKey);
+  for (const rule of secondKeyRules) lines.push(`${rule.label}: ${linkedWithoutKeyLine(rule)}`);
+  if (secondKeyRules.length) lines.push('');
   const contactRules = summary.rules.filter((r) => r.quoteContact);
   for (const rule of contactRules) {
     lines.push(`${rule.label}: "Blank Epicor ID" counts the ${rule.quoteContact.skipped} quote(s) that name no contact (contact number blank or 0); nothing is linked for them, and Link health lists them with what to do. Details in the section for this association below.`);

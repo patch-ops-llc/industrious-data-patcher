@@ -1,4 +1,4 @@
-import { matchesRecordId, QUOTE_CONTACT_MATCHER, skipBelowPolicy } from '../config.js';
+import { linkedWithoutKeyPolicy, matchesRecordId, QUOTE_CONTACT_MATCHER, skipBelowPolicy } from '../config.js';
 import { insertActions, markMissingByIds, replaceAssociations } from '../db/store.js';
 import { attachReviewItems, outcomeRecorder } from './health.js';
 import { describeRawKey, matchRows } from './match.js';
@@ -80,6 +80,11 @@ function setFor(map, key) {
  *    read, and their associations are left alone.
  *    A rule with resolveMerged (an Epicor Quote's hubspot_deal_id) matches
  *    the ID of a merged record to the record it was merged into.
+ *    A rule with linkedWithoutKey (Epicor Task to Epicor Quote, Key1 onto
+ *    the quote number) counts a record whose ID is blank as linked when
+ *    HubSpot already has it associated with the record its second key names.
+ *    Nothing is created by the second key: a record that is not associated
+ *    that way stays a record without an ID.
  * 2. For every record that looks unassociated, was just created or modified,
  *    or (on a refresh run) for every matched record, the associations are
  *    read from HubSpot again. HubSpot is the authority; the staging copy is
@@ -139,6 +144,10 @@ export async function processRule(ctx, rule, run, stats) {
     stats.skip = skip;
     stats.skipped = 0;
   }
+  // Records without an ID that a second key leads somewhere: decided below, once it is known what they are associated with.
+  const other = linkedWithoutKeyPolicy(mapping, rule);
+  const byOtherKey = [];
+  if (other) stats.linkedWithoutKey = { ...other, linked: 0 };
   // Epicor Quote to Epicor Contact: the matcher has already decided each quote (quoteContact.js).
   if (rule.matcher === QUOTE_CONTACT_MATCHER) stats.quoteContact = newQuoteContactStats(rule, ctx.settings);
 
@@ -153,7 +162,9 @@ export async function processRule(ctx, rule, run, stats) {
     if (row.viaMerge) stats.viaMerge += 1;
     const resolution = row.resolution || null;
     if (resolution && stats.quoteContact) stats.quoteContact.reasons[resolution.reason] += 1;
-    if (row.missingKey) {
+    if (row.missingKey && other && row.otherTargetIds?.length) {
+      byOtherKey.push({ row, key });
+    } else if (row.missingKey) {
       stats.missingKey += 1;
       found(row.id, 'noKey', { key, detail: NO_CONTACT_NAMED[resolution?.reason] ?? '', fact: resolution?.reason, parents: row.knownIds });
       // A quote without a contact number has no contact to link: skipped and counted. Link health lists it with its reason; the rule's own unresolved list does not.
@@ -202,6 +213,11 @@ export async function processRule(ctx, rule, run, stats) {
   }
 
   const recheck = [...undecided, ...withCandidates].map((entry) => entry.row).filter((row) => run.refresh || changedSources.has(row.id));
+  // A record without an ID is read again until the staging copy has it on a record its second key names; after that, like any linked record.
+  for (const { row } of byOtherKey) {
+    const known = new Set(row.knownIds);
+    if (run.refresh || changedSources.has(row.id) || !row.otherTargetIds.some((id) => known.has(id))) recheck.push(row);
+  }
   const toRead = [...live, ...recheck].map((row) => row.id).filter((id) => !refreshed.has(id));
   const fresh = toRead.length ? await api.readAssociations(fromObj.objectType, toObj.objectType, toRead) : new Map();
   if (toRead.length) {
@@ -217,6 +233,20 @@ export async function processRule(ctx, rule, run, stats) {
     for (const id of planned.get(row.id) || []) have.add(id);
     return have;
   };
+
+  // No ID on the record, and HubSpot has it on the record its second key names: linked. Otherwise it is a record without an ID, as before.
+  for (const { row, key } of byOtherKey) {
+    const have = inHubSpot(row);
+    if (row.otherTargetIds.some((id) => have.has(id))) {
+      stats.alreadyAssociated += 1;
+      stats.linkedWithoutKey.linked += 1;
+      found(row.id, 'linked');
+    } else {
+      stats.missingKey += 1;
+      found(row.id, 'noKey', { key, parents: [...have] });
+      noteUnresolved(stats, row.id, 'missing_key', key, '', quoteContext(row));
+    }
+  }
 
   for (const { row, key, status } of undecided) {
     const have = current(row);
